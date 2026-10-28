@@ -37,6 +37,28 @@ test('presigned GET can force a download filename', async () => {
   assert.equal(url.searchParams.get('X-Amz-Expires'), '900');
 });
 
+test('prefix isolates a shared bucket without touching logical keys', async () => {
+  const shared = new R2({
+    accountId: 'acct123',
+    accessKeyId: 'a',
+    secretAccessKey: 's',
+    bucket: 'animebox-media-test',
+    prefix: '/xh_test/'
+  });
+  assert.equal(shared.prefix, 'xh_test');
+  assert.equal(
+    shared.objectUrl('assets/image/x.png').toString(),
+    'https://acct123.r2.cloudflarestorage.com/animebox-media-test/xh_test/assets/image/x.png'
+  );
+  const url = new URL(await shared.presignPut('results/abc.mp4', 'video/mp4'));
+  assert.ok(url.pathname.endsWith('/animebox-media-test/xh_test/results/abc.mp4'));
+});
+
+test('empty R2_ENDPOINT falls back to the account url', () => {
+  const envStyle = new R2({ accountId: 'acct123', endpoint: '', accessKeyId: 'a', secretAccessKey: 's', bucket: 'b' });
+  assert.equal(envStyle.objectUrl('k').toString(), 'https://acct123.r2.cloudflarestorage.com/b/k');
+});
+
 test('custom endpoint replaces the account url', () => {
   const eu = new R2({ endpoint: 'https://acct123.eu.r2.cloudflarestorage.com/', bucket: 'b', accessKeyId: 'a', secretAccessKey: 's' });
   assert.equal(eu.objectUrl('k').toString(), 'https://acct123.eu.r2.cloudflarestorage.com/b/k');

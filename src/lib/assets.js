@@ -120,6 +120,45 @@ export class Assets {
     return this.publicView(item);
   }
 
+  /**
+   * Relay upload for browsers that cannot PUT to R2 directly (CORS not granted
+   * on a shared bucket, corporate proxy, etc.). Same verification as commit.
+   */
+  async upload({ kind, name, buffer }) {
+    if (!this.enabled) throw Object.assign(new Error('没有配置 R2'), { status: 400 });
+    if (!KINDS.has(kind)) throw Object.assign(new Error('素材类型不正确'), { status: 400 });
+
+    const ext = extensionOf(name);
+    if (!EXTENSIONS[kind].has(ext)) {
+      throw Object.assign(new Error(`不支持的文件类型：${ext || '未知'}`), { status: 400 });
+    }
+    if (!buffer?.length) throw Object.assign(new Error('没有收到文件'), { status: 400 });
+    if (buffer.length > this.maxBytes) {
+      throw Object.assign(new Error(`文件超过 ${Math.round(this.maxBytes / 1024 / 1024)} MB`), { status: 413 });
+    }
+    if (!looksLike(kind, buffer.subarray(0, 16))) {
+      throw Object.assign(new Error('文件内容与类型不符'), { status: 400 });
+    }
+
+    const id = crypto.randomUUID();
+    const key = `assets/${kind}/${id}${ext}`;
+    await this.r2.put(key, buffer, MIME[ext]);
+
+    const item = {
+      id,
+      kind,
+      name: safeName(name || `${id}${ext}`),
+      size: buffer.length,
+      contentType: MIME[ext],
+      key,
+      source: 'upload',
+      createdAt: Date.now()
+    };
+    this.items.unshift(item);
+    await this.persist();
+    return this.publicView(item);
+  }
+
   async remove(id) {
     const index = this.items.findIndex((item) => item.id === id);
     if (index === -1) throw Object.assign(new Error('素材不存在'), { status: 404 });

@@ -19,7 +19,7 @@ import {
 import { Assets } from './lib/assets.js';
 import { Comfy, comfyUrlFor } from './lib/comfy.js';
 import { JobManager } from './lib/jobs.js';
-import { EXTENSIONS, looksLike, safeName } from './lib/media.js';
+import { EXTENSIONS, decodeUploadName, looksLike, safeName } from './lib/media.js';
 import { R2 } from './lib/r2.js';
 import { RunPod } from './lib/runpod.js';
 import { Store } from './lib/store.js';
@@ -52,7 +52,8 @@ const config = {
     accessKeyId: env.R2_ACCESS_KEY_ID ?? '',
     secretAccessKey: env.R2_SECRET_ACCESS_KEY ?? '',
     bucket: env.R2_BUCKET ?? '',
-    endpoint: env.R2_ENDPOINT ?? ''
+    endpoint: env.R2_ENDPOINT ?? '',
+    prefix: env.R2_PREFIX ?? ''
   }
 };
 
@@ -220,7 +221,7 @@ app.post('/api/uploads', requireAuth, (req, res, next) => {
     return res.json({
       uploadId: path.parse(req.file.filename).name,
       storedName: req.file.filename,
-      originalName: safeName(req.file.originalname),
+      originalName: safeName(decodeUploadName(req.file.originalname)),
       kind: req.body.kind,
       size: req.file.size,
       previewUrl: req.body.kind === 'image' ? `/api/uploads/${encodeURIComponent(req.file.filename)}` : null
@@ -271,6 +272,30 @@ app.post('/api/assets/commit', requireAuth, (req, res, next) => {
     res.json(await assets.commit({ assetId, kind, ext, name }));
   } catch (err) {
     next(err);
+  }
+});
+
+// Relay upload: used when the browser cannot PUT to R2 directly (no CORS on a
+// shared bucket). The bytes land in R2 just like a direct upload, so the asset
+// library behaves the same.
+app.post('/api/assets/upload', requireAuth, (req, res, next) => {
+  const limit = uploadLimiter(req.ip);
+  if (!limit.ok) return res.status(429).json({ error: '上传过于频繁' });
+  next();
+}, upload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: '没有收到文件' });
+    const buffer = await fsp.readFile(req.file.path);
+    const asset = await assets.upload({
+      kind: String(req.body.kind ?? ''),
+      name: decodeUploadName(req.file.originalname),
+      buffer
+    });
+    res.json(asset);
+  } catch (err) {
+    next(err);
+  } finally {
+    if (req.file?.path) await fsp.rm(req.file.path, { force: true }).catch(() => {});
   }
 });
 
@@ -573,5 +598,6 @@ app.listen(config.port, () => {
   console.log(`[server] listening on :${config.port}`);
   console.log(`[server] data dir ${config.dataDir}`);
   console.log(`[server] mode ${config.comfyUrlOverride ? 'external(COMFY_URL)' : config.apiKey ? 'managed(RunPod)' : 'unconfigured'}`);
+  console.log(`[server] storage ${r2Configured ? `R2 ${config.r2.bucket}/${config.r2.prefix || ''}` : 'local volume'}`);
   console.log(`[server] limits ${JSON.stringify(LIMITS)}`);
 });

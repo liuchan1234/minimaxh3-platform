@@ -7,9 +7,11 @@ const encodeKey = (key) => key.split('/').map(encodeURIComponent).join('/');
  * R2 directly, so big assets never pass through Railway.
  */
 export class R2 {
-  constructor({ accountId, accessKeyId, secretAccessKey, bucket, endpoint }) {
+  constructor({ accountId, accessKeyId, secretAccessKey, bucket, endpoint, prefix = '' }) {
     this.bucket = bucket;
-    this.origin = endpoint ?? `https://${accountId}.r2.cloudflarestorage.com`;
+    // Empty string means "use the default", not a valid endpoint.
+    this.origin = (endpoint || `https://${accountId}.r2.cloudflarestorage.com`).replace(/\/+$/, '');
+    this.prefix = String(prefix).replace(/^\/+|\/+$/g, '');
     this.client = new AwsClient({
       accessKeyId,
       secretAccessKey,
@@ -19,8 +21,10 @@ export class R2 {
     });
   }
 
+  /** Logical keys stay stable in assets.json; the shared-bucket prefix is added here. */
   objectUrl(key) {
-    return new URL(`${this.origin.replace(/\/+$/, '')}/${this.bucket}/${encodeKey(key)}`);
+    const full = this.prefix ? `${this.prefix}/${key}` : key;
+    return new URL(`${this.origin.replace(/\/+$/, '')}/${this.bucket}/${encodeKey(full)}`);
   }
 
   async presignPut(key, contentType, expires = 900) {

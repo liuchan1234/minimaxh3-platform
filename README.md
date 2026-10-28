@@ -118,6 +118,7 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `R2_SECRET_ACCESS_KEY` | 否 | — | R2 API Token 的 Secret（只存服务端） |
 | `R2_BUCKET` | 否 | — | 存储桶名称 |
 | `R2_ENDPOINT` | 否 | 自动 | 欧盟/自定义 endpoint，一般不用填 |
+| `R2_PREFIX` | 否 | 空 | 共用别的桶时的 key 前缀，例如 `xh_test`；空 = 直接写桶根 |
 
 四个 R2 变量缺任何一个都会退回本地卷存储，素材库面板自动隐藏。
 
@@ -147,10 +148,20 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
    本地调试再加一条 `"http://127.0.0.1:3100"`。`AllowedOrigins` 必须写完整 origin（协议 + 域名，不带结尾斜杠），写 `*` 也能用但不推荐。
 4. **填变量**：`R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_BUCKET` 四个都填上，Railway 自动重新部署；页面刷新后「素材库」面板出现。
 
+### 复用已有的桶（不新建）
+
+已经有一个 R2 桶（例如 animebox 的 `animebox-media-test`）时不用再建，只要满足：
+
+1. 这个桶的 S3 凭据（`S3_ACCESS_KEY` / `S3_SECRET_KEY`）是 **Object Read & Write** 权限，且范围包含该桶。
+2. 给本平台一个 key 前缀：`R2_PREFIX=xh_test`。所有对象变成 `xh_test/assets/...` 和 `xh_test/results/...`，和别人的数据互不干扰；删库项只会删前缀内的对象。
+3. **CORS 仍然要加本平台的 origin**。桶的 CORS 是整桶的，改的时候把新 origin **追加**到已有列表里，别覆盖掉原项目的配置。拿不到桶级权限（读 CORS 报 403）就找桶的所有者加。
+
+没加成 CORS 也能用：浏览器直传失败后自动改走 `POST /api/assets/upload`，由服务器把同一份文件写进 R2，素材库和成片归档行为一致，只是多占一次 Railway 上行流量。
+
 ### 行为
 
 - 上传两步：`POST /api/assets/presign` 拿签名 PUT 地址 → 浏览器直传 → `POST /api/assets/commit` 由服务端 `HEAD` 校验大小、读文件头校验真实类型，不合格的会被删掉。
-- 直传失败（多半是 CORS 没配）会**自动退回**服务器中转，页面弹提示，不影响出片。
+- 直传失败（多半是 CORS 没配）会**自动退回**服务端中转：`POST /api/assets/upload` 直接写 R2；没配 R2 时才落到卷里。
 - 素材库的项目记在 `/data/assets.json`（只有元数据）；删库项会同时删掉 R2 对象。
 - 如果桶的 CORS 没配好，浏览器控制台会报 `blocked by CORS policy`，按上面第 3 步补上即可。
 
@@ -170,6 +181,7 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | GET | `/api/config` | `{r2, maxUploadMb, limits}`，前端据此决定走直传还是中转 |
 | POST | `/api/assets/presign` | `{name, kind, size}` → `{assetId, key, uploadUrl, headers}` |
 | POST | `/api/assets/commit` | `{assetId, kind, ext, name}` → 素材元数据 + 1 小时签名地址 |
+| POST | `/api/assets/upload` | multipart `kind` + `file` → 服务端直接写 R2（直传失败时的退路） |
 | GET | `/api/assets` | 素材库列表（带签名地址） |
 | DELETE | `/api/assets/:id` | 删除素材（含 R2 对象） |
 | POST | `/api/uploads` | multipart `kind` + `file` → `{uploadId}`（R2 未配置或直传失败时） |

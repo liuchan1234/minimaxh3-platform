@@ -30,6 +30,18 @@ export const extensionOf = (name) => path.extname(String(name ?? '')).toLowerCas
 export const safeName = (name) => String(name).replace(/[^\w.\-一-龥]/g, '_').slice(0, 120);
 
 /**
+ * Busboy decodes `filename="..."` as latin1 while browsers send UTF-8 bytes, so
+ * Chinese filenames arrive as mojibake. Re-decode only when that round-trips.
+ */
+export function decodeUploadName(name) {
+  const raw = String(name ?? '');
+  if (!/[\u0080-ÿ]/.test(raw)) return raw;
+  const fixed = Buffer.from(raw, 'latin1').toString('utf8');
+  if (fixed.includes('�')) return raw;
+  return Buffer.from(fixed, 'utf8').toString('latin1') === raw ? fixed : raw;
+}
+
+/**
  * Cheap magic-byte check so a renamed executable cannot enter the library.
  * Only the first 16 bytes are needed.
  */

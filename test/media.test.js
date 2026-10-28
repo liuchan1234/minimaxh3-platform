@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EXTENSIONS, extensionOf, looksLike, safeName } from '../src/lib/media.js';
+import { EXTENSIONS, decodeUploadName, extensionOf, looksLike, safeName } from '../src/lib/media.js';
 
 const head = (...bytes) => Buffer.concat([Buffer.from(bytes), Buffer.alloc(16)]).subarray(0, 16);
 
@@ -9,6 +9,15 @@ test('extension matching is case-insensitive', () => {
   assert.equal(extensionOf(''), '');
   assert.ok(EXTENSIONS.video.has(extensionOf('a.MOV')));
   assert.ok(!EXTENSIONS.image.has('.mp4'));
+});
+
+test('latin1-mangled Chinese filenames are repaired', () => {
+  const real = 'xh 测试.png';
+  const mangled = Buffer.from(real, 'utf8').toString('latin1');
+  assert.equal(decodeUploadName(mangled), real);
+  assert.equal(decodeUploadName('plain-name.png'), 'plain-name.png');
+  assert.equal(decodeUploadName('xh 测试.png'), 'xh 测试.png');
+  assert.equal(decodeUploadName('café.png'), 'café.png');
 });
 
 test('safeName strips separators but keeps CJK', () => {

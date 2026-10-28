@@ -49,6 +49,7 @@ const state = {
   podSig: '',
   timer: null,
   config: { r2: false, maxUploadMb: 100 },
+  direct: true,
   library: [],
   libraryKind: 'image',
   librarySig: ''
@@ -329,20 +330,23 @@ async function uploadToR2(file, kind) {
   });
 }
 
-/** R2 direct-to-bucket when configured, otherwise the old server-side relay. */
+/**
+ * Direct-to-bucket when CORS allows it; otherwise the server relays the same
+ * bytes into R2. Without R2 at all, the file stays on the Railway volume.
+ */
 async function storeFile(file, kind) {
-  if (state.config.r2) {
+  if (state.config.r2 && state.direct) {
     try {
       return await uploadToR2(file, kind);
     } catch (err) {
-      console.warn('[upload] R2 直传失败，改用服务端中转', err);
-      showError('form-error', `R2 直传失败（${err.message}），已改用服务器中转，请检查存储桶 CORS 设置`);
+      console.warn('[upload] R2 直传失败，改用服务器中转', err);
+      state.direct = false;
     }
   }
   const form = new FormData();
   form.append('kind', kind);
   form.append('file', file);
-  return api('/api/uploads', { method: 'POST', body: form });
+  return api(state.config.r2 ? '/api/assets/upload' : '/api/uploads', { method: 'POST', body: form });
 }
 
 function addEntry(entry) {
