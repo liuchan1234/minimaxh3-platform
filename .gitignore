@@ -1,6 +1,8 @@
 node_modules/
 .env
-.env.local
+.env.*
+!.env.example
+.r2.env
 data/
 .tmp-data/
 *.log
