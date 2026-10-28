@@ -21,299 +21,347 @@
 
 <div id="app" class="hidden">
   <header class="topbar">
-    <div class="brand">MiniMax H3 生成台</div>
-    <div class="podbar">
-      <span id="pod-dot" class="dot"></span>
-      <span id="pod-status">检查中…</span>
-      <span id="pod-cost" class="muted"></span>
-      <button id="pod-start" class="ghost small">启动 GPU</button>
-      <button id="pod-stop" class="ghost small">停止 GPU</button>
-      <a href="/assets" class="ghost small linkbtn">资产管理</a>
-      <button id="settings" class="ghost small hidden" type="button">⚙ 设置</button>
-      <button id="logout" class="ghost small">退出</button>
+    <div class="topbar-inner">
+      <a class="brand" href="/">MiniMax H3 <span>生成台</span></a>
+      <nav id="main-nav" class="nav" aria-label="主导航">
+        <button id="tab-single" class="nav-link active" type="button">快速生成</button>
+        <button id="tab-drama" class="nav-link" type="button">短剧</button>
+        <a class="nav-link" href="/assets">资产库</a>
+        <span class="nav-sep" aria-hidden="true"></span>
+        <button id="settings" class="nav-link hidden" type="button">设置</button>
+        <button id="logout" class="nav-link" type="button">退出</button>
+      </nav>
+      <button id="gpu-pill" class="gpu-pill" type="button" aria-expanded="false" aria-controls="gpu-card" aria-label="GPU 状态">
+        <span id="pod-dot" class="dot"></span>
+        <span id="pod-status">检查中…</span>
+      </button>
+      <button id="menu-toggle" class="btn ghost sm menu-toggle" type="button" aria-expanded="false" aria-controls="main-nav">菜单</button>
     </div>
+
+    <section id="gpu-card" class="gpu-popover hidden" role="dialog" aria-label="GPU 状态与控制">
+      <div class="gpu-popover-head">
+        <b>GPU 资源</b>
+        <span id="pod-cost" class="muted tiny"></span>
+        <button id="pod-start" class="btn ghost sm" type="button">启动 GPU</button>
+        <button id="pod-stop" class="btn ghost sm" type="button">停止 GPU</button>
+      </div>
+      <div id="gpu-data">
+        <div class="gpu-metrics">
+          <div class="gpu-metric"><span>显存占用</span><b id="gpu-vram">—</b></div>
+          <div class="gpu-metric"><span>剩余</span><b id="gpu-free">—</b></div>
+          <div class="gpu-metric"><span>运行时长</span><b id="gpu-uptime">—</b></div>
+          <div class="gpu-metric"><span>估算花费</span><b id="gpu-cost">—</b></div>
+        </div>
+        <div class="gpu-bar"><span id="gpu-bar-fill"></span></div>
+        <svg id="gpu-spark" class="gpu-spark" viewBox="0 0 300 46" preserveAspectRatio="none" aria-label="显存占用趋势"></svg>
+        <p class="muted tiny gpu-foot"><span id="gpu-name"></span><span id="gpu-hint"></span></p>
+      </div>
+    </section>
   </header>
 
-  <nav class="tabs">
-    <button id="tab-single" class="tab active" type="button">单镜头</button>
-    <button id="tab-drama" class="tab" type="button">短剧</button>
-  </nav>
-
-  <section id="gpu-card" class="card gpu-card hidden">
-    <div class="card-head">
-      <h2>GPU 资源</h2>
-      <span id="gpu-name" class="muted tiny"></span>
-      <span id="gpu-hint" class="muted tiny"></span>
-    </div>
-    <div class="gpu-metrics">
-      <div class="gpu-metric"><span>显存占用</span><b id="gpu-vram">—</b></div>
-      <div class="gpu-metric"><span>剩余</span><b id="gpu-free">—</b></div>
-      <div class="gpu-metric"><span>运行时长</span><b id="gpu-uptime">—</b></div>
-      <div class="gpu-metric"><span>估算花费</span><b id="gpu-cost">—</b></div>
-    </div>
-    <div class="gpu-bar"><span id="gpu-bar-fill"></span></div>
-    <svg id="gpu-spark" class="gpu-spark" viewBox="0 0 300 46" preserveAspectRatio="none" aria-label="显存占用趋势"></svg>
-  </section>
-
   <main id="view-single">
-    <div class="column">
-      <section class="card">
-        <div class="card-head">
-          <h2>提示词</h2>
-          <span id="prompt-count" class="muted tiny"></span>
-        </div>
-        <textarea id="prompt" rows="14" spellcheck="false" placeholder="直接写提示词，或点下面的按钮载入示例 / 结构模板"></textarea>
-        <div class="row wrap">
-          <button id="load-example" class="ghost small" type="button">载入示例提示词</button>
-          <button id="load-skeleton" class="ghost small" type="button">插入六段式结构</button>
-          <button id="clear-prompt" class="ghost small" type="button">清空</button>
-          <span class="muted tiny">结构：主体定义 / 摘要 / 保留分析 / 详细分镜 / 整体音景 / 非叙事音乐</span>
-        </div>
-      </section>
+    <div class="single-grid">
+      <div class="single-main">
+        <section class="card composer">
+          <div class="card-head">
+            <h2>提示词</h2>
+            <span id="prompt-count" class="muted tiny"></span>
+          </div>
+          <textarea id="prompt" rows="10" spellcheck="false" placeholder="直接写提示词，或点下面的按钮载入示例 / 结构模板"></textarea>
+          <div class="row wrap composer-tools">
+            <button id="load-example" class="btn ghost sm" type="button">载入示例提示词</button>
+            <button id="load-skeleton" class="btn ghost sm" type="button">插入六段式结构</button>
+            <button id="clear-prompt" class="btn ghost sm" type="button">清空</button>
+            <span class="muted tiny">主体定义 / 摘要 / 保留分析 / 详细分镜 / 整体音景 / 非叙事音乐</span>
+          </div>
+        </section>
 
-      <section class="card">
-        <div class="card-head">
-          <h2>参考素材</h2>
-          <span class="muted tiny">图片 ≤ 9 · 音频 ≤ 3 · 视频 ≤ 1，均为可选</span>
-        </div>
-        <div class="row wrap">
-          <label class="upload-btn">＋ 参考图<input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
-          <label class="upload-btn">＋ 参考音频<input id="audio-input" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac" multiple hidden></label>
-          <label class="upload-btn">＋ 参考视频<input id="video-input" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska" hidden></label>
-          <button id="open-library" class="ghost small hidden" type="button">📚 从素材库选择</button>
-        </div>
-        <p id="upload-status" class="muted tiny"></p>
-        <p id="storage-hint" class="muted tiny"></p>
-        <div id="image-grid" class="image-grid"></div>
-        <div id="audio-list" class="file-list"></div>
-        <div id="video-list" class="file-list"></div>
-      </section>
+        <section class="card">
+          <div class="card-head">
+            <h2>参考素材</h2>
+            <span class="muted tiny">图片 ≤ 9 · 音频 ≤ 3 · 视频 ≤ 1，均为可选</span>
+          </div>
+          <div class="row wrap">
+            <label class="upload-btn">＋ 参考图<input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
+            <label class="upload-btn">＋ 参考音频<input id="audio-input" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac" multiple hidden></label>
+            <label class="upload-btn">＋ 参考视频<input id="video-input" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska" hidden></label>
+            <button id="open-library" class="btn ghost sm hidden" type="button">📚 从素材库选择</button>
+          </div>
+          <p id="upload-status" class="muted tiny"></p>
+          <p id="storage-hint" class="muted tiny"></p>
+          <div id="image-grid" class="image-grid"></div>
+          <div id="audio-list" class="file-list"></div>
+          <div id="video-list" class="file-list"></div>
+        </section>
 
-      <section class="card">
-        <div class="card-head"><h2>参数</h2><span class="muted tiny">分辨率倍率超过 1.0 会导致解码 OOM，已强制封顶</span></div>
-        <div class="param-grid">
-          <label class="field">
-            <span>画幅比例</span>
-            <select id="aspect"></select>
-          </label>
-          <label class="field">
-            <span>分辨率倍率 <b id="mp-value">1.0</b></span>
-            <input id="megapixels" type="range" min="0.2" max="1" step="0.05" value="1">
-          </label>
-          <label class="field">
-            <span>时长（秒，2–15）</span>
-            <input id="duration" type="number" min="2" max="15" step="1" value="12">
-          </label>
-          <label class="field">
-            <span>步数（4–40）</span>
-            <input id="steps" type="number" min="4" max="40" step="1" value="12">
-          </label>
-          <label class="field">
-            <span>种子</span>
-            <div class="row">
-              <input id="seed" type="number" min="0" step="1" placeholder="留空 = 随机">
-              <button id="random-seed" class="ghost small" type="button">随机</button>
+        <details id="params-panel" class="card params-panel">
+          <summary>
+            <span class="params-title">参数</span>
+            <span id="params-summary" class="muted tiny"></span>
+            <span class="params-chevron" aria-hidden="true">▾</span>
+          </summary>
+          <div class="params-body">
+            <div class="param-grid">
+              <label class="field">
+                <span>画幅比例</span>
+                <select id="aspect"></select>
+              </label>
+              <label class="field">
+                <span>分辨率倍率 <b id="mp-value">1.0</b></span>
+                <input id="megapixels" type="range" min="0.2" max="1" step="0.05" value="1">
+              </label>
+              <label class="field">
+                <span>时长（秒，2–15）</span>
+                <input id="duration" type="number" min="2" max="15" step="1" value="12">
+              </label>
+              <label class="field">
+                <span>步数（4–40）</span>
+                <input id="steps" type="number" min="4" max="40" step="1" value="12">
+              </label>
+              <label class="field">
+                <span>种子</span>
+                <div class="row">
+                  <input id="seed" type="number" min="0" step="1" placeholder="留空 = 随机">
+                  <button id="random-seed" class="btn ghost sm" type="button">随机</button>
+                </div>
+              </label>
             </div>
-          </label>
-        </div>
 
-        <details class="advanced">
-          <summary>高级参数</summary>
-          <div class="param-grid">
-            <label class="field">
-              <span>采样器</span>
-              <select id="sampler"></select>
-            </label>
-            <label class="field">
-              <span>调度器</span>
-              <select id="scheduler"></select>
-            </label>
-            <label class="field">
-              <span>LoRA 1 强度</span>
-              <input id="lora1" type="number" min="0" max="2" step="0.05" value="0.8">
-            </label>
-            <label class="field">
-              <span>LoRA 2 强度</span>
-              <input id="lora2" type="number" min="0" max="2" step="0.05" value="0.35">
-            </label>
-            <label class="field">
-              <span>稀疏注意力 tau</span>
-              <input id="tau" type="number" min="0.1" max="5" step="0.1" value="1.3">
-            </label>
+            <details class="advanced">
+              <summary>高级参数</summary>
+              <div class="param-grid">
+                <label class="field">
+                  <span>采样器</span>
+                  <select id="sampler"></select>
+                </label>
+                <label class="field">
+                  <span>调度器</span>
+                  <select id="scheduler"></select>
+                </label>
+                <label class="field">
+                  <span>LoRA 1 强度</span>
+                  <input id="lora1" type="number" min="0" max="2" step="0.05" value="0.8">
+                </label>
+                <label class="field">
+                  <span>LoRA 2 强度</span>
+                  <input id="lora2" type="number" min="0" max="2" step="0.05" value="0.35">
+                </label>
+                <label class="field">
+                  <span>稀疏注意力 tau</span>
+                  <input id="tau" type="number" min="0.1" max="5" step="0.1" value="1.3">
+                </label>
+              </div>
+            </details>
           </div>
         </details>
 
-        <div class="generate-bar">
-          <button id="generate" class="primary" type="button">开始生成</button>
-          <span id="generate-hint" class="muted tiny"></span>
+        <div class="actionbar single-actionbar">
+          <div class="actionbar-main">
+            <button id="generate" class="btn primary lg" type="button">开始生成</button>
+            <span id="generate-hint" class="muted tiny"></span>
+            <span class="keyhint">Ctrl / ⌘ + Enter</span>
+          </div>
           <p id="form-error" class="error"></p>
         </div>
-      </section>
-    </div>
+      </div>
 
-    <div class="column">
-      <section class="card">
-        <div class="card-head">
-          <h2>任务</h2>
-          <span id="queue" class="muted tiny"></span>
-        </div>
-        <div id="jobs" class="jobs">
-          <p class="muted">还没有任务</p>
-        </div>
-      </section>
-      <section class="card tip">
-        <div class="card-head"><h2>使用提示</h2></div>
-        <ul class="tips">
-          <li>pod 停着也能直接点生成：平台会自动唤醒，首次冷启动约 4–5 分钟。</li>
-          <li>12 秒一条大约 6–7 分钟，队列串行执行，同时最多排队 5 个。</li>
-          <li>用完请点右上角「停止 GPU」，不然会一直按小时计费。</li>
-          <li>pod 的 8188 代理地址没有鉴权，请不要外传。</li>
-        </ul>
-      </section>
+      <aside class="single-side">
+        <section class="card">
+          <div class="card-head">
+            <h2>任务队列</h2>
+            <span id="queue" class="muted tiny"></span>
+          </div>
+          <div id="jobs" class="jobs"></div>
+        </section>
+        <section class="card tip">
+          <div class="card-head"><h2>使用提示</h2></div>
+          <ul class="tips">
+            <li>pod 停着也能直接点生成：平台会自动唤醒，首次冷启动约 4–5 分钟。</li>
+            <li>12 秒一条大约 6–7 分钟，队列串行执行，同时最多排队 5 个。</li>
+            <li>用完请在右上角 GPU 面板里停止，不然会一直按小时计费。</li>
+            <li>pod 的 8188 代理地址没有鉴权，请不要外传。</li>
+          </ul>
+        </section>
+      </aside>
     </div>
   </main>
 
   <main id="view-drama" class="hidden">
-    <div class="column">
-      <section class="card">
-        <div class="card-head">
-          <h2>资产库</h2>
-          <span id="char-count" class="muted tiny"></span>
+    <section id="drama-list-view" class="drama-index">
+      <div class="drama-index-grid">
+        <div class="column">
+          <section class="card">
+            <div class="card-head">
+              <h2>资产库</h2>
+              <span id="char-count" class="muted tiny"></span>
+            </div>
+            <p class="muted tiny">角色建议一张六视图板；场景和道具至少一张参考图。每集从这里挑选要用的资产。</p>
+            <div id="characters" class="character-grid">
+              <p class="muted">还没有资产，先添加角色 / 场景 / 道具。</p>
+            </div>
+            <form id="character-form" class="character-form">
+              <div class="row wrap">
+                <select id="char-kind" class="char-kind" aria-label="资产类型">
+                  <option value="character">角色</option>
+                  <option value="scene">场景</option>
+                  <option value="prop">道具</option>
+                </select>
+                <input id="char-name" type="text" maxlength="40" required placeholder="名称（必填）">
+                <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（角色可选）">
+              </div>
+              <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形 / 环境 / 材质描述：年龄发型服装，或空间布局、陈设、光线……"></textarea>
+              <label class="row wrap sheet-row" id="char-sheet-row">
+                <span class="muted tiny">角色图形式</span>
+                <select id="char-sheet" class="char-kind">
+                  <option value="2x3">六视图角色板（一张图）</option>
+                  <option value="">单张定妆照</option>
+                </select>
+                <span class="muted tiny">六视图：头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</span>
+              </label>
+              <div class="row wrap">
+                <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
+                <span id="char-file-hint" class="muted tiny"></span>
+                <button id="char-submit" class="btn primary sm" type="submit">添加资产</button>
+                <button id="char-cancel" class="btn ghost sm hidden" type="button">取消编辑</button>
+              </div>
+              <p id="char-error" class="error"></p>
+            </form>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>新建短剧</h2>
+              <span id="drama-config-hint" class="muted tiny"></span>
+            </div>
+            <textarea id="drama-story" rows="7" maxlength="12000" placeholder="粘贴一段故事原文（≤12000 字）。模型会按剧情需要拆镜，并列出这一集需要的角色 / 场景 / 道具。"></textarea>
+            <div class="row wrap">
+              <span class="muted tiny">本集资产</span>
+              <span id="drama-char-picker" class="checklist"></span>
+            </div>
+            <div class="param-grid">
+              <label class="field">
+                <span>工作方式</span>
+                <select id="drama-mode">
+                  <option value="manual" selected>手动工作台（推荐）</option>
+                  <option value="auto">自动逐镜生成 + 拼接</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>目标总时长（秒，0 = 不限）</span>
+                <input id="drama-target" type="number" min="0" max="60" step="1" value="60">
+              </label>
+              <label class="field">
+                <span>画幅比例</span>
+                <select id="drama-aspect"></select>
+              </label>
+              <label class="field">
+                <span>分辨率倍率 <b id="drama-mp-value">0.6</b></span>
+                <input id="drama-megapixels" type="range" min="0.2" max="1" step="0.05" value="0.6">
+              </label>
+              <label class="field">
+                <span>步数（4–40）</span>
+                <input id="drama-steps" type="number" min="4" max="40" step="1" value="12">
+              </label>
+            </div>
+            <div class="row wrap">
+              <button id="drama-create" class="btn primary" type="button">生成分镜</button>
+              <span id="drama-create-hint" class="muted tiny">DeepSeek 拆镜约 10 秒</span>
+            </div>
+            <p id="drama-error" class="error"></p>
+          </section>
         </div>
-        <div id="characters" class="character-grid">
-          <p class="muted">还没有资产，先添加角色 / 场景 / 道具。</p>
+
+        <div class="column">
+          <section class="card">
+            <div class="card-head">
+              <h2>项目</h2>
+              <span id="drama-projects-count" class="muted tiny"></span>
+            </div>
+            <div id="drama-projects" class="project-list">
+              <p class="muted">还没有项目</p>
+            </div>
+          </section>
+
+          <section class="card tip">
+            <div class="card-head"><h2>制作流程</h2></div>
+            <ol class="flow-list">
+              <li><b>① 分镜</b>：模型拆镜，人工调整镜头与时长。</li>
+              <li><b>② 资产</b>：补齐角色 / 场景 / 道具参考图。</li>
+              <li><b>③ 提示词</b>：逐镜生成最终提示词并复看。</li>
+              <li><b>④ 外部生成</b>：复制提示词，在外部工具里逐镜生成视频。</li>
+              <li><b>⑤ 回传视频</b>：把 mp4 传回对应镜头，平台自动校验。</li>
+              <li><b>⑥ 合成成片</b>：平台用 ffmpeg 拼成一集并支持下载。</li>
+            </ol>
+            <p class="muted tiny">每个阶段都可以回看；只有当前阶段能编辑，确认后才会进入下一步。</p>
+          </section>
         </div>
-        <form id="character-form" class="character-form">
-          <div class="row wrap">
-            <select id="char-kind" class="char-kind" aria-label="资产类型">
-              <option value="character">角色</option>
-              <option value="scene">场景</option>
-              <option value="prop">道具</option>
-            </select>
-            <input id="char-name" type="text" maxlength="40" required placeholder="名称（必填）">
-            <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（角色可选）">
+      </div>
+    </section>
+
+    <section id="drama-detail" class="workspace hidden">
+      <header class="workspace-header">
+        <div class="workspace-top">
+          <button id="detail-back" class="btn ghost sm" type="button">← 项目列表</button>
+          <div class="workspace-titlebar">
+            <h1 id="detail-title">项目</h1>
+            <span id="detail-status" class="pill"></span>
           </div>
-          <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形 / 环境 / 材质描述：年龄发型服装，或空间布局、陈设、光线……"></textarea>
-          <label class="row wrap sheet-row" id="char-sheet-row">
-            <span class="muted tiny">角色图形式</span>
-            <select id="char-sheet" class="char-kind">
-              <option value="2x3">六视图角色板（一张图）</option>
-              <option value="">单张定妆照</option>
-            </select>
-            <span class="muted tiny">六视图：头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</span>
-          </label>
-          <div class="row wrap">
-            <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
-            <span id="char-file-hint" class="muted tiny"></span>
-            <button id="char-submit" class="primary small" type="submit">添加资产</button>
-            <button id="char-cancel" class="ghost small hidden" type="button">取消编辑</button>
-          </div>
-          <p id="char-error" class="error"></p>
-        </form>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2>新建短剧</h2>
-          <span id="drama-config-hint" class="muted tiny"></span>
-        </div>
-        <textarea id="drama-story" rows="7" maxlength="12000" placeholder="粘贴一段故事原文（≤12000 字）。模型会按剧情需要拆镜，并列出这一集需要的角色 / 场景 / 道具。"></textarea>
-        <div class="row wrap">
-          <span class="muted tiny">本集资产</span>
-          <span id="drama-char-picker" class="checklist"></span>
-        </div>
-        <div class="param-grid">
-          <label class="field">
-            <span>工作方式</span>
-            <select id="drama-mode">
-              <option value="manual" selected>手动工作台（推荐）</option>
-              <option value="auto">自动逐镜生成 + 拼接</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>目标总时长（秒，0 = 不限）</span>
-            <input id="drama-target" type="number" min="0" max="60" step="1" value="60">
-          </label>
-          <label class="field">
-            <span>画幅比例</span>
-            <select id="drama-aspect"></select>
-          </label>
-          <label class="field">
-            <span>分辨率倍率 <b id="drama-mp-value">0.6</b></span>
-            <input id="drama-megapixels" type="range" min="0.2" max="1" step="0.05" value="0.6">
-          </label>
-          <label class="field">
-            <span>步数（4–40）</span>
-            <input id="drama-steps" type="number" min="4" max="40" step="1" value="12">
-          </label>
-        </div>
-        <div class="row wrap">
-          <button id="drama-create" class="primary" type="button">生成分镜</button>
-          <span id="drama-create-hint" class="muted tiny">DeepSeek 拆镜约 10 秒</span>
-        </div>
-        <p id="drama-error" class="error"></p>
-      </section>
-    </div>
-
-    <div class="column">
-      <section class="card">
-        <div class="card-head">
-          <h2>项目</h2>
-          <span id="drama-projects-count" class="muted tiny"></span>
-        </div>
-        <div id="drama-projects" class="project-list">
-          <p class="muted">还没有项目</p>
-        </div>
-      </section>
-
-      <section id="drama-detail" class="card hidden">
-        <div class="card-head">
-          <h2 id="detail-title">项目</h2>
-          <span id="detail-status" class="pill"></span>
         </div>
         <p id="detail-meta" class="muted tiny"></p>
-        <div id="detail-stepper" class="stepper"></div>
+      </header>
+
+      <nav id="detail-stepper" class="stepper" aria-label="制作阶段"></nav>
+
+      <div class="workspace-stage">
+        <div id="detail-progress" class="stage-panel hidden"></div>
+        <div id="detail-final" class="stage-panel hidden"></div>
+        <div id="detail-assets" class="stage-panel hidden"></div>
+        <div id="detail-shots" class="stage-panel shot-list"></div>
+      </div>
+
+      <footer id="detail-actions" class="actionbar detail-actionbar">
         <p id="detail-error" class="error"></p>
-        <div id="detail-actions" class="job-actions"></div>
-        <div id="detail-final"></div>
-        <div id="detail-assets" class="asset-plan"></div>
-        <div class="row wrap detail-toolbar">
-          <button id="detail-save" class="ghost small" type="button">保存修改</button>
-          <button id="detail-add-shot" class="ghost small" type="button">＋ 镜头</button>
-          <button id="detail-generate-prompts" class="ghost small" type="button">生成全部提示词</button>
-          <button id="detail-copy-prompts" class="ghost small" type="button">复制全部提示词</button>
-          <span id="detail-duration" class="muted tiny"></span>
-          <span id="detail-save-hint" class="muted tiny"></span>
+        <p id="detail-action-reason" class="actionbar-reason"></p>
+        <div class="actionbar-inner">
+          <div id="detail-actions-primary" class="actionbar-primary"></div>
+          <div id="detail-actions-extra" class="actionbar-extra"></div>
+          <div class="actionbar-secondary">
+            <span id="detail-duration" class="muted tiny"></span>
+            <span id="detail-save-hint" class="muted tiny"></span>
+            <button id="detail-copy-prompts" class="btn ghost sm hidden" type="button">复制全部提示词</button>
+            <button id="detail-generate-prompts" class="btn ghost sm hidden" type="button">生成全部提示词</button>
+            <button id="detail-add-shot" class="btn ghost sm hidden" type="button">＋ 镜头</button>
+            <button id="detail-save" class="btn ghost sm hidden" type="button">保存修改</button>
+          </div>
         </div>
-        <div id="detail-shots" class="shot-list"></div>
-      </section>
-    </div>
+      </footer>
+    </section>
   </main>
 </div>
 
-<div id="view-dialog" class="modal hidden">
+<div id="view-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="预览">
   <div class="modal-box view-box">
     <div class="card-head">
       <h3 id="view-name">预览</h3>
-      <button id="view-close" class="ghost small" type="button">关闭</button>
+      <button id="view-close" class="btn ghost sm" type="button">关闭</button>
     </div>
     <div id="view-body" class="view-body"></div>
     <div class="modal-actions">
-      <a id="view-download" class="ghost small" href="#" download>下载</a>
+      <a id="view-download" class="btn ghost sm" href="#" download>下载</a>
     </div>
   </div>
 </div>
 
-<div id="library-dialog" class="modal hidden">
+<div id="library-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="从素材库选择">
   <div class="modal-box library-box">
     <div class="card-head">
       <h3>从素材库选择</h3>
-      <button id="pick-close" class="ghost small" type="button">关闭</button>
+      <button id="pick-close" class="btn ghost sm" type="button">关闭</button>
     </div>
     <div class="row wrap pick-toolbar">
-      <button class="ghost small" type="button" data-pick-kind="image">图片</button>
-      <button class="ghost small" type="button" data-pick-kind="audio">音频</button>
-      <button class="ghost small" type="button" data-pick-kind="video">视频</button>
+      <button class="btn ghost sm" type="button" data-pick-kind="image">图片</button>
+      <button class="btn ghost sm" type="button" data-pick-kind="audio">音频</button>
+      <button class="btn ghost sm" type="button" data-pick-kind="video">视频</button>
       <select id="pick-folder" class="pick-folder"></select>
       <span id="pick-status" class="muted tiny"></span>
     </div>
@@ -321,17 +369,17 @@
     <div id="pick-grid" class="library-grid pick-grid"></div>
     <div class="modal-actions pick-actions">
       <span id="pick-count" class="muted tiny"></span>
-      <button id="pick-cancel" class="ghost" type="button">取消</button>
-      <button id="pick-confirm" class="primary" type="button">使用所选</button>
+      <button id="pick-cancel" class="btn ghost" type="button">取消</button>
+      <button id="pick-confirm" class="btn primary" type="button">使用所选</button>
     </div>
   </div>
 </div>
 
-<div id="drama-asset-dialog" class="modal hidden">
+<div id="drama-asset-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="选择资产图片">
   <div class="modal-box library-box">
     <div class="card-head">
       <h3 id="drama-pick-title">从我的资产选择图片</h3>
-      <button id="drama-pick-close" class="ghost small" type="button">关闭</button>
+      <button id="drama-pick-close" class="btn ghost sm" type="button">关闭</button>
     </div>
     <p class="muted tiny">选中的图片会复制到本项目的资产库里，原图仍保留在 R2。</p>
     <label class="row wrap hidden" id="drama-pick-view-row">
@@ -342,17 +390,17 @@
     <div id="drama-pick-grid" class="library-grid pick-grid"></div>
     <div class="modal-actions pick-actions">
       <span id="drama-pick-count" class="muted tiny"></span>
-      <button id="drama-pick-cancel" class="ghost" type="button">取消</button>
-      <button id="drama-pick-confirm" class="primary" type="button">使用所选</button>
+      <button id="drama-pick-cancel" class="btn ghost" type="button">取消</button>
+      <button id="drama-pick-confirm" class="btn primary" type="button">使用所选</button>
     </div>
   </div>
 </div>
 
-<div id="settings-dialog" class="modal hidden">
+<div id="settings-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="设置">
   <div class="modal-box settings-box">
     <div class="card-head">
       <h3>设置</h3>
-      <button id="settings-close" class="ghost small" type="button">关闭</button>
+      <button id="settings-close" class="btn ghost sm" type="button">关闭</button>
     </div>
     <label class="field">
       <span>生成结果保存到 R2 文件夹</span>
@@ -362,12 +410,12 @@
     <div class="settings-browser">
       <div class="card-head settings-browser-head">
         <span class="muted tiny">从文件夹树中选择</span>
-        <button id="settings-new-toggle" class="ghost small" type="button">＋ 新建文件夹</button>
+        <button id="settings-new-toggle" class="btn ghost sm" type="button">＋ 新建文件夹</button>
       </div>
       <div id="settings-new-row" class="row settings-new-row hidden">
         <input id="settings-new-name" type="text" maxlength="160" spellcheck="false" placeholder="新文件夹名称，可用 / 分隔多级">
-        <button id="settings-new-create" class="primary small" type="button">创建</button>
-        <button id="settings-new-cancel" class="ghost small" type="button">取消</button>
+        <button id="settings-new-create" class="btn primary sm" type="button">创建</button>
+        <button id="settings-new-cancel" class="btn ghost sm" type="button">取消</button>
       </div>
       <div id="settings-tree" class="settings-tree"></div>
       <p id="settings-tree-hint" class="muted tiny"></p>
@@ -375,11 +423,13 @@
     <p class="muted tiny settings-note">树里列出的是素材库已有的文件夹，成片会存到 <code>results/</code> 下的同名路径。可填 1–4 级（如 项目/第一集），文件夹不存在会自动创建。保存后只影响之后完成的任务，已经存好的成片不会挪动。</p>
     <p id="settings-hint" class="error tiny"></p>
     <div class="modal-actions">
-      <button id="settings-cancel" class="ghost" type="button">取消</button>
-      <button id="settings-save" class="primary" type="button">保存</button>
+      <button id="settings-cancel" class="btn ghost" type="button">取消</button>
+      <button id="settings-save" class="btn primary" type="button">保存</button>
     </div>
   </div>
 </div>
+
+<div id="toast-root" class="toast-root" aria-live="polite"></div>
 
 <script src="/app.js" type="module"></script>
 </body>

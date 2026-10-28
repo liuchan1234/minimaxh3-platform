@@ -1,5 +1,5 @@
-import { initDrama, refreshDrama, setDramaVisible } from './drama.js';
-import { api, escapeHtml, fmtTime } from './lib.js';
+import { closeDramaModal, initDrama, refreshDrama, setDramaVisible } from './drama.js';
+import { api, closeModal, escapeHtml, fmtTime, openModal, toast, topModal, trapFocus } from './lib.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -48,7 +48,7 @@ const state = {
   video: null,
   uploading: 0,
   busy: false,
-  jobSig: '',
+  jobSig: null,
   podSig: '',
   timer: null,
   config: { r2: false, resultFolder: '', maxUploadMb: 100 },
@@ -75,10 +75,46 @@ function setBusy(busy, hint = '') {
   $('generate').disabled = busy;
   $('generate').textContent = busy ? '提交中…' : '开始生成';
   $('generate-hint').textContent = hint;
+  document.querySelector('.composer')?.classList.toggle('is-busy', busy);
+  $('view-single').setAttribute('aria-busy', busy ? 'true' : 'false');
 }
 
 function showError(target, message) {
   $(target).textContent = message ?? '';
+}
+
+function setUploadStatus(message, isError = false) {
+  const el = $('upload-status');
+  el.textContent = message ?? '';
+  el.classList.toggle('error', Boolean(message) && isError);
+}
+
+// ------------------------------------------------------------------ job labels
+
+const JOB_META_KEY = 'h3-job-meta';
+
+function readJobMeta() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(JOB_META_KEY) ?? '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The jobs API never returns the prompt, so remember a snippet locally. */
+function rememberJob(jobId, prompt) {
+  if (!jobId) return;
+  const meta = readJobMeta();
+  const first = prompt.split('\n').map((line) => line.trim()).find(Boolean) ?? '未命名提示词';
+  meta[jobId] = {
+    title: first.slice(0, 40),
+    excerpt: prompt.replace(/\s+/g, ' ').trim().slice(0, 120),
+    at: Date.now()
+  };
+  const keys = Object.keys(meta).sort((a, b) => (meta[a].at ?? 0) - (meta[b].at ?? 0));
+  for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete meta[key];
+  try { localStorage.setItem(JOB_META_KEY, JSON.stringify(meta)); } catch { /* private mode */ }
 }
 
 // ------------------------------------------------------------------ auth
@@ -99,14 +135,53 @@ function showView(view) {
   state.view = drama ? 'drama' : 'single';
   $('view-single').classList.toggle('hidden', drama);
   $('view-drama').classList.toggle('hidden', !drama);
-  $('tab-single').classList.toggle('active', !drama);
-  $('tab-drama').classList.toggle('active', drama);
+  for (const [id, active] of [['tab-single', !drama], ['tab-drama', drama]]) {
+    const tab = $(id);
+    tab.classList.toggle('active', active);
+    if (active) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  }
   setDramaVisible(drama);
+  closeMenu();
+  setGpuOpen(false);
   try { localStorage.setItem('h3-view', state.view); } catch { /* private mode */ }
+  window.scrollTo(0, 0);
 }
 
 $('tab-single').addEventListener('click', () => showView('single'));
 $('tab-drama').addEventListener('click', () => showView('drama'));
+
+function closeMenu() {
+  $('app').classList.remove('menu-open');
+  $('menu-toggle').setAttribute('aria-expanded', 'false');
+}
+
+$('menu-toggle').addEventListener('click', (event) => {
+  event.stopPropagation();
+  const open = !$('app').classList.contains('menu-open');
+  $('app').classList.toggle('menu-open', open);
+  $('menu-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
+});
+
+$('main-nav').addEventListener('click', () => closeMenu());
+
+function setGpuOpen(open) {
+  $('gpu-card').classList.toggle('hidden', !open);
+  $('gpu-pill').setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (!open) return;
+  renderGpu();
+  loadGpuStats();
+}
+
+$('gpu-pill').addEventListener('click', (event) => {
+  event.stopPropagation();
+  setGpuOpen($('gpu-card').classList.contains('hidden'));
+});
+
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('#gpu-pill') && !event.target.closest('#gpu-card')) setGpuOpen(false);
+  if (!event.target.closest('#main-nav') && !event.target.closest('#menu-toggle')) closeMenu();
+});
 
 async function showApp() {
   $('login').classList.add('hidden');
@@ -164,13 +239,16 @@ function renderPod(pod) {
   stop.classList.toggle('hidden', pod.mode !== 'managed');
 
   if (pod.mode === 'external') {
-    dot.className = `dot ${pod.status === 'running' ? 'running' : 'error'}`;
+    const stateName = pod.status === 'running' ? 'running' : 'error';
+    dot.className = `dot ${stateName}`;
+    $('gpu-pill').dataset.state = stateName;
     label.textContent = pod.status === 'running' ? '外部 ComfyUI 已连接' : '外部 ComfyUI 不可达';
     $('pod-cost').textContent = '';
     return;
   }
   if (pod.mode === 'none') {
     dot.className = 'dot error';
+    $('gpu-pill').dataset.state = 'error';
     label.textContent = '未配置 GPU 控制';
     $('pod-cost').textContent = '';
     return;
@@ -186,6 +264,7 @@ function renderPod(pod) {
   };
   const [cls, text] = map[pod.status] ?? ['error', `状态：${pod.status}`];
   dot.className = `dot ${cls}`;
+  $('gpu-pill').dataset.state = cls;
   label.textContent = text;
 
   if (pod.status === 'running') {
@@ -196,11 +275,11 @@ function renderPod(pod) {
     $('pod-cost').textContent = '不计费';
   }
 
-  if (sig !== state.podSig) {
-    state.podSig = sig;
-    start.disabled = pod.status === 'running' || pod.status === 'starting';
-    stop.disabled = pod.status !== 'running' && pod.status !== 'starting';
-  }
+  if (sig !== state.podSig) state.podSig = sig;
+  // Always re-sync: a failed start/stop request leaves the button disabled
+  // locally, and the next poll must be able to re-enable it.
+  start.disabled = pod.status === 'running' || pod.status === 'starting';
+  stop.disabled = pod.status !== 'running' && pod.status !== 'starting';
 }
 
 $('pod-start').addEventListener('click', async () => {
@@ -209,8 +288,9 @@ $('pod-start').addEventListener('click', async () => {
   try {
     await api('/api/pod/start', { method: 'POST' });
     $('pod-status').textContent = 'GPU 启动中';
+    toast('GPU 启动中，冷启动约 4–5 分钟', { type: 'success' });
   } catch (err) {
-    alert(err.message);
+    toast(err.message, { type: 'error' });
   }
   await refresh();
 });
@@ -221,8 +301,9 @@ $('pod-stop').addEventListener('click', async () => {
   try {
     await api('/api/pod/stop', { method: 'POST' });
     $('pod-status').textContent = 'GPU 已停止';
+    toast('GPU 已停止，不再计费', { type: 'success' });
   } catch (err) {
-    alert(err.message);
+    toast(err.message, { type: 'error' });
   }
   await refresh();
 });
@@ -243,14 +324,14 @@ function gpuVisible() {
 }
 
 function renderGpu() {
-  const card = $('gpu-card');
+  const data = $('gpu-data');
   if (!gpuVisible()) {
-    card.classList.add('hidden');
+    data.classList.add('hidden');
     state.gpu = null;
     state.gpuSamples = [];
     return;
   }
-  card.classList.remove('hidden');
+  data.classList.remove('hidden');
 
   const pod = state.pod;
   const gpu = state.gpu;
@@ -346,6 +427,7 @@ async function loadOptions() {
   fillSelect('aspect', data.aspect_ratio, '16:9 (Widescreen)');
   fillSelect('sampler', data.sampler_name, 'euler');
   fillSelect('scheduler', data.scheduler, 'simple');
+  updateParamsSummary();
 }
 
 function fillSelect(id, options, preferred) {
@@ -421,8 +503,6 @@ function renderMedia() {
         : ''}
     </div>
   ` : '';
-
-  if (state.config.r2) renderLibrary();
 }
 
 $('image-grid').addEventListener('click', (event) => {
@@ -460,12 +540,12 @@ function openViewer(item) {
   $('view-body').innerHTML = media;
   const download = $('view-download');
   download.href = item.assetId ? `/api/assets/${item.assetId}/download` : url;
-  $('view-dialog').classList.remove('hidden');
+  openModal('view-dialog');
 }
 
 function closeViewer() {
+  closeModal('view-dialog');
   $('view-body').innerHTML = '';
-  $('view-dialog').classList.add('hidden');
 }
 
 $('view-close').addEventListener('click', closeViewer);
@@ -473,10 +553,22 @@ $('view-dialog').addEventListener('click', (event) => {
   if (event.target.id === 'view-dialog') closeViewer();
 });
 document.addEventListener('keydown', (event) => {
+  trapFocus(event);
   if (event.key !== 'Escape') return;
-  if (!$('view-dialog').classList.contains('hidden')) closeViewer();
-  else if (state.pickOpen) closeLibraryPicker();
-  else if (!$('settings-dialog').classList.contains('hidden')) closeSettings();
+  const modal = topModal();
+  if (modal) {
+    if (modal.id === 'view-dialog') closeViewer();
+    else if (modal.id === 'library-dialog') closeLibraryPicker();
+    else if (modal.id === 'drama-asset-dialog') closeDramaModal();
+    else if (modal.id === 'settings-dialog') closeSettings();
+    else modal.classList.add('hidden');
+    return;
+  }
+  if ($('app').classList.contains('menu-open')) {
+    closeMenu();
+    return;
+  }
+  setGpuOpen(false);
 });
 
 $('image-grid').addEventListener('click', (event) => {
@@ -539,32 +631,33 @@ async function uploadFiles(files, kind) {
   if (kind === 'video') list.splice(1);
   const room = limits[kind];
   if (room <= 0) {
-    showError('form-error', kind === 'image' ? '参考图最多 9 张' : kind === 'audio' ? '参考音频最多 3 个' : '参考视频最多 1 个');
+    setUploadStatus(kind === 'image' ? '参考图最多 9 张' : kind === 'audio' ? '参考音频最多 3 个' : '参考视频最多 1 个', true);
     return;
   }
   const accepted = list.slice(0, room);
-  if (list.length > room) showError('form-error', `超出数量上限，只上传前 ${room} 个`);
+  let failure = list.length > room ? `超出数量上限，只上传前 ${room} 个` : '';
 
   for (const file of accepted) {
     const maxMb = state.config.maxUploadMb ?? 100;
     if (file.size > maxMb * 1024 * 1024) {
-      showError('form-error', `${file.name} 超过 ${maxMb} MB`);
+      failure = `${file.name} 超过 ${maxMb} MB`;
       continue;
     }
     state.uploading += 1;
-    $('upload-status').textContent = `上传中…（${state.uploading} 个）`;
+    setUploadStatus(`上传中…（${state.uploading} 个）`);
     try {
       const data = await storeFile(file, kind);
       addEntry(toEntry(data, kind));
       if (data.id) state.library.unshift(data);
       renderMedia();
     } catch (err) {
-      showError('form-error', `${file.name}：${err.message}`);
+      failure = `${file.name}：${err.message}`;
     } finally {
       state.uploading -= 1;
     }
   }
-  $('upload-status').textContent = state.uploading ? `上传中…（${state.uploading} 个）` : '';
+  if (state.uploading) setUploadStatus(`上传中…（${state.uploading} 个）`);
+  else setUploadStatus(failure, Boolean(failure));
   // New uploads are library assets too; keep the picker's copy in sync.
   if (state.config.r2 && accepted.length) await loadLibrary();
 }
@@ -613,16 +706,16 @@ function openLibraryPicker() {
   for (const entry of [...state.images, ...state.audios, ...(state.video ? [state.video] : [])]) {
     if (entry.assetId && state.pickById[entry.kind]) state.pickById[entry.kind].add(entry.assetId);
   }
-  $('library-dialog').classList.remove('hidden');
   $('pick-hint').textContent = '';
   renderPicker();
+  openModal('library-dialog');
   loadLibrary(); // refresh in the background
 }
 
 function closeLibraryPicker() {
   state.pickOpen = false;
-  $('library-dialog').classList.add('hidden');
   $('pick-hint').textContent = '';
+  closeModal('library-dialog');
 }
 
 function renderPicker() {
@@ -830,7 +923,7 @@ async function openSettings() {
   state.settingsFolders = [];
   updateSettingsPreview();
   renderSettingsTree();
-  $('settings-dialog').classList.remove('hidden');
+  openModal('settings-dialog');
   $('settings-result-folder').focus();
   try {
     // Results are library items too, so this also lists folders used before.
@@ -842,9 +935,9 @@ async function openSettings() {
 }
 
 function closeSettings() {
-  $('settings-dialog').classList.add('hidden');
   $('settings-hint').textContent = '';
   $('settings-new-row').classList.add('hidden');
+  closeModal('settings-dialog');
 }
 
 async function createSettingsFolder() {
@@ -930,6 +1023,7 @@ $('settings-save').addEventListener('click', async () => {
     });
     state.config.resultFolder = data.resultFolder ?? '';
     closeSettings();
+    toast('设置已保存', { type: 'success' });
   } catch (err) {
     $('settings-hint').textContent = err.message;
   } finally {
@@ -956,6 +1050,28 @@ const updateCount = () => {
   $('prompt-count').textContent = `${$('prompt').value.length} 字符`;
 };
 $('prompt').addEventListener('input', updateCount);
+
+$('prompt').addEventListener('keydown', (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.key !== 'Enter') return;
+  event.preventDefault();
+  $('generate').click();
+});
+
+function updateParamsSummary() {
+  const aspect = ($('aspect').value || '').split(' ')[0];
+  const duration = $('duration').value;
+  const steps = $('steps').value;
+  $('params-summary').textContent = [
+    aspect,
+    duration ? `${duration} 秒` : '',
+    steps ? `${steps} 步` : ''
+  ].filter(Boolean).join(' · ');
+}
+
+for (const id of ['aspect', 'duration', 'steps']) {
+  $(id).addEventListener('input', updateParamsSummary);
+  $(id).addEventListener('change', updateParamsSummary);
+}
 
 $('load-example').addEventListener('click', async () => {
   try {
@@ -1009,48 +1125,81 @@ async function refresh() {
     if (state.view === 'drama') refreshDrama().catch(() => {});
   } catch (err) {
     $('pod-dot').className = 'dot error';
+    $('gpu-pill').dataset.state = 'error';
     $('pod-status').textContent = err.message;
   }
 }
 
+const ACTIVE_STATUSES = ['queued', 'waking', 'uploading', 'submitting', 'generating', 'downloading'];
+const JOB_PHASES = ['queued', 'waking', 'uploading', 'submitting', 'generating', 'downloading'];
+
+function jobPhase(status) {
+  if (status === 'done') return 6;
+  const index = JOB_PHASES.indexOf(status);
+  return index < 0 ? 0 : index + 1;
+}
+
 function renderJobs(jobs) {
-  const sig = jobs.map((j) => `${j.id}:${j.status}:${j.error ?? ''}`).join('|');
+  const meta = readJobMeta();
+  const sig = jobs
+    .map((job) => [
+      job.id,
+      job.status,
+      job.error ?? '',
+      job.progress?.completed ?? '',
+      job.progress?.total ?? '',
+      meta[job.id]?.title ?? ''
+    ].join(':'))
+    .join('|');
   if (sig === state.jobSig) return;
   state.jobSig = sig;
 
   const container = $('jobs');
   if (!jobs.length) {
-    container.innerHTML = '<p class="muted">还没有任务</p>';
+    container.innerHTML = `
+      <div class="empty">
+        <b>还没有任务</b>
+        <span>写好提示词后按 Ctrl / ⌘ + Enter，或点下方「开始生成」。</span>
+        <button class="btn ghost sm" type="button" data-focus-prompt>写第一条提示词</button>
+      </div>
+    `;
     return;
   }
 
   container.innerHTML = jobs.map((job) => {
     const label = STATUS_LABEL[job.status] ?? job.status;
+    const info = meta[job.id];
+    const title = info?.title || `任务 #${job.id.slice(0, 8)}`;
     const bits = [
-      `${job.duration}s`,
-      `${Number(job.megapixels).toFixed(1)} MP`,
+      job.duration ? `${job.duration}s` : null,
+      Number.isFinite(job.megapixels) ? `${Number(job.megapixels).toFixed(1)} MP` : null,
       job.images ? `${job.images} 图` : null,
       job.audios ? `${job.audios} 音频` : null,
       job.video ? '1 视频' : null,
-      `seed ${job.seed}`
+      job.seed ? `seed ${job.seed}` : null
     ].filter(Boolean);
 
     const actions = [];
     if (job.status === 'done') {
       actions.push(`<a href="/api/jobs/${job.id}/stream" target="_blank" rel="noopener">预览</a>`);
       actions.push(`<a href="/api/jobs/${job.id}/result">下载</a>`);
-    } else if (['queued', 'waking', 'uploading', 'submitting', 'generating', 'downloading'].includes(job.status)) {
+    } else if (ACTIVE_STATUSES.includes(job.status)) {
       actions.push(`<button class="ghost small" type="button" data-cancel="${job.id}">取消</button>`);
     }
 
+    const phase = jobPhase(job.status);
     return `
       <div class="job">
         <div class="job-top">
           <span class="pill ${job.status}">${label}</span>
-          <span class="tiny muted">#${job.id.slice(0, 8)}</span>
+          <span class="job-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
           <span class="time">${fmtTime(job.createdAt)}</span>
         </div>
-        <div class="job-meta muted tiny">${bits.map(escapeHtml).join(' · ')}</div>
+        ${info?.excerpt ? `<p class="job-excerpt">${escapeHtml(info.excerpt)}</p>` : ''}
+        <div class="job-meta muted tiny">#${job.id.slice(0, 8)}${bits.length ? ` · ${bits.map(escapeHtml).join(' · ')}` : ''}</div>
+        ${ACTIVE_STATUSES.includes(job.status) && phase
+          ? `<progress max="6" value="${phase}" aria-label="进度"></progress>`
+          : ''}
         ${job.error ? `<p class="error">${escapeHtml(job.error)}</p>` : ''}
         ${actions.length ? `<div class="job-actions">${actions.join('')}</div>` : ''}
         ${job.status === 'done' ? `<video controls preload="none" src="/api/jobs/${job.id}/stream"></video>` : ''}
@@ -1060,14 +1209,19 @@ function renderJobs(jobs) {
 }
 
 $('jobs').addEventListener('click', async (event) => {
+  if (event.target.closest('[data-focus-prompt]')) {
+    $('prompt').focus();
+    return;
+  }
   const button = event.target.closest('[data-cancel]');
   if (!button) return;
   if (!confirm('取消这个任务？')) return;
   button.disabled = true;
   try {
     await api(`/api/jobs/${button.dataset.cancel}/cancel`, { method: 'POST' });
+    toast('已取消任务', { type: 'success' });
   } catch (err) {
-    alert(err.message);
+    toast(err.message, { type: 'error' });
   }
   state.jobSig = '';
   await refresh();
@@ -1099,7 +1253,7 @@ $('generate').addEventListener('click', async () => {
 
   setBusy(true, '提交后会先唤醒 GPU（若已停止），冷启动约 4–5 分钟');
   try {
-    await api('/api/jobs', {
+    const data = await api('/api/jobs', {
       method: 'POST',
       body: {
         prompt,
@@ -1111,7 +1265,9 @@ $('generate').addEventListener('click', async () => {
         }
       }
     });
+    rememberJob(data.jobId ?? data.id, prompt);
     state.jobSig = '';
+    toast('任务已提交，队列会自动唤醒 GPU', { type: 'success' });
     await refresh();
   } catch (err) {
     showError('form-error', err.message);

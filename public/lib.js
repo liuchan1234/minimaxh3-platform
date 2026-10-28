@@ -1,4 +1,4 @@
-// Shared helpers for the single-shot and drama tabs.
+// Shared helpers for the single-shot and drama workspaces.
 
 export function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
@@ -52,4 +52,88 @@ export function formatDuration(seconds) {
   const minutes = Math.floor(total / 60);
   const rest = total % 60;
   return minutes ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`;
+}
+
+// ------------------------------------------------------------------ toasts
+
+export function toast(message, { type = 'info', timeout = 3200 } = {}) {
+  const root = document.getElementById('toast-root');
+  if (!root || !message) return;
+  while (root.children.length >= 3) root.firstElementChild?.remove();
+
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  el.textContent = message;
+  el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  root.append(el);
+  requestAnimationFrame(() => el.classList.add('toast-in'));
+
+  let done = false;
+  const dismiss = () => {
+    if (done) return;
+    done = true;
+    el.classList.remove('toast-in');
+    el.classList.add('toast-out');
+    setTimeout(() => el.remove(), 220);
+  };
+  const timer = setTimeout(dismiss, timeout);
+  el.addEventListener('click', () => {
+    clearTimeout(timer);
+    dismiss();
+  });
+}
+
+// ------------------------------------------------------------------ modals
+
+const modalState = new Map();
+
+export function topModal() {
+  const list = [...document.querySelectorAll('.modal:not(.hidden)')];
+  return list.at(-1) ?? null;
+}
+
+export function openModal(id, { onClose } = {}) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const entry = modalState.get(id) ?? { lastFocus: document.activeElement };
+  if (onClose) entry.onClose = onClose;
+  modalState.set(id, entry);
+  el.classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  requestAnimationFrame(() => {
+    if (el.classList.contains('hidden')) return;
+    const focusable = el.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href]');
+    focusable?.focus();
+  });
+}
+
+export function closeModal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.add('hidden');
+  if (!document.querySelector('.modal:not(.hidden)')) document.body.classList.remove('modal-open');
+  const entry = modalState.get(id);
+  modalState.delete(id);
+  entry?.onClose?.();
+  if (entry?.lastFocus && document.contains(entry.lastFocus)) entry.lastFocus.focus();
+}
+
+export function trapFocus(event) {
+  if (event.key !== 'Tab') return;
+  const modal = topModal();
+  if (!modal) return;
+  const box = modal.querySelector('.modal-box') ?? modal;
+  const items = [...box.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  )].filter((el) => el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
