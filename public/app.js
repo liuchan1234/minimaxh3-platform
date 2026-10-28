@@ -55,10 +55,10 @@ const state = {
   direct: true,
   library: [],
   folders: [],
-  libraryKind: 'image',
-  libraryFolder: '',
-  moveAssetId: null,
-  librarySig: '',
+  pickOpen: false,
+  pickKind: 'image',
+  pickFolder: '',
+  pickById: { image: new Set(), audio: new Set(), video: new Set() },
   view: 'single',
   pod: null,
   gpu: null,
@@ -363,7 +363,7 @@ async function loadConfig() {
   } catch {
     state.config = { r2: false, maxUploadMb: 100 };
   }
-  $('library-card').classList.toggle('hidden', !state.config.r2);
+  $('open-library').classList.toggle('hidden', !state.config.r2);
   $('storage-hint').textContent = state.config.r2
     ? '素材存在 Cloudflare R2，直传不经过服务器'
     : '素材暂存在服务器（未配置 R2）';
@@ -466,7 +466,9 @@ $('view-dialog').addEventListener('click', (event) => {
   if (event.target.id === 'view-dialog') closeViewer();
 });
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !$('view-dialog').classList.contains('hidden')) closeViewer();
+  if (event.key !== 'Escape') return;
+  if (!$('view-dialog').classList.contains('hidden')) closeViewer();
+  else if (state.pickOpen) closeLibraryPicker();
 });
 
 $('image-grid').addEventListener('click', (event) => {
@@ -478,7 +480,8 @@ $('image-grid').addEventListener('click', (event) => {
 });
 
 async function uploadToR2(file, kind) {
-  const folder = state.libraryFolder;
+  // Uploads land at the library root; /assets is where folders are managed.
+  const folder = '';
   const presign = await api('/api/assets/presign', {
     method: 'POST',
     body: { name: file.name, kind, size: file.size, folder }
@@ -511,7 +514,7 @@ async function storeFile(file, kind) {
   }
   const form = new FormData();
   form.append('kind', kind);
-  form.append('folder', state.libraryFolder);
+  form.append('folder', '');
   form.append('file', file);
   return api(state.config.r2 ? '/api/assets/upload' : '/api/uploads', { method: 'POST', body: form });
 }
@@ -554,237 +557,184 @@ async function uploadFiles(files, kind) {
     }
   }
   $('upload-status').textContent = state.uploading ? `上传中…（${state.uploading} 个）` : '';
-  // Pick up new folders (an upload into a fresh folder registers it server-side).
+  // New uploads are library assets too; keep the picker's copy in sync.
   if (state.config.r2 && accepted.length) await loadLibrary();
 }
 
-// ------------------------------------------------------------------ library (R2)
+// ------------------------------------------------------------------ library picker
 
 const KIND_LABEL = { image: '图片', audio: '音频', video: '视频' };
 const KIND_ICON = { image: '', audio: '🎵', video: '🎬' };
+const KIND_LIMIT = { image: 9, audio: 3, video: 1 };
+const KIND_REF = { image: '参考图', audio: '参考音频', video: '参考视频' };
 
-const selectedAssetIds = () => new Set(
-  [...state.images, ...state.audios, state.video]
-    .filter(Boolean)
-    .map((item) => item.assetId)
-    .filter(Boolean)
-);
+/** Entries that came from the "＋ 参考图/音频/视频" uploads, not the library. */
+function localEntries(kind) {
+  const list = kind === 'image'
+    ? state.images
+    : kind === 'audio'
+      ? state.audios
+      : (state.video ? [state.video] : []);
+  return list.filter((item) => !item.assetId);
+}
+
+function pickedEntries(kind) {
+  const ids = state.pickById[kind];
+  return state.library.filter((item) => item.kind === kind && ids.has(item.id));
+}
 
 async function loadLibrary() {
   if (!state.config.r2) return;
   try {
-    const data = await api('/api/assets');
+    // The picker also serves as the library browser, so ask for a full page.
+    const data = await api('/api/assets?limit=500');
     state.library = data.assets ?? [];
     state.folders = data.folders ?? [];
-    renderLibrary();
+    if (state.pickOpen) renderPicker();
   } catch (err) {
-    $('library-status').textContent = err.message;
+    if (state.pickOpen) $('pick-status').textContent = err.message;
   }
 }
 
-function renderLibrary() {
-  const kind = state.libraryKind;
-  const folder = state.libraryFolder;
+function openLibraryPicker() {
+  if (!state.config.r2) return;
+  state.pickOpen = true;
+  state.pickKind = 'image';
+  state.pickFolder = '';
+  state.pickById = { image: new Set(), audio: new Set(), video: new Set() };
+  for (const entry of [...state.images, ...state.audios, ...(state.video ? [state.video] : [])]) {
+    if (entry.assetId && state.pickById[entry.kind]) state.pickById[entry.kind].add(entry.assetId);
+  }
+  $('library-dialog').classList.remove('hidden');
+  $('pick-hint').textContent = '';
+  renderPicker();
+  loadLibrary(); // refresh in the background
+}
+
+function closeLibraryPicker() {
+  state.pickOpen = false;
+  $('library-dialog').classList.add('hidden');
+  $('pick-hint').textContent = '';
+}
+
+function renderPicker() {
+  if (!state.pickOpen) return;
+  const kind = state.pickKind;
+  const folder = state.pickFolder;
   const all = state.library.filter((item) => item.kind === kind);
-  const items = folder
-    ? all.filter((item) => item.folder === folder || item.folder.startsWith(`${folder}/`))
-    : all;
-  const selected = selectedAssetIds();
+  const items = folder === ''
+    ? all
+    : folder === '__none__'
+      ? all.filter((item) => !item.folder)
+      : all.filter((item) => item.folder === folder || item.folder?.startsWith(`${folder}/`));
+  const picked = state.pickById[kind];
+  const local = localEntries(kind).length;
+  const room = Math.max(0, KIND_LIMIT[kind] - local);
 
-  $('library-status').textContent =
-    `${items.length} 个${KIND_LABEL[kind]}素材${folder ? ` · ${folder}` : ''}`;
+  document.querySelectorAll('[data-pick-kind]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.pickKind === kind);
+  });
 
-  const chips = [{ path: '', label: '全部', count: all.length }].concat(
-    state.folders.map((entry) => ({
-      path: entry.path,
-      label: entry.path,
-      count: entry.counts?.[kind] ?? 0
-    }))
-  );
-  $('folder-list').innerHTML = chips.map((chip) => `
-    <button class="ghost small folder-chip${chip.path === folder ? ' active' : ''}" type="button"
-      data-folder="${escapeHtml(chip.path)}" title="${escapeHtml(chip.path || '根目录')}">
-      ${chip.path ? '📁 ' : ''}${escapeHtml(chip.label)}${chip.path ? ` (${chip.count})` : ''}
-    </button>
-  `).join('');
-  $('folder-rename').classList.toggle('hidden', !folder);
-  $('folder-delete').classList.toggle('hidden', !folder);
+  const options = [
+    '<option value="">全部文件夹</option>',
+    '<option value="__none__">未分类</option>'
+  ].concat(state.folders.map((entry) => `<option value="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</option>`));
+  const select = $('pick-folder');
+  select.innerHTML = options.join('');
+  select.value = folder;
 
-  $('library-grid').innerHTML = items.map((item) => {
-    const isSelected = selected.has(item.id);
+  $('pick-status').textContent = `${items.length} 个${KIND_LABEL[kind]}素材`;
+  $('pick-count').textContent =
+    `${KIND_REF[kind]}已选 ${picked.size}/${room}${local ? ` · 另有 ${local} 个上传文件` : ''}`;
+
+  $('pick-grid').innerHTML = items.length ? items.map((item) => {
     const preview = item.kind === 'image'
       ? `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.name)}" loading="lazy">`
       : item.kind === 'video'
         ? `<video class="asset-thumb" src="${escapeHtml(item.url)}" preload="metadata" muted playsinline></video><span class="play-badge">▶</span>`
         : `<span class="asset-glyph">${KIND_ICON[item.kind]}</span>`;
-    const folderTag = item.folder && !folder
+    const folderTag = item.folder
       ? `<span class="asset-folder">📁 ${escapeHtml(item.folder)}</span>`
       : '';
     return `
-      <div class="asset${isSelected ? ' selected' : ''}" data-asset="${item.id}" title="${escapeHtml(item.name)}">
+      <div class="asset pick-asset${picked.has(item.id) ? ' selected' : ''}" data-pick="${item.id}" title="${escapeHtml(item.name)}">
         ${preview}
         ${folderTag}
         <span class="asset-name">${escapeHtml(item.name)}</span>
-        <button class="view" type="button" data-view-asset="${item.id}" title="预览">🔍</button>
-        <button class="move" type="button" data-move-asset="${item.id}" title="移动到文件夹">📁</button>
-        <button class="remove" type="button" data-delete-asset="${item.id}" title="从素材库删除">×</button>
+        <span class="pick-check">${picked.has(item.id) ? '✓' : ''}</span>
       </div>
     `;
-  }).join('');
-
-  document.querySelectorAll('[data-library-kind]').forEach((button) => {
-    button.classList.toggle('active', button.dataset.libraryKind === kind);
-  });
+  }).join('') : '<p class="muted pick-empty">这个分类下还没有素材，可以先去「资产管理」上传或建文件夹。</p>';
 }
 
-document.querySelectorAll('[data-library-kind]').forEach((button) => {
+/** Keep uploaded files and library picks in their current order, drop unpicked. */
+function mergePicked(existing, chosen, kind) {
+  const ids = state.pickById[kind];
+  const kept = existing.filter((item) => !item.assetId || ids.has(item.assetId));
+  const have = new Set(kept.filter((item) => item.assetId).map((item) => item.assetId));
+  return [...kept, ...chosen.filter((item) => !have.has(item.assetId))];
+}
+
+$('open-library').addEventListener('click', openLibraryPicker);
+$('pick-close').addEventListener('click', closeLibraryPicker);
+$('pick-cancel').addEventListener('click', closeLibraryPicker);
+$('library-dialog').addEventListener('click', (event) => {
+  if (event.target.id === 'library-dialog') closeLibraryPicker();
+});
+
+document.querySelectorAll('[data-pick-kind]').forEach((button) => {
   button.addEventListener('click', () => {
-    state.libraryKind = button.dataset.libraryKind;
-    renderLibrary();
+    state.pickKind = button.dataset.pickKind;
+    $('pick-hint').textContent = '';
+    renderPicker();
   });
 });
 
-$('folder-list').addEventListener('click', (event) => {
-  const button = event.target.closest('[data-folder]');
-  if (!button) return;
-  state.libraryFolder = button.dataset.folder;
-  renderLibrary();
+$('pick-folder').addEventListener('change', (event) => {
+  state.pickFolder = event.target.value;
+  renderPicker();
 });
 
-$('folder-new').addEventListener('click', async () => {
-  const name = prompt('新建文件夹（可用 / 分隔多级，例如 人物/主角）');
-  if (name === null) return;
-  try {
-    const created = await api('/api/assets/folders', { method: 'POST', body: { path: name } });
-    state.libraryFolder = created.path;
-    await loadLibrary();
-  } catch (err) {
-    alert(err.message);
-  }
-});
-
-$('folder-rename').addEventListener('click', async () => {
-  const from = state.libraryFolder;
-  if (!from) return;
-  const to = prompt(`把「${from}」重命名为：`, from);
-  if (to === null || !to.trim() || to.trim() === from) return;
-  try {
-    const result = await api('/api/assets/folders', { method: 'PATCH', body: { from, to } });
-    state.libraryFolder = result.path ?? to.trim();
-    await loadLibrary();
-  } catch (err) {
-    alert(err.message);
-  }
-});
-
-$('folder-delete').addEventListener('click', async () => {
-  const path = state.libraryFolder;
-  if (!path) return;
-  if (!confirm(`删除文件夹「${path}」？（只能删空文件夹）`)) return;
-  try {
-    await api(`/api/assets/folders?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
-    state.libraryFolder = '';
-    await loadLibrary();
-  } catch (err) {
-    alert(err.message);
-  }
-});
-
-// ------------------------------------------------------------------ move dialog
-
-function closeMoveDialog() {
-  state.moveAssetId = null;
-  $('move-dialog').classList.add('hidden');
-}
-
-function openMoveDialog(assetId) {
-  const asset = state.library.find((item) => item.id === assetId);
-  if (!asset) return;
-  state.moveAssetId = assetId;
-  const options = ['<option value="">根目录</option>'].concat(
-    state.folders.map((entry) => `<option value="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</option>`)
-  );
-  $('move-folder').innerHTML = options.join('');
-  $('move-folder').value = asset.folder || '';
-  $('move-folder-new').value = '';
-  $('move-dialog').classList.remove('hidden');
-  $('move-folder-new').focus();
-}
-
-$('move-cancel').addEventListener('click', closeMoveDialog);
-$('move-dialog').addEventListener('click', (event) => {
-  if (event.target.id === 'move-dialog') closeMoveDialog();
-});
-
-$('move-confirm').addEventListener('click', async () => {
-  const id = state.moveAssetId;
-  if (!id) return;
-  const folder = $('move-folder-new').value.trim() || $('move-folder').value;
-  $('move-confirm').disabled = true;
-  try {
-    await api(`/api/assets/${id}`, { method: 'PATCH', body: { folder } });
-    closeMoveDialog();
-    await loadLibrary();
-  } catch (err) {
-    alert(err.message);
-  } finally {
-    $('move-confirm').disabled = false;
-  }
-});
-
-$('library-grid').addEventListener('click', async (event) => {
-  const view = event.target.closest('[data-view-asset]');
-  if (view) {
-    event.stopPropagation();
-    const asset = state.library.find((item) => item.id === view.dataset.viewAsset);
-    if (asset) openViewer(asset);
-    return;
-  }
-
-  const move = event.target.closest('[data-move-asset]');
-  if (move) {
-    event.stopPropagation();
-    openMoveDialog(move.dataset.moveAsset);
-    return;
-  }
-
-  const del = event.target.closest('[data-delete-asset]');
-  if (del) {
-    event.stopPropagation();
-    if (!confirm('从素材库删除这个文件？')) return;
-    try {
-      await api(`/api/assets/${del.dataset.deleteAsset}`, { method: 'DELETE' });
-      state.library = state.library.filter((item) => item.id !== del.dataset.deleteAsset);
-      state.images = state.images.filter((item) => item.assetId !== del.dataset.deleteAsset);
-      state.audios = state.audios.filter((item) => item.assetId !== del.dataset.deleteAsset);
-      if (state.video?.assetId === del.dataset.deleteAsset) state.video = null;
-      renderMedia();
-    } catch (err) {
-      alert(err.message);
-    }
-    return;
-  }
-
-  const tile = event.target.closest('[data-asset]');
+$('pick-grid').addEventListener('click', (event) => {
+  const tile = event.target.closest('[data-pick]');
   if (!tile) return;
-  const asset = state.library.find((item) => item.id === tile.dataset.asset);
-  if (!asset) return;
-
-  const already = [...state.images, ...state.audios, state.video].some((item) => item?.assetId === asset.id);
-  if (already) {
-    state.images = state.images.filter((item) => item.assetId !== asset.id);
-    state.audios = state.audios.filter((item) => item.assetId !== asset.id);
-    if (state.video?.assetId === asset.id) state.video = null;
+  const kind = state.pickKind;
+  const picked = state.pickById[kind];
+  const id = tile.dataset.pick;
+  if (picked.has(id)) {
+    picked.delete(id);
   } else {
-    const room = asset.kind === 'image' ? 9 - state.images.length
-      : asset.kind === 'audio' ? 3 - state.audios.length
-        : state.video ? 0 : 1;
-    if (room <= 0) {
-      showError('form-error', `参考${KIND_LABEL[asset.kind]}数量已达上限`);
+    const room = KIND_LIMIT[kind] - localEntries(kind).length;
+    if (picked.size >= room) {
+      $('pick-hint').textContent = room <= 0
+        ? `${KIND_REF[kind]}最多 ${KIND_LIMIT[kind]} 个，本地上传已经占满`
+        : `${KIND_REF[kind]}最多 ${KIND_LIMIT[kind]} 个（本地上传的也算在内）`;
       return;
     }
-    addEntry(toEntry(asset, asset.kind));
+    picked.add(id);
   }
+  $('pick-hint').textContent = '';
+  renderPicker();
+});
+
+$('pick-confirm').addEventListener('click', () => {
+  const chosen = {
+    image: pickedEntries('image').map((item) => toEntry(item, 'image')),
+    audio: pickedEntries('audio').map((item) => toEntry(item, 'audio')),
+    video: pickedEntries('video').map((item) => toEntry(item, 'video'))
+  };
+  for (const kind of Object.keys(KIND_LIMIT)) {
+    const local = localEntries(kind).length;
+    if (local + chosen[kind].length > KIND_LIMIT[kind]) {
+      $('pick-hint').textContent =
+        `${KIND_REF[kind]}最多 ${KIND_LIMIT[kind]} 个：上传已有 ${local} 个，素材库又选了 ${chosen[kind].length} 个`;
+      return;
+    }
+  }
+  state.images = mergePicked(state.images, chosen.image, 'image');
+  state.audios = mergePicked(state.audios, chosen.audio, 'audio');
+  state.video = chosen.video[0] ?? (state.video && !state.video.assetId ? state.video : null);
+  closeLibraryPicker();
   renderMedia();
 });
 
