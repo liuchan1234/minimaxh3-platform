@@ -235,6 +235,60 @@ main {
 .file-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-item button { padding: 2px 8px; font-size: 12px; }
 
+button.ghost.active { border-color: var(--accent); color: var(--accent); background: rgba(45, 212, 191, .08); }
+
+.library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.library-grid:empty { margin-top: 0; }
+
+.asset {
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+}
+.asset:hover { border-color: var(--accent); }
+.asset.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(45, 212, 191, .35); }
+.asset img { width: 100%; height: 100%; object-fit: cover; display: block; flex: 1; min-height: 0; }
+.asset .asset-glyph { flex: 1; display: grid; place-items: center; font-size: 26px; }
+.asset .asset-name {
+  font-size: 11px;
+  padding: 3px 6px;
+  color: var(--muted);
+  background: rgba(0, 0, 0, .35);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.asset .remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .65);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: opacity .15s;
+}
+.asset:hover .remove { opacity: 1; }
+.asset .remove:hover { background: var(--danger); }
+
 /* ---------------------------------------------------------------- params */
 
 .param-grid {

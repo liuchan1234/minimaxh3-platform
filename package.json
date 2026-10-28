@@ -14,6 +14,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "aws4fetch": "1.0.20",
     "express": "4.21.2",
     "multer": "2.0.2"
   }

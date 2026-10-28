@@ -7,12 +7,13 @@ const TERMINAL = new Set(['done', 'failed', 'canceled', 'interrupted']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class JobManager {
-  constructor({ store, runpod, comfyFactory, template, config }) {
+  constructor({ store, runpod, comfyFactory, template, config, assets = null }) {
     this.store = store;
     this.runpod = runpod;
     this.comfyFactory = comfyFactory;
     this.template = template;
     this.config = config;
+    this.assets = assets;
     this.jobs = [];
     this.active = null;
     this.persistChain = Promise.resolve();
@@ -98,6 +99,7 @@ export class JobManager {
     }
 
     for (const entry of all) {
+      if (entry.key) continue; // R2 assets are verified when they are committed
       const file = this.store.path('uploads', entry.storedName);
       await fsp.access(file).catch(() => {
         throw Object.assign(new Error(`上传文件已过期：${entry.originalName}`), { status: 400 });
@@ -215,8 +217,14 @@ export class JobManager {
     const prefix = job.id.slice(0, 8);
 
     const push = async (entry, index, kind) => {
-      const ext = path.extname(entry.storedName).toLowerCase() || '.bin';
+      const source = entry.key ?? entry.storedName;
+      const ext = path.extname(source).toLowerCase() || '.bin';
       const name = `h3_${prefix}_${kind}${index}${ext}`;
+      if (entry.key) {
+        const buffer = await this.assets.buffer(entry.key);
+        const result = await comfy.uploadBlob(new Blob([buffer]), name);
+        return result.name;
+      }
       const result = await comfy.upload(this.store.path('uploads', entry.storedName), name);
       return result.name;
     };
@@ -257,13 +265,24 @@ export class JobManager {
     const storedName = `${job.id}.mp4`;
     await fsp.writeFile(this.store.path('results', storedName), buffer);
 
+    let archived = null;
+    if (this.assets?.enabled) {
+      try {
+        archived = await this.assets.saveResult({ jobId: job.id, buffer, filename: output.filename });
+      } catch (err) {
+        console.error('[jobs] 成片存入 R2 失败（本地副本保留）', err.message);
+      }
+    }
+
     await this.touch(job, {
       status: 'done',
       finishedAt: Date.now(),
       result: {
         filename: output.filename,
         size: buffer.length,
-        storedName
+        storedName,
+        r2Key: archived?.key ?? null,
+        assetId: archived?.id ?? null
       }
     });
     console.log(`[jobs] 完成 ${job.id} -> ${output.filename} (${buffer.length} bytes)`);

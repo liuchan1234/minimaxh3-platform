@@ -13,6 +13,7 @@
 | 登录 | 单一共享密码，签名 HttpOnly cookie，7 天有效 |
 | GPU 控制 | 页面顶部启动/停止 pod，显示运行时长与估算花费 |
 | 参考素材 | 图片 ≤ 9、音频 ≤ 3、视频 ≤ 1，拖不上就直接点按上传 |
+| 素材库 | 配了 R2 后图片/音频/视频永久保存，下次生成直接点选复用 |
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
 | 恢复 | pod 停着会自动唤醒；pod 被删会按 payload 重建（每小时最多 2 次） |
@@ -112,6 +113,46 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等 GPU 就绪的超时 |
 | `COMFY_POLL_MS` | 否 | `3000` | 轮询 `/history` 的间隔 |
 | `POD_HOURLY_USD` | 否 | `0.89` | 只用于页面估算，不影响计费 |
+| `R2_ACCOUNT_ID` | 否 | — | Cloudflare 账户 ID（R2 概览页右侧） |
+| `R2_ACCESS_KEY_ID` | 否 | — | R2 API Token 的 Access Key ID |
+| `R2_SECRET_ACCESS_KEY` | 否 | — | R2 API Token 的 Secret（只存服务端） |
+| `R2_BUCKET` | 否 | — | 存储桶名称 |
+| `R2_ENDPOINT` | 否 | 自动 | 欧盟/自定义 endpoint，一般不用填 |
+
+四个 R2 变量缺任何一个都会退回本地卷存储，素材库面板自动隐藏。
+
+## 素材存储（Cloudflare R2）
+
+不配也能用：上传走 Railway 中转，存在 `/data` 卷里。配了之后浏览器拿到服务器签发的临时地址，**直接把文件 PUT 进桶里**，Railway 只记一条元数据；成片也会在 R2 存一份，页面里的「预览 / 下载」是 302 跳到签名 URL，不占 Railway 流量。
+
+### 一次性配置
+
+1. **建桶**：Cloudflare 控制台 → R2 → *Create bucket*，名字例如 `minimaxh3-assets`。保持私有（不要开 Public access）。
+2. **建 API Token**：R2 → *Manage R2 API Tokens* → *Create API token* → 权限选 **Object Read & Write**，范围限定到上面那个桶。创建后会显示一次 `Access Key ID` 和 `Secret Access Key`，连同页面上的 `Account ID` 一起填进 Railway。
+   - 注意 Access Key ID 是 **32 位**那串，别和页面顶部显示的 token 名称混了。
+3. **配 CORS**（浏览器直传必须）：进桶 → *Settings* → *CORS Policy* → 粘贴：
+
+   ```json
+   [
+     {
+       "AllowedOrigins": ["https://你的-railway-域名.up.railway.app"],
+       "AllowedMethods": ["GET", "HEAD", "PUT"],
+       "AllowedHeaders": ["*"],
+       "ExposeHeaders": ["ETag"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+
+   本地调试再加一条 `"http://127.0.0.1:3100"`。`AllowedOrigins` 必须写完整 origin（协议 + 域名，不带结尾斜杠），写 `*` 也能用但不推荐。
+4. **填变量**：`R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_BUCKET` 四个都填上，Railway 自动重新部署；页面刷新后「素材库」面板出现。
+
+### 行为
+
+- 上传两步：`POST /api/assets/presign` 拿签名 PUT 地址 → 浏览器直传 → `POST /api/assets/commit` 由服务端 `HEAD` 校验大小、读文件头校验真实类型，不合格的会被删掉。
+- 直传失败（多半是 CORS 没配）会**自动退回**服务器中转，页面弹提示，不影响出片。
+- 素材库的项目记在 `/data/assets.json`（只有元数据）；删库项会同时删掉 R2 对象。
+- 如果桶的 CORS 没配好，浏览器控制台会报 `blocked by CORS policy`，按上面第 3 步补上即可。
 
 ## 接口
 
@@ -126,9 +167,14 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | POST | `/api/pod/stop` | 停止计费 |
 | GET | `/api/options` | 画幅/采样器/调度器选项（优先从 pod 的 `/object_info` 拉） |
 | GET | `/api/prompt-template` | 模板里的示例提示词 |
-| POST | `/api/uploads` | multipart `kind` + `file` → `{uploadId}` |
+| GET | `/api/config` | `{r2, maxUploadMb, limits}`，前端据此决定走直传还是中转 |
+| POST | `/api/assets/presign` | `{name, kind, size}` → `{assetId, key, uploadUrl, headers}` |
+| POST | `/api/assets/commit` | `{assetId, kind, ext, name}` → 素材元数据 + 1 小时签名地址 |
+| GET | `/api/assets` | 素材库列表（带签名地址） |
+| DELETE | `/api/assets/:id` | 删除素材（含 R2 对象） |
+| POST | `/api/uploads` | multipart `kind` + `file` → `{uploadId}`（R2 未配置或直传失败时） |
 | GET | `/api/uploads/:file` | 图片预览（需登录） |
-| POST | `/api/jobs` | `{prompt, params, images[], audios[], video}` → `{jobId}` |
+| POST | `/api/jobs` | `{prompt, params, assets:{images[],audios[],video}}` → `{jobId}`；也接受旧的 `images/audios/video` |
 | GET | `/api/jobs` | 最近 50 条 + 队列深度 |
 | GET | `/api/jobs/:id` | 单条状态 |
 | POST | `/api/jobs/:id/cancel` | 取消排队中或生成中的任务 |
@@ -145,6 +191,9 @@ src/auth.js          共享密码、HMAC cookie、Origin 校验、限流
 src/lib/workflow.js  按任务重建 API 图（核心）+ 不变量校验
 src/lib/jobs.js      单并发队列、状态机、持久化、恢复
 src/lib/comfy.js     ComfyUI HTTP 客户端（上传/提交/历史/取片）
+src/lib/r2.js        R2 客户端（签名 URL、HEAD、GET/PUT/DELETE）
+src/lib/assets.js    素材库元数据 + 提交后校验 + 成片归档
+src/lib/media.js     扩展名/文件头白名单（上传和素材库共用）
 src/lib/runpod.js    RunPod REST（查询/启停/重建/每小时 2 次上限）
 src/lib/store.js     原子 JSON 写、目录初始化
 public/              单页前端

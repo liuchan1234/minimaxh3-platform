@@ -65,6 +65,11 @@ export class Comfy {
     } catch {
       blob = new Blob([await fsp.readFile(filePath)]);
     }
+    return this.uploadBlob(blob, filename);
+  }
+
+  /** Same endpoint, but for bytes that never touch the local disk (R2 assets). */
+  async uploadBlob(blob, filename) {
     const form = new FormData();
     form.append('image', blob, filename);
     form.append('overwrite', 'true');

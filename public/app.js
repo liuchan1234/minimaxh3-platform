@@ -47,7 +47,11 @@ const state = {
   busy: false,
   jobSig: '',
   podSig: '',
-  timer: null
+  timer: null,
+  config: { r2: false, maxUploadMb: 100 },
+  library: [],
+  libraryKind: 'image',
+  librarySig: ''
 };
 
 // ------------------------------------------------------------------ utils
@@ -101,8 +105,9 @@ function showLogin() {
 async function showApp() {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
-  await loadOptions();
+  await Promise.all([loadConfig(), loadOptions()]);
   await refresh();
+  if (state.config.r2) await loadLibrary();
   clearInterval(state.timer);
   state.timer = setInterval(refresh, 5000);
 }
@@ -232,13 +237,38 @@ function fillSelect(id, options, preferred) {
   select.value = options.includes(previous) ? previous : options[0];
 }
 
+// ------------------------------------------------------------------ config
+
+async function loadConfig() {
+  try {
+    const cfg = await api('/api/config');
+    state.config = { r2: Boolean(cfg.r2), maxUploadMb: cfg.maxUploadMb ?? 100 };
+  } catch {
+    state.config = { r2: false, maxUploadMb: 100 };
+  }
+  $('library-card').classList.toggle('hidden', !state.config.r2);
+  $('storage-hint').textContent = state.config.r2
+    ? '素材存在 Cloudflare R2，直传不经过服务器'
+    : '素材暂存在服务器（未配置 R2）';
+}
+
 // ------------------------------------------------------------------ media
+
+const toEntry = (data, kind) => ({
+  kind,
+  name: data.originalName ?? data.name ?? 'file',
+  size: data.size ?? 0,
+  previewUrl: kind === 'image' ? (data.previewUrl ?? data.url ?? null) : null,
+  url: data.url ?? null,
+  assetId: data.id ?? null,
+  uploadId: data.uploadId ?? null
+});
 
 function renderMedia() {
   const grid = $('image-grid');
   grid.innerHTML = state.images.map((item, index) => `
     <div class="thumb">
-      <img src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.originalName)}">
+      <img src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)}">
       <span class="idx">${index + 1}</span>
       <button class="remove" type="button" data-remove-image="${index}" title="移除">×</button>
     </div>
@@ -246,17 +276,19 @@ function renderMedia() {
 
   $('audio-list').innerHTML = state.audios.map((item, index) => `
     <div class="file-item">
-      <span class="name">🎵 ${escapeHtml(item.originalName)}</span>
+      <span class="name">🎵 ${escapeHtml(item.name)}</span>
       <button type="button" data-remove-audio="${index}">移除</button>
     </div>
   `).join('');
 
   $('video-list').innerHTML = state.video ? `
     <div class="file-item">
-      <span class="name">🎬 ${escapeHtml(state.video.originalName)}</span>
+      <span class="name">🎬 ${escapeHtml(state.video.name)}</span>
       <button type="button" data-remove-video="1">移除</button>
     </div>
   ` : '';
+
+  if (state.config.r2) renderLibrary();
 }
 
 $('image-grid').addEventListener('click', (event) => {
@@ -279,7 +311,45 @@ $('video-list').addEventListener('click', (event) => {
   renderMedia();
 });
 
-const MAX_UPLOAD_MB = 100;
+async function uploadToR2(file, kind) {
+  const presign = await api('/api/assets/presign', {
+    method: 'POST',
+    body: { name: file.name, kind, size: file.size }
+  });
+  const put = await fetch(presign.uploadUrl, {
+    method: presign.method || 'PUT',
+    headers: presign.headers || {},
+    body: file
+  });
+  if (!put.ok) throw new Error(`直传 R2 失败 (${put.status})`);
+  const ext = presign.key.slice(presign.key.lastIndexOf('.'));
+  return api('/api/assets/commit', {
+    method: 'POST',
+    body: { assetId: presign.assetId, kind, ext, name: file.name }
+  });
+}
+
+/** R2 direct-to-bucket when configured, otherwise the old server-side relay. */
+async function storeFile(file, kind) {
+  if (state.config.r2) {
+    try {
+      return await uploadToR2(file, kind);
+    } catch (err) {
+      console.warn('[upload] R2 直传失败，改用服务端中转', err);
+      showError('form-error', `R2 直传失败（${err.message}），已改用服务器中转，请检查存储桶 CORS 设置`);
+    }
+  }
+  const form = new FormData();
+  form.append('kind', kind);
+  form.append('file', file);
+  return api('/api/uploads', { method: 'POST', body: form });
+}
+
+function addEntry(entry) {
+  if (entry.kind === 'image') state.images.push(entry);
+  else if (entry.kind === 'audio') state.audios.push(entry);
+  else state.video = entry;
+}
 
 async function uploadFiles(files, kind) {
   const list = [...files];
@@ -294,20 +364,17 @@ async function uploadFiles(files, kind) {
   if (list.length > room) showError('form-error', `超出数量上限，只上传前 ${room} 个`);
 
   for (const file of accepted) {
-    if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
-      showError('form-error', `${file.name} 超过 ${MAX_UPLOAD_MB} MB`);
+    const maxMb = state.config.maxUploadMb ?? 100;
+    if (file.size > maxMb * 1024 * 1024) {
+      showError('form-error', `${file.name} 超过 ${maxMb} MB`);
       continue;
     }
     state.uploading += 1;
     $('upload-status').textContent = `上传中…（${state.uploading} 个）`;
     try {
-      const form = new FormData();
-      form.append('kind', kind);
-      form.append('file', file);
-      const data = await api('/api/uploads', { method: 'POST', body: form });
-      if (kind === 'image') state.images.push(data);
-      if (kind === 'audio') state.audios.push(data);
-      if (kind === 'video') state.video = data;
+      const data = await storeFile(file, kind);
+      addEntry(toEntry(data, kind));
+      if (data.id) state.library.unshift(data);
       renderMedia();
     } catch (err) {
       showError('form-error', `${file.name}：${err.message}`);
@@ -317,6 +384,103 @@ async function uploadFiles(files, kind) {
   }
   $('upload-status').textContent = state.uploading ? `上传中…（${state.uploading} 个）` : '';
 }
+
+// ------------------------------------------------------------------ library (R2)
+
+const KIND_LABEL = { image: '图片', audio: '音频', video: '视频' };
+const KIND_ICON = { image: '', audio: '🎵', video: '🎬' };
+
+const selectedAssetIds = () => new Set(
+  [...state.images, ...state.audios, state.video]
+    .filter(Boolean)
+    .map((item) => item.assetId)
+    .filter(Boolean)
+);
+
+async function loadLibrary() {
+  if (!state.config.r2) return;
+  try {
+    const data = await api('/api/assets');
+    state.library = data.assets ?? [];
+    renderLibrary();
+  } catch (err) {
+    $('library-status').textContent = err.message;
+  }
+}
+
+function renderLibrary() {
+  const kind = state.libraryKind;
+  const items = state.library.filter((item) => item.kind === kind);
+  const selected = selectedAssetIds();
+
+  $('library-status').textContent = items.length ? `${items.length} 个${KIND_LABEL[kind]}素材` : `还没有${KIND_LABEL[kind]}素材`;
+
+  $('library-grid').innerHTML = items.map((item) => {
+    const isSelected = selected.has(item.id);
+    const preview = item.kind === 'image'
+      ? `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.name)}" loading="lazy">`
+      : `<span class="asset-glyph">${KIND_ICON[item.kind]}</span>`;
+    return `
+      <div class="asset${isSelected ? ' selected' : ''}" data-asset="${item.id}" title="${escapeHtml(item.name)}">
+        ${preview}
+        <span class="asset-name">${escapeHtml(item.name)}</span>
+        <button class="remove" type="button" data-delete-asset="${item.id}" title="从素材库删除">×</button>
+      </div>
+    `;
+  }).join('');
+
+  document.querySelectorAll('[data-library-kind]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.libraryKind === kind);
+  });
+}
+
+document.querySelectorAll('[data-library-kind]').forEach((button) => {
+  button.addEventListener('click', () => {
+    state.libraryKind = button.dataset.libraryKind;
+    renderLibrary();
+  });
+});
+
+$('library-grid').addEventListener('click', async (event) => {
+  const del = event.target.closest('[data-delete-asset]');
+  if (del) {
+    event.stopPropagation();
+    if (!confirm('从素材库删除这个文件？')) return;
+    try {
+      await api(`/api/assets/${del.dataset.deleteAsset}`, { method: 'DELETE' });
+      state.library = state.library.filter((item) => item.id !== del.dataset.deleteAsset);
+      state.images = state.images.filter((item) => item.assetId !== del.dataset.deleteAsset);
+      state.audios = state.audios.filter((item) => item.assetId !== del.dataset.deleteAsset);
+      if (state.video?.assetId === del.dataset.deleteAsset) state.video = null;
+      renderMedia();
+    } catch (err) {
+      alert(err.message);
+    }
+    return;
+  }
+
+  const tile = event.target.closest('[data-asset]');
+  if (!tile) return;
+  const asset = state.library.find((item) => item.id === tile.dataset.asset);
+  if (!asset) return;
+
+  const already = [...state.images, ...state.audios, state.video].some((item) => item?.assetId === asset.id);
+  if (already) {
+    state.images = state.images.filter((item) => item.assetId !== asset.id);
+    state.audios = state.audios.filter((item) => item.assetId !== asset.id);
+    if (state.video?.assetId === asset.id) state.video = null;
+  } else {
+    const room = asset.kind === 'image' ? 9 - state.images.length
+      : asset.kind === 'audio' ? 3 - state.audios.length
+        : state.video ? 0 : 1;
+    if (room <= 0) {
+      showError('form-error', `参考${KIND_LABEL[asset.kind]}数量已达上限`);
+      return;
+    }
+    addEntry(toEntry(asset, asset.kind));
+  }
+  renderMedia();
+});
 
 $('image-input').addEventListener('change', (event) => {
   uploadFiles(event.target.files, 'image');
@@ -378,8 +542,12 @@ async function refresh() {
       api('/api/jobs')
     ]);
     renderPod(pod);
-    renderJobs(jobsData.jobs ?? []);
+    const list = jobsData.jobs ?? [];
+    renderJobs(list);
     $('queue').textContent = jobsData.depth ? `队列 ${jobsData.depth}` : '';
+
+    const fresh = list.find((job) => job.result?.assetId && !state.library.some((a) => a.id === job.result.assetId));
+    if (fresh && state.config.r2) await loadLibrary();
   } catch (err) {
     $('pod-dot').className = 'dot error';
     $('pod-status').textContent = err.message;
@@ -468,6 +636,8 @@ $('generate').addEventListener('click', async () => {
     seed: $('seed').value === '' ? 'random' : Number($('seed').value)
   };
 
+  const ref = (item) => item.assetId ?? item.uploadId;
+
   setBusy(true, '提交后会先唤醒 GPU（若已停止），冷启动约 4–5 分钟');
   try {
     await api('/api/jobs', {
@@ -475,9 +645,11 @@ $('generate').addEventListener('click', async () => {
       body: {
         prompt,
         params,
-        images: state.images.map((i) => i.uploadId),
-        audios: state.audios.map((i) => i.uploadId),
-        video: state.video?.uploadId ?? null
+        assets: {
+          images: state.images.map(ref),
+          audios: state.audios.map(ref),
+          video: state.video ? ref(state.video) : null
+        }
       }
     });
     state.jobSig = '';

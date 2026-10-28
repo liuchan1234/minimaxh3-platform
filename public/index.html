@@ -59,9 +59,24 @@
           <label class="upload-btn">＋ 参考视频<input id="video-input" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska" hidden></label>
         </div>
         <p id="upload-status" class="muted tiny"></p>
+        <p id="storage-hint" class="muted tiny"></p>
         <div id="image-grid" class="image-grid"></div>
         <div id="audio-list" class="file-list"></div>
         <div id="video-list" class="file-list"></div>
+      </section>
+
+      <section id="library-card" class="card hidden">
+        <div class="card-head">
+          <h2>素材库</h2>
+          <span id="library-status" class="muted tiny"></span>
+        </div>
+        <div class="row wrap">
+          <button class="ghost small" type="button" data-library-kind="image">图片</button>
+          <button class="ghost small" type="button" data-library-kind="audio">音频</button>
+          <button class="ghost small" type="button" data-library-kind="video">视频</button>
+          <span class="muted tiny">点击素材加入 / 移出本次生成</span>
+        </div>
+        <div id="library-grid" class="library-grid"></div>
       </section>
 
       <section class="card">
