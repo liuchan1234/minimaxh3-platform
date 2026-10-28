@@ -289,6 +289,16 @@ app.get('/api/prompt-template', requireAuth, (req, res) => {
 
 // ---------------------------------------------------------------- pod
 
+/** True when ComfyUI answers through the pod proxy. Short budget: this runs on every poll. */
+async function comfyReachable(podId, timeoutMs = 3000) {
+  try {
+    const res = await fetch(`${RunPod.urlFor(podId)}/system_stats`, { signal: AbortSignal.timeout(timeoutMs) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 app.get('/api/pod', requireAuth, async (req, res) => {
   if (config.comfyUrlOverride) {
     let ready = false;
@@ -307,12 +317,13 @@ app.get('/api/pod', requireAuth, async (req, res) => {
     const pod = await runpod.getPod(podId);
     if (!pod) return res.json({ mode: 'managed', status: 'deleted', podId, url: null });
 
-    // desiredStatus flips to RUNNING while the container is still pulling the
-    // image; runtime only appears once the container is actually up.
-    const uptime = Number(pod.runtime?.uptimeInSeconds);
-    const containerUp = Number.isFinite(uptime) && uptime > 0;
-    const status = pod.desiredStatus !== 'RUNNING' ? 'stopped' : containerUp ? 'running' : 'starting';
-    const startedAt = containerUp ? Date.now() - uptime * 1000 : saved.podId === podId ? saved.startedAt ?? null : null;
+    // desiredStatus flips to RUNNING while the image is still booting, and REST
+    // v1 leaves pod.runtime null even after the container is up, so the only
+    // reliable "usable" signal is ComfyUI answering through the proxy.
+    const status = pod.desiredStatus !== 'RUNNING'
+      ? 'stopped'
+      : (await comfyReachable(podId)) ? 'running' : 'starting';
+    const startedAt = saved.podId === podId ? saved.startedAt ?? null : null;
     const runningHours = status === 'running' && startedAt ? (Date.now() - startedAt) / 3_600_000 : 0;
 
     return res.json({
