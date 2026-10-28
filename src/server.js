@@ -154,7 +154,7 @@ const loginLimiter = createLimiter({ limit: 5, windowMs: 15 * 60 * 1000 });
 const uploadLimiter = createLimiter({ limit: 40, windowMs: 10 * 60 * 1000 });
 const jobLimiter = createLimiter({ limit: 60, windowMs: 60 * 60 * 1000 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true }));
+app.get('/api/health', (req, res) => res.json({ ok: true, storage: r2Configured ? 'r2' : 'local' }));
 
 app.post('/api/login', async (req, res) => {
   const limit = loginLimiter(req.ip);
