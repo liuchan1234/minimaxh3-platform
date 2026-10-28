@@ -550,11 +550,71 @@ button.ghost.active { border-color: var(--accent); color: var(--accent); backgro
 .pick-actions { align-items: center; }
 .pick-actions #pick-count { margin-right: auto; }
 
-.modal-box.settings-box { width: min(540px, 100%); }
+.modal-box.settings-box { width: min(680px, 100%); }
 .settings-box .field input { width: 100%; }
 #settings-preview { margin: 2px 0 8px; }
 #settings-hint { margin: 2px 0 0; }
 #settings-hint:empty { display: none; }
+
+.settings-browser {
+  margin-top: 4px;
+  padding: 8px 8px 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.settings-browser-head { margin-bottom: 4px; }
+.settings-new-row { margin: 6px 0; }
+.settings-new-row input { flex: 1; min-width: 160px; }
+.settings-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: min(42vh, 320px);
+  overflow: auto;
+}
+.settings-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 8px;
+  border-radius: 7px;
+}
+.settings-tree-row:hover { background: var(--panel); }
+.settings-tree-row.selected { background: rgba(45, 212, 191, .12); }
+.settings-tree-row.selected .tree-label { color: var(--accent); }
+.tree-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+button.tree-toggle:hover { color: var(--text); background: transparent; }
+.tree-label {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.tree-label:hover { background: transparent; }
+#settings-tree-hint { margin: 4px 0 0; }
+.settings-note { margin-top: 8px; }
 
 /* ---------------------------------------------------------------- params */
 

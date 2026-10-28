@@ -307,11 +307,23 @@
     </div>
     <label class="field">
       <span>生成结果保存到 R2 文件夹</span>
-      <input id="settings-result-folder" type="text" maxlength="160" list="settings-folder-options" spellcheck="false" placeholder="留空 = results 根目录，例如 成片/十月">
+      <input id="settings-result-folder" type="text" maxlength="160" spellcheck="false" placeholder="留空 = results 根目录，例如 成片/十月">
     </label>
-    <datalist id="settings-folder-options"></datalist>
     <p id="settings-preview" class="muted tiny"></p>
-    <p class="muted tiny">可填 1–4 级路径（如 项目/第一集），文件夹不存在会自动创建。保存后只影响之后完成的任务，已经存好的成片不会挪动。</p>
+    <div class="settings-browser">
+      <div class="card-head settings-browser-head">
+        <span class="muted tiny">从文件夹树中选择</span>
+        <button id="settings-new-toggle" class="ghost small" type="button">＋ 新建文件夹</button>
+      </div>
+      <div id="settings-new-row" class="row settings-new-row hidden">
+        <input id="settings-new-name" type="text" maxlength="160" spellcheck="false" placeholder="新文件夹名称，可用 / 分隔多级">
+        <button id="settings-new-create" class="primary small" type="button">创建</button>
+        <button id="settings-new-cancel" class="ghost small" type="button">取消</button>
+      </div>
+      <div id="settings-tree" class="settings-tree"></div>
+      <p id="settings-tree-hint" class="muted tiny"></p>
+    </div>
+    <p class="muted tiny settings-note">树里列出的是素材库已有的文件夹，成片会存到 <code>results/</code> 下的同名路径。可填 1–4 级（如 项目/第一集），文件夹不存在会自动创建。保存后只影响之后完成的任务，已经存好的成片不会挪动。</p>
     <p id="settings-hint" class="error tiny"></p>
     <div class="modal-actions">
       <button id="settings-cancel" class="ghost" type="button">取消</button>

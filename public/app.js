@@ -59,6 +59,8 @@ const state = {
   pickKind: 'image',
   pickFolder: '',
   pickById: { image: new Set(), audio: new Set(), video: new Set() },
+  settingsFolders: [],
+  settingsOpen: new Set(),
   view: 'single',
   pod: null,
   gpu: null,
@@ -758,28 +760,117 @@ function updateSettingsPreview() {
   $('settings-preview').textContent = `成片会存到：results/${folder ? `${folder}/` : ''}<任务ID>.mp4`;
 }
 
+/** Build a nested tree from the flat folder paths the assets API returns. */
+function folderTree(paths) {
+  const root = { path: '', name: 'results', children: new Map() };
+  for (const path of paths) {
+    if (!path) continue;
+    let node = root;
+    for (const segment of path.split('/')) {
+      const childPath = node.path ? `${node.path}/${segment}` : segment;
+      if (!node.children.has(segment)) {
+        node.children.set(segment, { path: childPath, name: segment, children: new Map() });
+      }
+      node = node.children.get(segment);
+    }
+  }
+  return root;
+}
+
+function expandAncestors(path) {
+  const parts = path ? path.split('/') : [];
+  for (let i = 1; i < parts.length; i += 1) {
+    state.settingsOpen.add(parts.slice(0, i).join('/'));
+  }
+}
+
+function renderSettingsNode(node, depth, selected) {
+  const children = [...node.children.values()]
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  const open = state.settingsOpen.has(node.path);
+  const toggle = children.length
+    ? `<button class="tree-toggle" type="button" data-tree-toggle="${escapeHtml(node.path)}" aria-label="${open ? '收起' : '展开'}">${open ? '▾' : '▸'}</button>`
+    : '<span class="tree-toggle" aria-hidden="true"></span>';
+  return `
+    <div class="settings-tree-row${node.path === selected ? ' selected' : ''}" style="padding-left:${8 + depth * 16}px">
+      ${toggle}
+      <button class="tree-label" type="button" data-tree-select="${escapeHtml(node.path)}" title="${escapeHtml(node.path)}">📁 ${escapeHtml(node.name)}</button>
+    </div>
+    ${children.length && open ? children.map((child) => renderSettingsNode(child, depth + 1, selected)).join('') : ''}
+  `;
+}
+
+function renderSettingsTree() {
+  const selected = cleanFolderInput($('settings-result-folder').value);
+  expandAncestors(selected);
+  const paths = new Set(state.settingsFolders);
+  if (selected) paths.add(selected);
+  const tree = folderTree([...paths]);
+  const children = [...tree.children.values()]
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  $('settings-tree').innerHTML = `
+    <div class="settings-tree-row${selected === '' ? ' selected' : ''}" style="padding-left:8px">
+      <span class="tree-toggle" aria-hidden="true"></span>
+      <button class="tree-label" type="button" data-tree-select="" title="results/">📂 results/（根目录）</button>
+    </div>
+    ${children.map((child) => renderSettingsNode(child, 1, selected)).join('')}
+  `;
+  $('settings-tree-hint').textContent = paths.size
+    ? `共 ${paths.size} 个文件夹`
+    : '还没有文件夹；点「＋ 新建文件夹」创建，或直接输入路径。';
+}
+
 async function openSettings() {
   if (!state.config.r2) return;
   $('settings-result-folder').value = state.config.resultFolder ?? '';
   $('settings-hint').textContent = '';
+  $('settings-new-row').classList.add('hidden');
+  $('settings-new-name').value = '';
+  state.settingsOpen = new Set();
+  state.settingsFolders = [];
   updateSettingsPreview();
+  renderSettingsTree();
   $('settings-dialog').classList.remove('hidden');
   $('settings-result-folder').focus();
   try {
     // Results are library items too, so this also lists folders used before.
     const data = await api('/api/assets?limit=1');
-    const paths = new Set((data.folders ?? []).map((entry) => entry.path));
-    if (state.config.resultFolder) paths.add(state.config.resultFolder);
-    $('settings-folder-options').innerHTML = [...paths]
-      .sort((a, b) => a.localeCompare(b, 'zh-CN'))
-      .map((path) => `<option value="${escapeHtml(path)}"></option>`)
-      .join('');
-  } catch { /* suggestions are optional */ }
+    state.settingsFolders = (data.folders ?? []).map((entry) => entry.path);
+  } catch { /* folders are optional; typed paths still work */ }
+  if ($('settings-dialog').classList.contains('hidden')) return;
+  renderSettingsTree();
 }
 
 function closeSettings() {
   $('settings-dialog').classList.add('hidden');
   $('settings-hint').textContent = '';
+  $('settings-new-row').classList.add('hidden');
+}
+
+async function createSettingsFolder() {
+  const base = cleanFolderInput($('settings-result-folder').value);
+  const name = $('settings-new-name').value.trim();
+  if (!name) {
+    $('settings-hint').textContent = '请输入文件夹名称';
+    return;
+  }
+  const path = cleanFolderInput(base ? `${base}/${name}` : name);
+  const button = $('settings-new-create');
+  button.disabled = true;
+  $('settings-hint').textContent = '';
+  try {
+    const created = await api('/api/assets/folders', { method: 'POST', body: { path } });
+    if (!state.settingsFolders.includes(created.path)) state.settingsFolders.push(created.path);
+    $('settings-result-folder').value = created.path;
+    $('settings-new-name').value = '';
+    $('settings-new-row').classList.add('hidden');
+    updateSettingsPreview();
+    renderSettingsTree();
+  } catch (err) {
+    $('settings-hint').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 $('settings').addEventListener('click', openSettings);
@@ -788,7 +879,45 @@ $('settings-cancel').addEventListener('click', closeSettings);
 $('settings-dialog').addEventListener('click', (event) => {
   if (event.target.id === 'settings-dialog') closeSettings();
 });
-$('settings-result-folder').addEventListener('input', updateSettingsPreview);
+$('settings-result-folder').addEventListener('input', () => {
+  updateSettingsPreview();
+  renderSettingsTree();
+});
+
+$('settings-tree').addEventListener('click', (event) => {
+  const toggle = event.target.closest('[data-tree-toggle]');
+  if (toggle) {
+    const { treeToggle } = toggle.dataset;
+    if (state.settingsOpen.has(treeToggle)) state.settingsOpen.delete(treeToggle);
+    else state.settingsOpen.add(treeToggle);
+    renderSettingsTree();
+    return;
+  }
+  const label = event.target.closest('[data-tree-select]');
+  if (!label) return;
+  $('settings-result-folder').value = label.dataset.treeSelect;
+  $('settings-hint').textContent = '';
+  updateSettingsPreview();
+  renderSettingsTree();
+});
+
+$('settings-new-toggle').addEventListener('click', () => {
+  const row = $('settings-new-row');
+  row.classList.toggle('hidden');
+  if (!row.classList.contains('hidden')) $('settings-new-name').focus();
+});
+$('settings-new-cancel').addEventListener('click', () => {
+  $('settings-new-row').classList.add('hidden');
+  $('settings-new-name').value = '';
+  $('settings-hint').textContent = '';
+});
+$('settings-new-create').addEventListener('click', createSettingsFolder);
+$('settings-new-name').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    createSettingsFolder();
+  }
+});
 
 $('settings-save').addEventListener('click', async () => {
   const button = $('settings-save');
