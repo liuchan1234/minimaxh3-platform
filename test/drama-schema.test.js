@@ -121,6 +121,61 @@ test('normalizeShotEdit 过滤未知角色并保留种子', () => {
   assert.equal(edited.seed, 123);
 });
 
+test('分镜同时产出资产清单：角色板 / 场景 / 道具', () => {
+  const result = normalizeStoryboard({
+    shots: [shot({
+      characters: ['苏晚'],
+      scene: '急诊走廊',
+      props: ['病历夹'],
+      speaker: '苏晚',
+      framing: '中景',
+      angle: '平视'
+    })],
+    assets: [
+      { name: '苏晚', kind: 'character', description: '白大褂医生', imagePrompt: '六视图角色板' },
+      { name: '急诊走廊', kind: 'scene', description: '冷白灯管', views: ['wide_establishing', 'medium'] },
+      { name: '病历夹', kind: 'prop', description: '蓝色塑料夹' },
+      { name: '不存在的人', kind: 'character' }
+    ]
+  }, { characters });
+
+  const subjects = result.assetPlan.subjects;
+  assert.deepEqual(subjects.map((subject) => `${subject.kind}:${subject.name}`), [
+    'character:苏晚', 'character:陆沉', 'scene:急诊走廊', 'prop:病历夹'
+  ]);
+  assert.equal(subjects[0].sheet, true);
+  assert.equal(subjects[0].sheetLayout, '2x3');
+  assert.deepEqual(subjects[0].sheetViews.length, 6);
+  assert.equal(subjects[2].libraryId, null);
+  assert.deepEqual(subjects[2].usedInShots, [1]);
+
+  const only = result.shots[0];
+  assert.equal(only.framing, '中景');
+  assert.equal(only.angle, '平视');
+  assert.equal(only.speakerId, 'c1');
+  assert.deepEqual(only.characterIds, ['c1']);
+  assert.deepEqual(only.subjectKeys, ['character:苏晚', 'scene:急诊走廊', 'prop:病历夹']);
+  assert.equal(result.warnings.some((warning) => warning.includes('不存在的人')), true);
+});
+
+test('normalizeShotEdit 保留说话人、景别和最终提示词', () => {
+  const edited = normalizeShotEdit({
+    id: 's1',
+    prompt: '新画面',
+    characterIds: ['c1', 'c2'],
+    subjectKeys: ['character:苏晚', 'character:陆沉'],
+    speakerId: 'c2',
+    framing: '近景',
+    angle: '过肩',
+    promptFinal: '最终提示词'
+  }, { characters, index: 0 });
+  assert.equal(edited.speakerId, 'c2');
+  assert.equal(edited.framing, '近景');
+  assert.equal(edited.angle, '过肩');
+  assert.equal(edited.promptFinal, '最终提示词');
+  assert.deepEqual(edited.subjectKeys, ['character:苏晚', 'character:陆沉']);
+});
+
 test('normalizeShotEdit 缺 prompt 时拒绝', () => {
   assert.throws(
     () => normalizeShotEdit({ prompt: '' }, { characters, index: 1 }),

@@ -5,6 +5,15 @@ import { EXTENSIONS, extensionOf, looksLike } from './media.js';
 
 const bad = (status, message) => Object.assign(new Error(message), { status });
 
+export const KINDS = ['character', 'scene', 'prop'];
+export const KIND_LABELS = { character: '角色', scene: '场景', prop: '道具' };
+/** One sheet image with six views, per the reference character board. */
+export const SIX_VIEWS = [
+  'head_front', 'head_three_quarter', 'head_back',
+  'body_front', 'body_three_quarter', 'body_back'
+];
+export const SCENE_VIEWS = ['wide_establishing', 'reverse_wide', 'medium', 'detail'];
+
 async function readHead(file) {
   const handle = await fsp.open(file, 'r');
   try {
@@ -16,9 +25,20 @@ async function readHead(file) {
   }
 }
 
+function sheetDefaults(kind, { sheetLayout, sheetViews } = {}) {
+  const isCharacter = kind === 'character';
+  const layout = sheetLayout === undefined
+    ? (isCharacter ? '2x3' : '')
+    : (sheetLayout === '2x3' || sheetLayout === '' ? sheetLayout : (isCharacter ? '2x3' : ''));
+  const views = Array.isArray(sheetViews)
+    ? [...new Set(sheetViews.map((view) => String(view ?? '').trim().slice(0, 40)).filter(Boolean))].slice(0, 12)
+    : (layout === '2x3' ? [...SIX_VIEWS] : []);
+  return { sheetLayout: layout, sheetViews: views };
+}
+
 /**
- * Character library: portraits live under DATA_DIR/characters/<id>/, outside the
- * swept uploads/ directory and independent of R2.
+ * Character / scene / prop library. Images live under DATA_DIR/characters/<id>/,
+ * outside the swept uploads/ directory and independent of R2.
  */
 export class CharacterLibrary {
   constructor({ store, maxCharacters = 6, imagesPerCharacter = 3, maxImageBytes = 20 * 1024 * 1024 }) {
@@ -36,6 +56,8 @@ export class CharacterLibrary {
     this.characters = Array.isArray(data?.characters) ? data.characters : [];
     for (const character of this.characters) {
       if (!Array.isArray(character.images)) character.images = [];
+      // Existing records predate kinds and sheets; treat them as characters.
+      if (!KINDS.includes(character.kind)) character.kind = 'character';
     }
   }
 
@@ -55,11 +77,17 @@ export class CharacterLibrary {
     return {
       id: character.id,
       name: character.name,
+      kind: character.kind ?? 'character',
       description: character.description ?? '',
       voice: character.voice ?? '',
+      imagePrompt: character.imagePrompt ?? '',
+      sheetLayout: character.sheetLayout ?? '',
+      sheetViews: Array.isArray(character.sheetViews) ? character.sheetViews : [],
       images: (character.images ?? []).map((image) => ({
         id: image.id,
         size: image.size ?? 0,
+        view: image.view ?? '',
+        originalName: image.originalName ?? '',
         url: `/api/characters/${character.id}/images/${encodeURIComponent(image.storedName)}`
       })),
       createdAt: character.createdAt,
@@ -74,20 +102,24 @@ export class CharacterLibrary {
     const clash = this.characters.find((character) => (
       character.id !== exceptId && character.name.toLowerCase() === trimmed.toLowerCase()
     ));
-    if (clash) throw bad(409, `角色「${trimmed}」已存在`);
+    if (clash) throw bad(409, `资产「${trimmed}」已存在`);
     return trimmed;
   }
 
-  async create({ name, description = '', voice = '' } = {}) {
+  async create({ name, description = '', voice = '', kind = 'character', sheetLayout, sheetViews, imagePrompt = '' } = {}) {
     if (this.characters.length >= this.maxCharacters) {
-      throw bad(409, `角色库最多 ${this.maxCharacters} 个角色`);
+      throw bad(409, `资产库最多 ${this.maxCharacters} 个资产`);
     }
+    const normalizedKind = KINDS.includes(kind) ? kind : 'character';
     const now = Date.now();
     const character = {
       id: crypto.randomUUID(),
       name: this.assertName(name),
+      kind: normalizedKind,
       description: String(description ?? '').trim().slice(0, 600),
       voice: String(voice ?? '').trim().slice(0, 200),
+      imagePrompt: String(imagePrompt ?? '').trim().slice(0, 1000),
+      ...sheetDefaults(normalizedKind, { sheetLayout, sheetViews }),
       images: [],
       createdAt: now,
       updatedAt: now
@@ -100,10 +132,21 @@ export class CharacterLibrary {
 
   async update(id, patch = {}) {
     const character = this.get(id);
-    if (!character) throw bad(404, '角色不存在');
+    if (!character) throw bad(404, '资产不存在');
     if (patch.name !== undefined) character.name = this.assertName(patch.name, id);
     if (patch.description !== undefined) character.description = String(patch.description).trim().slice(0, 600);
     if (patch.voice !== undefined) character.voice = String(patch.voice).trim().slice(0, 200);
+    if (patch.imagePrompt !== undefined) character.imagePrompt = String(patch.imagePrompt).trim().slice(0, 1000);
+    if (patch.kind !== undefined && KINDS.includes(patch.kind) && patch.kind !== character.kind) {
+      character.kind = patch.kind;
+      Object.assign(character, sheetDefaults(patch.kind, {}));
+    }
+    if (patch.sheetLayout !== undefined || patch.sheetViews !== undefined) {
+      Object.assign(character, sheetDefaults(character.kind, {
+        sheetLayout: patch.sheetLayout,
+        sheetViews: patch.sheetViews
+      }));
+    }
     character.updatedAt = Date.now();
     await this.persist();
     return character;
@@ -111,8 +154,8 @@ export class CharacterLibrary {
 
   async remove(id, { isReferenced = () => false } = {}) {
     const character = this.get(id);
-    if (!character) throw bad(404, '角色不存在');
-    if (isReferenced(id)) throw bad(409, `角色「${character.name}」仍被短剧项目引用，不能删除`);
+    if (!character) throw bad(404, '资产不存在');
+    if (isReferenced(id)) throw bad(409, `资产「${character.name}」仍被短剧项目引用，不能删除`);
     this.characters = this.characters.filter((item) => item.id !== id);
     await this.persist();
     await fsp.rm(this.dirFor(id), { recursive: true, force: true });
@@ -124,18 +167,18 @@ export class CharacterLibrary {
 
   filePath(id, storedName) {
     const character = this.get(id);
-    if (!character) throw bad(404, '角色不存在');
+    if (!character) throw bad(404, '资产不存在');
     const name = path.basename(String(storedName ?? ''));
     const image = character.images.find((item) => item.storedName === name);
     if (!image) throw bad(404, '图片不存在');
     return path.join(this.dirFor(id), name);
   }
 
-  async addImageFromPath(id, tempFile, originalName = 'image.png') {
+  async addImageFromPath(id, tempFile, originalName = 'image.png', { view = '' } = {}) {
     const character = this.get(id);
-    if (!character) throw bad(404, '角色不存在');
+    if (!character) throw bad(404, '资产不存在');
     if (character.images.length >= this.imagesPerCharacter) {
-      throw bad(409, `每个角色最多 ${this.imagesPerCharacter} 张定妆图`);
+      throw bad(409, `每个资产最多 ${this.imagesPerCharacter} 张图`);
     }
 
     const ext = extensionOf(originalName) || extensionOf(tempFile);
@@ -156,7 +199,14 @@ export class CharacterLibrary {
       await fsp.rm(tempFile, { force: true });
     }
 
-    const image = { id: crypto.randomUUID(), storedName, ext, size: stat.size };
+    const image = {
+      id: crypto.randomUUID(),
+      storedName,
+      ext,
+      size: stat.size,
+      originalName: String(originalName ?? '').slice(0, 200),
+      view: String(view ?? '').trim().slice(0, 40)
+    };
     character.images.push(image);
     character.updatedAt = Date.now();
     try {
@@ -169,16 +219,16 @@ export class CharacterLibrary {
     return image;
   }
 
-  async addImageFromUpload(id, uploadId) {
+  async addImageFromUpload(id, uploadId, options = {}) {
     const name = path.parse(String(uploadId ?? '')).name;
     if (!name) throw bad(400, '缺少 uploadId');
     const files = await fsp.readdir(this.store.path('uploads'));
     const match = files.find((file) => file.startsWith(`${name}.`));
     if (!match) throw bad(404, '上传文件不存在或已过期');
-    return this.addImageFromPath(id, this.store.path('uploads', match), match);
+    return this.addImageFromPath(id, this.store.path('uploads', match), match, options);
   }
 
-  async addImageFromAsset(id, assetId, assets) {
+  async addImageFromAsset(id, assetId, assets, options = {}) {
     if (!assets?.enabled) throw bad(400, '素材库未启用');
     const asset = assets.get(assetId);
     if (!asset || asset.kind !== 'image') throw bad(404, '素材不存在');
@@ -186,7 +236,7 @@ export class CharacterLibrary {
     const temp = this.store.path('characters', '.tmp', `${crypto.randomUUID()}${extensionOf(asset.name || asset.key)}`);
     await fsp.writeFile(temp, buffer);
     try {
-      return await this.addImageFromPath(id, temp, asset.name || asset.key);
+      return await this.addImageFromPath(id, temp, asset.name || asset.key, options);
     } finally {
       await fsp.rm(temp, { force: true });
     }
@@ -194,7 +244,7 @@ export class CharacterLibrary {
 
   async removeImage(id, imageId) {
     const character = this.get(id);
-    if (!character) throw bad(404, '角色不存在');
+    if (!character) throw bad(404, '资产不存在');
     const image = character.images.find((item) => item.id === imageId);
     if (!image) throw bad(404, '图片不存在');
     character.images = character.images.filter((item) => item.id !== imageId);
@@ -211,13 +261,29 @@ export class CharacterLibrary {
       .map((character) => ({
         id: character.id,
         name: character.name,
+        kind: character.kind ?? 'character',
         description: character.description ?? '',
         voice: character.voice ?? '',
+        imagePrompt: character.imagePrompt ?? '',
+        sheetLayout: character.sheetLayout ?? '',
+        sheetViews: Array.isArray(character.sheetViews) ? [...character.sheetViews] : [],
         images: (character.images ?? []).map((image) => ({
           id: image.id,
           storedName: image.storedName,
-          ext: image.ext
+          ext: image.ext,
+          view: image.view ?? '',
+          originalName: image.originalName ?? ''
         }))
       }));
+  }
+
+  /** Find a library asset by kind + case-insensitive name, for plan mapping. */
+  findByName(name, kind) {
+    const key = String(name ?? '').trim().toLowerCase();
+    if (!key) return null;
+    return this.characters.find((character) => (
+      (character.kind ?? 'character') === kind
+      && String(character.name).trim().toLowerCase() === key
+    )) ?? null;
   }
 }

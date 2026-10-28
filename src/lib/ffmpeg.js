@@ -77,6 +77,46 @@ export function parseProbe(json) {
   };
 }
 
+/** `9:16 (Portrait)` -> 0.5625; returns null for anything unparseable. */
+export function aspectRatioOf(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
+  const match = String(value ?? '').match(/(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  return width > 0 && height > 0 ? width / height : null;
+}
+
+/**
+ * Why a user-supplied clip cannot be used as this shot, or null when it fits.
+ * Duration is a soft budget check; assembly always uses the real clip length.
+ */
+export function clipProbeError(probe, { duration = 0, aspectRatio = null } = {}) {
+  if (!probe || !probe.width || !probe.height) return '没有读到视频画面尺寸';
+  if (probe.width < 64 || probe.height < 64) {
+    return `分辨率太小：${probe.width}×${probe.height}`;
+  }
+  if (!probe.hasAudio) return '视频没有音轨；请导出带声音的 mp4';
+  if (!(probe.duration > 0)) return '没有读到视频时长';
+
+  const expected = Number(duration) || 0;
+  if (expected) {
+    const tolerance = Math.max(1.5, expected * 0.35);
+    if (Math.abs(probe.duration - expected) > tolerance) {
+      return `视频时长 ${probe.duration.toFixed(1)} 秒，与分镜 ${expected} 秒相差超过 ±${tolerance.toFixed(1)} 秒`;
+    }
+  }
+
+  const expectedAspect = aspectRatioOf(aspectRatio);
+  if (expectedAspect) {
+    const actual = probe.width / probe.height;
+    if (Math.abs(actual - expectedAspect) / expectedAspect > 0.06) {
+      return `画幅与分镜不一致：视频 ${probe.width}×${probe.height}`;
+    }
+  }
+  return null;
+}
+
 export function isUniform(probes) {
   if (!probes.length) return false;
   const first = probes[0];

@@ -20,22 +20,27 @@
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
 | 恢复 | pod 不在或原机器没空卡时，删除旧 pod 按 payload 新租一台（后台自动重建每小时最多 2 次，手动启动不受限） |
-| 短剧 | 故事原文 → DeepSeek 拆 6–10 镜 → 人工编辑确认 → 逐镜生成 → ffmpeg 拼成一集 ≤60 秒；角色定妆图跨镜复用 |
+| 短剧 | 故事原文 → DeepSeek 拆镜 + 资产清单 → 补图 / 选图 → 每镜最终提示词（可手改、可复制）→ 外部生成 → 逐镜回传 mp4 → ffmpeg 拼接成片；另有自动逐镜生成 + 拼接的兼容模式 |
 
 分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–15 秒，步数夹在 4–40。
 
-## 短剧自动化
+## 短剧工作台
 
-1. 「短剧」页签 → 角色库添加角色：名字、外形描述、声音特点、1–3 张定妆图（存 `/data/characters/`，不进清理队列）。
-2. 粘贴故事原文、勾选本集角色、选画幅（默认 9:16）→「生成分镜」。服务端调用 DeepSeek 的 JSON 模式，**同步**返回可编辑镜头表；输出会经过时长夹取、角色名匹配和总时长压缩，模型乱写不会直接进生产。
-3. 逐镜改画面描述 / 时长 / 角色 / 台词 / 环境声 / 种子，可增删排序。总时长超上限会标红，保存时服务端再校验一次。
-4. 「开始生成」：整集作为一个任务进入现有单并发队列（会挡住同时提交的单镜任务），逐镜生成并落盘，页面显示 `n/m` 进度与费用估算。
-5. 全部镜头完成后自动 ffmpeg 拼接：先尝试 `-c copy`，探测到编码/分辨率/帧率不一致就自动归一化重编；失败保留全部镜头，可「重新合成」。
-6. 失败、取消或服务重启后项目进入 `paused`/`failed`/`canceled`，点「继续」从未完成的镜头续跑，已完成的不会重生成。
+默认新建的是**手动工作台**：每一步都要人点确认，平台不会自动开始烧 GPU。
 
-依赖：Docker 镜像里已装 `ffmpeg`/`ffprobe`；自动拆镜需要 `DEEPSEEK_API_KEY`。没有 key 时手工分镜接口仍可用，但网页上的「生成分镜」按钮会禁用。
+1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`）。
+2. 粘贴故事原文、勾选本集资产、填写目标总时长和画幅 →「生成分镜」。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。
+3. **① 分镜**：逐镜改画面描述 / 时长 / 景别 / 机位 / 台词 / 说话人 / 环境声 / 种子，可增删排序；总时长超上限标红。
+4. **② 资产**：给每个资产补图，或点「从我的资产选择」把 R2 素材库里的图复制进项目资产库；缺图会拦住确认（也可「跳过缺失」）。上传会自动在资产库建记录并建立映射。
+5. **③ 提示词**：点「生成全部提示词」或单镜「重新生成」。平台按 `<Subject N>` / `<Picture N>` 组装六段式 H3 提示词，编号与本镜参考图来自同一次解析，不会错位。提示词作为记录保存，可直接手改；分镜改过会标「可能过期」。
+6. **④ 外部生成**：逐条「复制」或「复制全部提示词」，在外部用对应参考图生成视频。平台不导出 ZIP、不上传任务包；提示词只留在项目记录里。
+7. **⑤ 回传视频**：每镜上传一个 mp4。服务端用 ffprobe 校验：必须有音轨、分辨率不能太小、时长接近分镜（±max(1.5 秒, 35%)）、画幅与项目一致；不通过会明确提示。可以整镜替换，也可以删除后重新回传；已回传视频的提示词会锁定，删除视频即可再改。
+8. **⑥ 合成成片**：所有镜头都完成后点「合成成片」。优先 `-c copy` 直接拼接，参数不一致时自动逐镜归一化（24fps h264/aac）再拼；成片可在线播放或下载。已合成项目可点「重新编辑视频」回到回传阶段，成片记录会清空，镜头视频保留。
+9. 自动模式仍保留：新建时选「自动逐镜生成 + 拼接」，确认后可点「开始生成」，整集进单并发队列，完成后 ffmpeg 拼接。
 
-**注意**：角色图在开始生成时快照进项目，生成过程中改角色库不会影响已入队项目；被项目引用的角色不能删除（返回 409）。
+依赖：自动拆镜需要 `DEEPSEEK_API_KEY`；回传校验和两种模式的合成都需要 `ffmpeg`/`ffprobe`。缺 key 时「生成分镜」禁用（已有项目仍可打开和编辑），网页上暂时不能新建项目；缺 ffmpeg 时回传和合成按钮禁用。
+
+**注意**：项目里的资产按种类 + 名字匹配。删除资产库记录后，资产清单会回到「缺图」；六视图角色板只上传一张图，提示词会要求按本镜景别 / 机位选取对应视图。自动模式开始生成时会把资产图片快照进项目，运行中的项目不受后续改名影响。
 
 ## 本地跑（不需要 GPU）
 
@@ -60,9 +65,9 @@ BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/smoke.mjs
 BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/drama-smoke.mjs
 ```
 
-打开 <http://127.0.0.1:3100>，输入 `test1234`。单镜冒烟走完登录 → 上传 → 提交 → 等完成 → 下载；短剧冒烟再走角色创建/定妆图 → DeepSeek 拆镜 → 编辑镜头 → 入队生成 → 合成 → ffmpeg 校验。
+打开 <http://127.0.0.1:3100>，输入 `test1234`。单镜冒烟走完登录 → 上传 → 提交 → 等完成 → 下载。短剧冒烟先走手动工作台：建资产 → 上传 → 拆镜 → 确认分镜 → 生成提示词 → 手改提示词 → 确认到外部生成 → 验证手动模式拒绝自动开始；有 ffmpeg 时会生成小型测试 mp4，继续验证逐镜回传（错误画幅 / 时长被拒、替换、删除）、合成成片是否可播放、重新编辑，以及自动模式的逐镜生成与拼接。
 
-本地跑短剧全链路需要 `ffmpeg` 和 `ffprobe` 在 PATH 里（或设置 `FFMPEG_BIN`/`FFPROBE_BIN`）。没有 ffmpeg 时短剧冒烟会自动跳过生成部分，仍检查角色、拆镜和编辑接口。
+本地跑回传校验、生成与合成需要 `ffmpeg` 和 `ffprobe` 在 PATH 里（或设置 `FFMPEG_BIN`/`FFPROBE_BIN`）。没有 ffmpeg 时短剧冒烟会跳过视频回传与生成部分，手动工作台和编辑接口仍会检查。
 
 单测：
 
@@ -152,14 +157,14 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `DEEPSEEK_TIMEOUT_MS` | 否 | `90000` | 单次补全超时 |
 | `DRAMA_MAX_SHOTS` | 否 | `10` | 单集镜头上限 |
 | `DRAMA_MAX_PROJECT_SECONDS` | 否 | `60` | 单集成片总时长上限 |
-| `DRAMA_MAX_CHARACTERS` | 否 | `6` | 单个项目可选角色上限 |
+| `DRAMA_MAX_CHARACTERS` | 否 | `12` | 单个项目可选资产上限（角色 / 场景 / 道具） |
 | `DRAMA_SHOT_MAX_RUNTIME_MS` | 否 | `1200000` | 单镜生成超时 |
 | `DRAMA_PROJECT_MAX_RUNTIME_MS` | 否 | `10800000` | 整集生成超时 |
 | `DRAMA_FFMPEG_TIMEOUT_MS` | 否 | `600000` | 一次拼接/归一化超时 |
 | `DRAMA_FFMPEG_CONCAT_MODE` | 否 | `auto` | `auto` / `copy` / `reencode` |
 | `FFMPEG_BIN` | 否 | `ffmpeg` | 二进制路径 |
 | `FFPROBE_BIN` | 否 | `ffprobe` | 二进制路径 |
-| `CHARACTER_IMAGES_MAX` | 否 | `3` | 每个角色最多定妆图 |
+| `CHARACTER_IMAGES_MAX` | 否 | `6` | 每个资产最多图片；六视图角色板算一张 |
 | `CHARACTER_IMAGES_PER_SHOT` | 否 | `2` | 每镜每角色最多参考图 |
 | `MAX_STORY_CHARS` | 否 | `12000` | 故事原文长度上限 |
 
@@ -289,29 +294,35 @@ pod 停着的时候前端完全不发这个请求（`/api/pod` 的状态不是 `
 | POST | `/api/jobs/:id/cancel` | 取消排队中或生成中的任务 |
 | GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
 | GET | `/api/jobs/:id/result` | 成片（附件下载） |
-| GET | `/api/characters` | 角色库列表 |
-| POST | `/api/characters` | `{name, description, voice}` |
-| PATCH | `/api/characters/:id` | 改资料 |
+| GET | `/api/characters` | 资产库列表（角色 / 场景 / 道具） |
+| POST | `/api/characters` | `{name, description, voice, kind, sheetLayout, sheetViews, imagePrompt}` |
+| PATCH | `/api/characters/:id` | 改资料 / 种类 / 角色板形式 |
 | DELETE | `/api/characters/:id` | 被项目引用时返回 409 |
-| POST | `/api/characters/:id/images` | multipart `files`（1–3）或 `{uploadId}` / `{assetId}` |
+| POST | `/api/characters/:id/images` | multipart `files`（最多 6 张）或 `{uploadId}` / `{assetId}`，可带 `view` |
 | DELETE | `/api/characters/:id/images/:imageId` | 删图与文件 |
-| GET | `/api/characters/:id/images/:file` | 定妆图预览（需登录） |
-| GET | `/api/drama/projects` | 项目摘要列表 |
-| POST | `/api/drama/projects` | `{story, characterIds, params?, storyboard?}`；不带 `storyboard` 时同步调 DeepSeek |
-| GET | `/api/drama/projects/:id` | 完整项目、镜头、进度、估算 |
-| PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头（仅 draft/paused/failed/canceled） |
-| POST | `/api/drama/projects/:id/reanalyze` | 用已存原文重新拆镜（仅 draft） |
+| GET | `/api/characters/:id/images/:file` | 资产图预览（需登录） |
+| GET | `/api/drama/projects` | 项目摘要列表（含 `mode` / `stage`） |
+| POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, targetSeconds?, storyboard?}`；不带 `storyboard` 时同步调 DeepSeek |
+| GET | `/api/drama/projects/:id` | 完整项目、镜头、资产清单、提示词记录、进度 |
+| PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled） |
+| PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId}` 把资产清单项映射到资产库记录 |
+| POST | `/api/drama/projects/:id/prompts` | `{shotId?}` 按 `<Subject N>` / `<Picture N>` 生成并保存每镜最终提示词 |
+| POST | `/api/drama/projects/:id/confirm` | `{stage, force?}` 手动推进阶段（`assets` / `prompts` / `external` / `videos`）；合成阶段由组装接口自动进入 |
+| POST | `/api/drama/projects/:id/reanalyze` | 用已存原文重新拆镜（仅 draft 且还在分镜阶段） |
 | POST | `/api/drama/projects/:id/start` | 校验并入队 |
 | POST | `/api/drama/projects/:id/resume` | 从下一个未完成镜头续跑 |
 | POST | `/api/drama/projects/:id/cancel` | 取消任务，保留已完成镜头 |
-| POST | `/api/drama/projects/:id/assemble` | 镜头都完成时只重试合成 |
+| POST | `/api/drama/projects/:id/reopen` | 已合成项目回到 `videos` 阶段重新编辑视频（清空成片记录，保留镜头） |
+| POST | `/api/drama/projects/:id/shots/:sid/video` | multipart `video` 回传单镜 mp4；ffprobe 校验后落盘并把镜头标记完成 |
+| DELETE | `/api/drama/projects/:id/shots/:sid/video` | 删除回传视频，镜头回到未完成 |
+| POST | `/api/drama/projects/:id/assemble` | 镜头都完成时合成成片；自动模式首次生成也会走到这里 |
 | DELETE | `/api/drama/projects/:id` | 删除项目、镜头和成片 |
 | GET | `/api/drama/projects/:id/shots/:sid/stream` | 单镜播放 |
 | GET | `/api/drama/projects/:id/shots/:sid/download` | 单镜下载 |
 | GET | `/api/drama/projects/:id/final/stream` | 成片播放 |
 | GET | `/api/drama/projects/:id/final/download` | 成片下载 |
 
-任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。
+任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。手动工作台的项目保持 `draft`，由 `stage` 推进：`storyboard → assets → prompts → external → videos`；点「合成成片」时项目短暂进入 `assembling`，成功后 `done`，失败则为 `failed` 并保留已回传的镜头。外部生成阶段仍可返回修改提示词；已回传视频的镜头提示词锁定，删除该镜视频后可改。合成成片存在 `/data/drama/final/<项目 id>.mp4`，回传镜头存在 `/data/drama/clips/<项目 id>/<镜头 id>.mp4`。
 
 **重启续跑**：进程重启时，已经开始执行的单镜头任务不再直接作废，而是带着 `resume` 标记重新入队。续跑时只连已经在运行的 pod，绝不会为了续跑去新租 GPU：
 
@@ -374,6 +385,8 @@ test/                node:test 单测
 
 **短剧页签「生成分镜」是灰的** — 没配 `DEEPSEEK_API_KEY`，或服务端启动日志提示 DeepSeek 未启用。配好变量重新部署即可。
 
-**项目点开始提示「服务器未安装 ffmpeg」** — 镜像不是最新版本。`Dockerfile` 已经 `apt-get install ffmpeg`，重新部署后 `/api/config` 的 `drama.ffmpeg` 应为 `true`。
+**项目点开始提示「服务器未安装 ffmpeg」** — 镜像不是最新版本。`Dockerfile` 已经 `apt-get install ffmpeg`，重新部署后 `/api/config` 的 `drama.ffmpeg` 应为 `true`。没有 ffmpeg 时回传视频和合成成片都不可用。
 
-**合成失败但镜头都在** — 点「重新合成」，会先尝试 `-c copy`，不行再逐镜归一化重编；镜头文件不会被删除。
+**回传 mp4 被拒绝** — 按提示检查：视频必须带音轨、分辨率至少 64×64、时长与分镜相差不超过 ±max(1.5 秒, 35%)、宽高比与项目画幅一致（例如 9:16 的 720×1280）。平台只接受 `.mp4`，大小受 `MAX_UPLOAD_MB` 限制。同一个镜头重新上传会替换旧文件。
+
+**合成失败但镜头都在** — 点「重新合成」，会先尝试 `-c copy`，不行再逐镜归一化重编；镜头文件不会被删除。手动项目的镜头都在时，可先「重新编辑视频」替换掉损坏的一镜，再点「合成成片」。

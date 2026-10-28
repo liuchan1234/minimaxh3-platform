@@ -154,6 +154,22 @@ test('队列满时 start 回滚状态', async () => {
   await cleanup();
 });
 
+test('手动模式不能自动开始', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  await assert.rejects(
+    () => drama.start(project, {}),
+    (err) => err.status === 400 && /手动模式/.test(err.message)
+  );
+  assert.equal(project.status, 'draft');
+  assert.equal(project.jobId, null);
+  await cleanup();
+});
+
 test('取消会重置进行中的镜头并保留已完成镜头', async () => {
   const { drama, cleanup } = await setup();
   const project = await drama.create({ story: '故事', storyboard: storyboard([shot(), shot()]) });
@@ -194,6 +210,148 @@ test('估算只统计未完成镜头', async () => {
   project.shots[0].status = 'done';
   const estimate = drama.estimate(project);
   assert.equal(estimate.gpuMinutes, Math.ceil((4 * 32 + 20) / 60));
+  await cleanup();
+});
+
+test('手动项目可以确认进入回传视频阶段，合成阶段不能手动确认', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  project.shots[0].promptFinal = '完整提示词';
+  await drama.persist();
+
+  await drama.confirmStage(project, 'external');
+  await drama.confirmStage(project, 'videos');
+  assert.equal(project.stage, 'videos');
+
+  await assert.rejects(
+    () => drama.confirmStage(project, 'assembling'),
+    (err) => err.status === 400 && /自动进入/.test(err.message)
+  );
+  await assert.rejects(
+    () => drama.confirmStage(project, 'done'),
+    (err) => err.status === 400
+  );
+  await cleanup();
+});
+
+test('回传视频把镜头标记完成并清掉旧的失败状态', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot(), shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  project.status = 'failed';
+  project.error = '合成失败';
+  await drama.persist();
+
+  await drama.setShotVideo(project, project.shots[0], {
+    probe: { duration: 6.04, width: 720, height: 1280, hasAudio: true },
+    size: 2048,
+    originalName: 'shot-1.mp4'
+  });
+
+  assert.equal(project.shots[0].status, 'done');
+  assert.deepEqual(project.shots[0].result, {
+    storedName: `drama/clips/${project.id}/${project.shots[0].id}.mp4`,
+    size: 2048,
+    duration: 6.04,
+    width: 720,
+    height: 1280,
+    hasAudio: true,
+    source: 'upload',
+    originalName: 'shot-1.mp4',
+    uploadedAt: project.shots[0].result.uploadedAt
+  });
+  assert.equal(project.status, 'draft');
+  assert.equal(project.error, null);
+  assert.deepEqual(drama.progress(project), { completed: 1, total: 2 });
+
+  const view = drama.publicView(project);
+  assert.match(view.shots[0].streamUrl, /\/stream$/);
+  assert.equal(view.shots[0].result.source, 'upload');
+  await cleanup();
+});
+
+test('删除回传视频让镜头回到未完成', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  await drama.setShotVideo(project, project.shots[0], {
+    probe: { duration: 6, width: 720, height: 1280, hasAudio: true },
+    size: 1
+  });
+
+  await drama.clearShotVideo(project, project.shots[0]);
+  assert.equal(project.shots[0].status, 'pending');
+  assert.equal(project.shots[0].result, null);
+  assert.deepEqual(drama.progress(project), { completed: 0, total: 1 });
+  await cleanup();
+});
+
+test('回传视频只允许手动项目的回传阶段', async () => {
+  const { drama, cleanup } = await setup();
+  const auto = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'auto'
+  });
+  auto.stage = 'videos';
+  await assert.rejects(
+    () => drama.setShotVideo(auto, auto.shots[0], { probe: {}, size: 1 }),
+    (err) => err.status === 400 && /手动/.test(err.message)
+  );
+
+  const manual = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  manual.stage = 'external';
+  await assert.rejects(
+    () => drama.setShotVideo(manual, manual.shots[0], { probe: {}, size: 1 }),
+    (err) => err.status === 409 && /回传/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('已合成项目可以重新编辑视频，成片记录被清空', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  project.status = 'done';
+  project.stage = 'videos';
+  project.result = { size: 10, duration: 6 };
+  await drama.persist();
+
+  await drama.reopen(project);
+  assert.equal(project.status, 'draft');
+  assert.equal(project.stage, 'videos');
+  assert.equal(project.result, null);
+  assert.equal(drama.stageOf(project), 'videos');
+
+  const auto = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'auto'
+  });
+  auto.status = 'done';
+  await assert.rejects(
+    () => drama.reopen(auto),
+    (err) => err.status === 400
+  );
   await cleanup();
 });
 

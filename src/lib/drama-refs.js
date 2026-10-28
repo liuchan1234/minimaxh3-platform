@@ -1,138 +1,313 @@
-// Reference-image allocation and prompt assembly for a single shot.
+// Reference-image allocation and final per-shot prompt assembly.
 //
-// The same `refs.images` array is used for both the ComfyUI LoadImage nodes and
-// the `<Picture N>` numbering in the prompt, so the two can never drift apart.
+// The same `refs.images` array drives both the ComfyUI LoadImage nodes and the
+// `<Picture N>` numbering in the prompt, so the two can never drift apart.
+// Subjects are characters, scenes and props; a character is normally one
+// six-view sheet image (not six files).
 
-const MAX_PROMPT_CHARS = 4000;
+const MAX_PROMPT_CHARS = 6000;
 
-/** Build the upload filename ComfyUI will see for one character portrait. */
-export function characterUploadName(projectId, characterId, image) {
+const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
+
+/** Build the upload filename ComfyUI will see for one library image. */
+export function characterUploadName(projectId, subjectId, image) {
   const project = String(projectId).replace(/-/g, '').slice(0, 8) || 'project';
-  const character = String(characterId).replace(/-/g, '').slice(0, 8) || 'char';
+  const subject = String(subjectId).replace(/-/g, '').slice(0, 8) || 'subject';
   const imageId = String(image.id).replace(/-/g, '').slice(0, 8) || 'image';
   const ext = String(image.ext || '.png').toLowerCase().startsWith('.')
     ? String(image.ext).toLowerCase()
     : `.${String(image.ext || 'png').toLowerCase()}`;
-  return `drama_${project}_${character}_${imageId}${ext}`;
+  return `drama_${project}_${subject}_${imageId}${ext}`;
 }
 
-/**
- * Assign each shot up to `perCharacter` portraits, round-robin so every
- * character gets one before anyone gets a second. Ranges stay contiguous per
- * character, which keeps `<Picture a> 至 <Picture b>` meaningful.
- */
-export function resolveShotReferences(project, shot, options = {}) {
-  const perCharacter = Math.max(1, Number(options.perCharacter) || 2);
-  const maxImages = Math.max(1, Number(options.maxImages) || 9);
-  const warnings = [];
+const normalizeKind = (value) => (['character', 'scene', 'prop'].includes(value) ? value : 'character');
+const keyOf = (kind, name) => `${normalizeKind(kind)}:${String(name ?? '').trim().toLowerCase()}`;
 
-  const characters = Array.isArray(project.characters) ? project.characters : [];
-  const byId = new Map(characters.map((char) => [char.id, char]));
+function libraryIndex(project) {
+  const byId = new Map();
+  const byName = new Map();
+  for (const asset of Array.isArray(project.characters) ? project.characters : []) {
+    byId.set(asset.id, asset);
+    byName.set(keyOf(asset.kind, asset.name), asset);
+  }
+  return { byId, byName };
+}
 
-  let ids = Array.isArray(shot.characterIds) ? shot.characterIds.filter((id) => byId.has(id)) : [];
-  ids = [...new Set(ids)];
+/** Resolve the plan subjects a shot actually needs, in picture order. */
+export function shotSubjects(project, shot) {
+  const { byId, byName } = libraryIndex(project);
+  const plan = new Map(
+    (project.assetPlan?.subjects ?? []).map((subject) => [subject.key, subject])
+  );
 
-  if (!ids.length && characters.length) {
-    const fallback = characters.find((char) => (char.images ?? []).length > 0);
-    if (fallback) {
-      ids = [fallback.id];
-      warnings.push(`镜头没有可用角色，已使用「${fallback.name}」的参考图`);
+  const keys = [];
+  if (Array.isArray(shot.subjectKeys) && shot.subjectKeys.length) {
+    keys.push(...shot.subjectKeys);
+  } else if (Array.isArray(shot.characterIds) && shot.characterIds.length) {
+    for (const id of shot.characterIds) {
+      const asset = byId.get(id);
+      if (asset) keys.push(keyOf(asset.kind, asset.name));
     }
   }
 
-  const selected = ids.map((id) => byId.get(id));
-  const counts = selected.map(() => 0);
-  let total = 0;
+  const seen = new Set();
+  const subjects = [];
+  for (const key of [...new Set(keys)]) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const planned = plan.get(key);
+    const asset = planned?.libraryId
+      ? byId.get(planned.libraryId)
+      : byName.get(key);
+    const kind = normalizeKind(planned?.kind ?? asset?.kind);
+    const name = planned?.name ?? asset?.name;
+    if (!name) continue;
+    subjects.push({
+      key,
+      kind,
+      name,
+      libraryId: asset?.id ?? planned?.libraryId ?? null,
+      description: planned?.description || asset?.description || '',
+      voice: asset?.voice || '',
+      sheet: Boolean(planned?.sheet ?? asset?.sheetLayout === '2x3'),
+      sheetLayout: planned?.sheetLayout ?? asset?.sheetLayout ?? '',
+      sheetViews: planned?.sheetViews ?? asset?.sheetViews ?? [],
+      requiredViews: planned?.requiredViews ?? [],
+      images: Array.isArray(asset?.images) ? asset.images : []
+    });
+  }
+  return subjects;
+}
 
-  for (let pass = 0; pass < perCharacter; pass++) {
-    for (const [index, char] of selected.entries()) {
+/**
+ * Assign each subject at least one image before anyone gets a second. Ranges
+ * stay contiguous per subject so `<Picture a> 至 <Picture b>` stays meaningful.
+ */
+export function resolveShotReferences(project, shot, options = {}) {
+  const perSubject = Math.max(1, Number(options.perCharacter ?? options.perSubject) || 2);
+  const maxImages = Math.max(1, Number(options.maxImages) || 9);
+  const warnings = [];
+
+  let subjects = shotSubjects(project, shot);
+  if (!subjects.length) {
+    const fallback = (Array.isArray(project.characters) ? project.characters : [])
+      .find((asset) => normalizeKind(asset.kind) === 'character' && (asset.images ?? []).length > 0);
+    if (fallback) {
+      subjects = [{
+        key: keyOf('character', fallback.name),
+        kind: 'character',
+        name: fallback.name,
+        libraryId: fallback.id,
+        description: fallback.description ?? '',
+        voice: fallback.voice ?? '',
+        sheet: fallback.sheetLayout === '2x3',
+        sheetLayout: fallback.sheetLayout ?? '',
+        sheetViews: fallback.sheetViews ?? [],
+        requiredViews: fallback.sheetViews ?? [],
+        images: fallback.images ?? []
+      }];
+      warnings.push(`镜头没有可用资产，已使用「${fallback.name}」的参考图`);
+    }
+  }
+
+  const images = [];
+  const used = [];
+  for (const subject of subjects) {
+    if (!subject.images.length) {
+      warnings.push(`${KIND_LABEL[subject.kind]}「${subject.name}」还没有图片，已从本镜参考图中跳过`);
+      continue;
+    }
+    used.push(subject);
+  }
+
+  // First pass: one image per subject; later passes top up characters/scenes.
+  const counts = used.map(() => 0);
+  let total = 0;
+  for (let pass = 0; pass < perSubject; pass++) {
+    for (const [index, subject] of used.entries()) {
       if (total >= maxImages) break;
-      const images = char.images ?? [];
-      if (pass >= images.length) continue;
+      if (pass >= subject.images.length) continue;
+      if (pass > 0 && subject.kind === 'prop') continue; // one prop image is enough
       counts[index] += 1;
       total += 1;
     }
   }
 
-  const images = [];
-  const ranges = new Map();
-  for (const [index, char] of selected.entries()) {
+  const resultSubjects = [];
+  let cursor = 0;
+  for (const [index, subject] of used.entries()) {
     const count = counts[index];
     if (!count) continue;
-    const start = images.length + 1;
-    for (const image of (char.images ?? []).slice(0, count)) {
-      images.push({
-        characterId: char.id,
-        characterName: char.name,
+    const start = cursor + 1;
+    for (const image of subject.images.slice(0, count)) {
+      images[cursor] = {
+        characterId: subject.libraryId,
+        subjectKey: subject.key,
+        subjectName: subject.name,
+        kind: subject.kind,
         id: image.id,
         storedName: image.storedName,
-        ext: image.ext
-      });
+        ext: image.ext,
+        view: image.view ?? ''
+      };
+      cursor += 1;
     }
-    ranges.set(char.id, { start, end: images.length });
-  }
-
-  const usedCharacters = [];
-  for (const char of selected) {
-    const range = ranges.get(char.id);
-    if (!range) {
-      warnings.push(`角色「${char.name}」还没有定妆图，已从本镜参考图中跳过`);
-      continue;
-    }
-    usedCharacters.push({
-      id: char.id,
-      name: char.name,
-      description: char.description ?? '',
-      voice: char.voice ?? '',
-      pictureStart: range.start,
-      pictureEnd: range.end
+    resultSubjects.push({
+      id: subject.libraryId,
+      key: subject.key,
+      name: subject.name,
+      kind: subject.kind,
+      description: subject.description,
+      voice: subject.voice,
+      sheet: subject.sheet,
+      sheetLayout: subject.sheetLayout,
+      sheetViews: subject.sheetViews,
+      requiredViews: subject.requiredViews,
+      pictureStart: start,
+      pictureEnd: cursor
     });
   }
 
   return {
     images,
-    characters: usedCharacters,
-    characterIds: usedCharacters.map((char) => char.id),
+    subjects: resultSubjects,
+    characters: resultSubjects, // legacy alias
+    characterIds: resultSubjects.map((subject) => subject.id).filter(Boolean),
     warnings
   };
 }
 
-/** `S1`, `S2` ... in the order the characters appear in the image list. */
-function subjectLabels(characters) {
-  return new Map(characters.map((char, index) => [char.id, `S${index + 1}`]));
+/** `S1`, `S2` ... in the order the subjects appear in the image list. */
+function subjectLabels(subjects) {
+  return new Map(subjects.map((subject, index) => [subject.key, `S${index + 1}`]));
 }
 
+function pictureRange(subject) {
+  return subject.pictureStart === subject.pictureEnd
+    ? `<Picture ${subject.pictureStart}>`
+    : `<Picture ${subject.pictureStart}> 至 <Picture ${subject.pictureEnd}>`;
+}
+
+const VIEW_LABEL = {
+  head_front: 'head front',
+  head_three_quarter: 'head three-quarter',
+  head_back: 'head back',
+  body_front: 'body front',
+  body_three_quarter: 'body three-quarter',
+  body_back: 'body back',
+  wide_establishing: 'wide establishing',
+  reverse_wide: 'reverse wide',
+  medium: 'medium',
+  detail: 'detail'
+};
+
+function viewList(views) {
+  return (Array.isArray(views) ? views : [])
+    .map((view) => VIEW_LABEL[view] ?? view)
+    .filter(Boolean)
+    .join(' / ');
+}
+
+function subjectSentence(subject, label) {
+  const range = pictureRange(subject);
+  const description = subject.description ? ` ${subject.description}` : '';
+
+  if (subject.kind === 'scene') {
+    const views = viewList(subject.requiredViews?.length ? subject.requiredViews : subject.sheetViews);
+    const viewNote = views ? ` The shot needs this view: ${views}.` : '';
+    return `<Subject ${label.slice(1)}> is the scene ${subject.name} from ${range}, a location reference. Keep the architecture, furniture, set dressing, wall colors and lighting direction identical.${viewNote}${description}`;
+  }
+  if (subject.kind === 'prop') {
+    return `<Subject ${label.slice(1)}> is the prop ${subject.name} from ${range}, a clean prop reference. Keep its shape, color, material, wear and markings identical.${description}`;
+  }
+  if (subject.sheet && subject.pictureStart === subject.pictureEnd) {
+    const views = viewList(subject.sheetViews) || 'head front / head three-quarter / head back / body front / body three-quarter / body back';
+    return `<Subject ${label.slice(1)}> is ${subject.name} from ${range}, one 2x3 six-view character sheet (${views}). Use only the view that matches this shot's framing and camera angle; keep the same face, hairstyle, body shape and costume as the sheet.${description}`;
+  }
+  return `<Subject ${label.slice(1)}> is ${subject.name} from ${range}, a character reference. Keep face, hairstyle, body shape and costume identical.${description}`;
+}
+
+function retentionSentence(subject, label) {
+  if (subject.kind === 'scene') {
+    return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - layout, furniture, set dressing and lighting direction stay identical.`;
+  }
+  if (subject.kind === 'prop') {
+    return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - shape, color, material and markings stay identical.`;
+  }
+  return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - face, hairstyle, body shape and costume stay identical to the reference sheet.`;
+}
+
+/**
+ * Compose the final H3 prompt for one shot in the user's six-section format:
+ * subject_definitions / summary / retention_analysis / detailed_description /
+ * overall_soundscape / non_diegetic_music.
+ */
 export function composeShotPrompt(project, shot, refs) {
-  const labels = subjectLabels(refs.characters);
+  const subjects = refs.subjects ?? refs.characters ?? [];
+  const labels = subjectLabels(subjects);
   const lines = [];
 
-  if (refs.characters.length) {
+  if (subjects.length) {
     lines.push('subject_definitions:');
-    for (const char of refs.characters) {
-      const label = labels.get(char.id);
-      const range = char.pictureStart === char.pictureEnd
-        ? `<Picture ${char.pictureStart}>`
-        : `<Picture ${char.pictureStart}> 至 <Picture ${char.pictureEnd}>`;
-      const description = char.description ? `，${char.description}` : '';
-      lines.push(`- ${label} = ${char.name}${description}；外形参考 ${range}`);
+    for (const subject of subjects) {
+      lines.push(subjectSentence(subject, labels.get(subject.key)));
     }
+    lines.push('');
   }
 
-  if (project.synopsis) lines.push(`summary: ${project.synopsis}`);
-  if (project.style) lines.push(`style: ${project.style}`);
+  const framing = shot.framing ? `，${shot.framing}` : '';
+  const angle = shot.angle ? `，${shot.angle}` : '';
+  const style = project.style ? `；风格：${project.style}` : '';
+  const synopsis = String(project.synopsis || project.title || '单镜头')
+    .trim()
+    .replace(/[。．.!！?？]+$/u, '');
+  lines.push('summary:');
+  lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${style}。`);
+  lines.push('');
+
+  if (subjects.length) {
+    lines.push('retention_analysis:');
+    for (const subject of subjects) {
+      lines.push(retentionSentence(subject, labels.get(subject.key)));
+    }
+    lines.push('');
+  }
 
   lines.push('detailed_description:');
-  lines.push(`[Shot ${shot.index}]`);
+  lines.push('[Shot 1]');
   lines.push(shot.prompt);
-
   if (shot.dialogue) {
-    const speaker = refs.characters[0] ? `(${labels.get(refs.characters[0].id)}) ` : '';
-    lines.push(`${speaker}<d>（${shot.dialogue}）</d>`);
+    const speaker = subjects.find((subject) => subject.id && subject.id === shot.speakerId)
+      ?? subjects.find((subject) => subject.kind === 'character')
+      ?? null;
+    const label = speaker ? labels.get(speaker.key) : '';
+    const prefix = label ? `<Subject ${label.slice(1)}> (${label}) says: ` : '';
+    lines.push(`${prefix}<d>[Chinese] ${shot.dialogue}</d>`);
   }
+  lines.push('');
 
-  if (shot.sound) lines.push(`overall_soundscape: ${shot.sound}`);
-  lines.push('non_diegetic_music: 按剧情情绪铺底，克制，结尾收住。');
+  lines.push('overall_soundscape:');
+  lines.push(shot.sound || '现场同期声，贴合画面动作与空间混响。');
+  lines.push('');
+  lines.push('non_diegetic_music:');
+  lines.push('N/A');
 
   const prompt = lines.join('\n');
   return prompt.length > MAX_PROMPT_CHARS ? prompt.slice(0, MAX_PROMPT_CHARS) : prompt;
+}
+
+/** Compose and return both the prompt and the picture-to-subject mapping. */
+export function buildShotPrompt(project, shot, options = {}) {
+  const refs = resolveShotReferences(project, shot, options);
+  return {
+    promptFinal: composeShotPrompt(project, shot, refs),
+    refs,
+    assets: refs.subjects.map((subject) => ({
+      key: subject.key,
+      name: subject.name,
+      kind: subject.kind,
+      pictureStart: subject.pictureStart,
+      pictureEnd: subject.pictureEnd
+    }))
+  };
 }

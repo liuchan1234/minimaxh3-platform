@@ -114,6 +114,7 @@ const projectRes = await json('/api/drama/projects', {
   body: JSON.stringify({
     story,
     characterIds: [character.id],
+    mode: 'auto',
     params: { aspect_ratio: '9:16 (Portrait)', megapixels: 0.3, steps: 8 }
   })
 });
@@ -165,6 +166,246 @@ check('空画面描述被拒绝', badEdit.status === 400, `status=${badEdit.stat
 
 const referenced = await json(`/api/characters/${character.id}`, { method: 'DELETE' });
 check('被项目引用的角色不能删除', referenced.status === 409, `status=${referenced.status}`);
+
+// ---------------------------------------------------------------- manual workbench
+
+const headers = { 'Content-Type': 'application/json' };
+const manualRes = await json('/api/drama/projects', {
+  method: 'POST',
+  headers,
+  body: JSON.stringify({
+    story,
+    characterIds: [character.id],
+    mode: 'manual',
+    targetSeconds: 12,
+    params: { aspect_ratio: '9:16 (Portrait)', megapixels: 0.3, steps: 8 }
+  })
+});
+const manual = manualRes.data;
+check('手动项目停在分镜阶段', manualRes.status === 201 && manual.mode === 'manual' && manual.stage === 'storyboard',
+  `status=${manualRes.status} mode=${manual.mode} stage=${manual.stage}`);
+check('资产清单包含已选角色且有图',
+  manual.assetPlan?.subjects?.some((subject) => subject.kind === 'character' && subject.hasImage),
+  JSON.stringify(manual.assetPlan?.summary ?? {}));
+
+const toAssets = await json(`/api/drama/projects/${manual.id}/confirm`, {
+  method: 'POST',
+  headers,
+  body: JSON.stringify({ stage: 'assets' })
+});
+check('确认分镜 → 资产', toAssets.status === 200 && toAssets.data.stage === 'assets',
+  `status=${toAssets.status} stage=${toAssets.data.stage}`);
+
+const prompted = await json(`/api/drama/projects/${manual.id}/prompts`, {
+  method: 'POST',
+  headers,
+  body: '{}'
+});
+const promptedShots = prompted.data.shots ?? [];
+check('生成每镜最终提示词',
+  prompted.status === 200 && promptedShots.length > 0
+  && promptedShots.every((shot) => /subject_definitions:/.test(shot.promptFinal)
+    && /<Subject 1>/.test(shot.promptFinal) && /<Picture 1>/.test(shot.promptFinal)),
+  `status=${prompted.status} shots=${promptedShots.length}`);
+check('参考图编号与资产对应',
+  promptedShots.every((shot) => shot.references?.every((ref) => ref.pictureStart >= 1 && ref.pictureEnd >= ref.pictureStart)));
+
+const manualEdited = await json(`/api/drama/projects/${manual.id}`, {
+  method: 'PATCH',
+  headers,
+  body: JSON.stringify({
+    shots: promptedShots.map((shot) => ({
+      id: shot.id,
+      prompt: shot.prompt,
+      duration: shot.duration,
+      characterIds: shot.characterIds,
+      subjectKeys: shot.subjectKeys,
+      speakerId: shot.speakerId,
+      framing: shot.framing,
+      angle: shot.angle,
+      dialogue: shot.dialogue,
+      sound: shot.sound,
+      seed: shot.seed,
+      promptFinal: `${shot.promptFinal}\n（人工补充：保持冷色调）`
+    }))
+  })
+});
+check('提示词记录可手改并标记来源',
+  manualEdited.status === 200 && manualEdited.data.shots.every((shot) => shot.promptSource === 'edited'),
+  `status=${manualEdited.status} sources=${(manualEdited.data.shots ?? []).map((shot) => shot.promptSource).join(',')}`);
+
+const toExternal = await json(`/api/drama/projects/${manual.id}/confirm`, {
+  method: 'POST',
+  headers,
+  body: JSON.stringify({ stage: 'external' })
+});
+check('确认提示词 → 外部生成', toExternal.status === 200 && toExternal.data.stage === 'external',
+  `status=${toExternal.status} stage=${toExternal.data.stage}`);
+
+const manualStart = await json(`/api/drama/projects/${manual.id}/start`, { method: 'POST' });
+check('手动模式拒绝自动生成', manualStart.status === 400 && /手动模式/.test(manualStart.data.error ?? ''),
+  `status=${manualStart.status} error=${manualStart.data.error ?? ''}`);
+
+const manualBack = await json(`/api/drama/projects/${manual.id}/confirm`, {
+  method: 'POST',
+  headers,
+  body: JSON.stringify({ stage: 'prompts' })
+});
+check('可以从外部生成返回提示词阶段', manualBack.status === 200 && manualBack.data.stage === 'prompts',
+  `status=${manualBack.status} stage=${manualBack.data.stage}`);
+
+// ---------------------------------------------------------------- 回传视频 / 合成
+//
+// Uploads are validated with ffprobe, so this half needs a local ffmpeg to
+// generate tiny test clips as well. Skipped when the platform reports no
+// ffmpeg or the local binary cannot produce one.
+
+async function videoHarness() {
+  if (!capabilities.ffmpeg) return null;
+  const [{ spawnSync }, fsp, os, pathMod] = await Promise.all([
+    import('node:child_process'),
+    import('node:fs/promises'),
+    import('node:os'),
+    import('node:path')
+  ]);
+  const bin = process.env.FFMPEG_BIN ?? 'ffmpeg';
+  const version = spawnSync(bin, ['-version'], { encoding: 'utf8' });
+  if (version.status !== 0) return null;
+
+  const dir = await fsp.mkdtemp(pathMod.join(os.tmpdir(), 'drama-smoke-'));
+  const make = async (name, { width = 720, height = 1280, seconds = 4, color = 'blue' } = {}) => {
+    const file = pathMod.join(dir, name);
+    const res = spawnSync(bin, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', `color=c=${color}:s=${width}x${height}:d=${seconds}`,
+      '-f', 'lavfi', '-i', `sine=frequency=440:duration=${seconds}`,
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-r', '24',
+      '-c:a', 'aac', '-shortest', file
+    ], { encoding: 'utf8' });
+    if (res.status !== 0) return null;
+    return fsp.readFile(file);
+  };
+  return { make, cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
+}
+
+const videos = await videoHarness();
+if (!videos) {
+  console.log('SKIP  没有可用的本地 ffmpeg，跳过视频回传与合成');
+} else {
+  try {
+    const toExternalAgain = await json(`/api/drama/projects/${manual.id}/confirm`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ stage: 'external' })
+    });
+    check('重新确认提示词 → 外部生成', toExternalAgain.status === 200 && toExternalAgain.data.stage === 'external',
+      `status=${toExternalAgain.status} stage=${toExternalAgain.data.stage}`);
+
+    const manualShots = toExternalAgain.data.shots ?? [];
+    const clips = await Promise.all(manualShots.map((shot, index) => videos.make(`shot-${index + 1}.mp4`, {
+      seconds: shot.duration, color: index ? 'purple' : 'blue'
+    })));
+    check('本地生成测试 mp4', clips.length === manualShots.length && clips.every(Boolean),
+      `clips=${clips.filter(Boolean).length}/${manualShots.length}`);
+    const landscape = await videos.make('landscape.mp4', { width: 1280, height: 720 });
+    const tooLong = await videos.make('too-long.mp4', { seconds: (manualShots[0]?.duration ?? 4) + 4 });
+    const fake = Buffer.from('not really an mp4');
+
+    const upload = (shotId, bytes, name = 'clip.mp4') => {
+      const form = new FormData();
+      form.append('video', new Blob([bytes], { type: 'video/mp4' }), name);
+      return json(`/api/drama/projects/${manual.id}/shots/${shotId}/video`, { method: 'POST', body: form });
+    };
+
+    const early = await upload(manualShots[0].id, clips[0]);
+    check('外部生成阶段不能回传视频',
+      early.status === 409 && /回传/.test(early.data.error ?? ''),
+      `status=${early.status} error=${early.data.error ?? ''}`);
+
+    const toVideos = await json(`/api/drama/projects/${manual.id}/confirm`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ stage: 'videos' })
+    });
+    check('确认外部生成 → 回传视频', toVideos.status === 200 && toVideos.data.stage === 'videos',
+      `status=${toVideos.status} stage=${toVideos.data.stage}`);
+
+    const notVideo = await upload(manualShots[0].id, fake);
+    check('伪造 mp4 被拒绝', notVideo.status === 400, `status=${notVideo.status} error=${notVideo.data.error ?? ''}`);
+    const wrongAspect = await upload(manualShots[0].id, landscape);
+    check('画幅不符被拒绝',
+      wrongAspect.status === 400 && /画幅/.test(wrongAspect.data.error ?? ''),
+      `status=${wrongAspect.status} error=${wrongAspect.data.error ?? ''}`);
+    const wrongDuration = await upload(manualShots[0].id, tooLong);
+    check('时长相差太多被拒绝',
+      wrongDuration.status === 400 && /时长/.test(wrongDuration.data.error ?? ''),
+      `status=${wrongDuration.status} error=${wrongDuration.data.error ?? ''}`);
+
+    let lastView = toVideos.data;
+    for (let index = 0; index < manualShots.length; index += 1) {
+      const res = await upload(manualShots[index].id, clips[index], `shot-${index + 1}.mp4`);
+      lastView = res.data;
+      check(`回传第 ${index + 1} 镜视频`,
+        res.status === 200 && res.data.shots?.[index]?.status === 'done'
+        && res.data.shots?.[index]?.result?.source === 'upload',
+        `status=${res.status} shot=${res.data.shots?.[index]?.status}`);
+    }
+    check('回传后进度全部完成',
+      lastView.progress?.completed === manualShots.length && lastView.progress.total === manualShots.length,
+      JSON.stringify(lastView.progress ?? {}));
+
+    const clipless = await upload(manualShots[0].id, clips[0]);
+    check('可以整镜替换视频', clipless.status === 200, `status=${clipless.status}`);
+
+    const assembled = await json(`/api/drama/projects/${manual.id}/assemble`, { method: 'POST' });
+    check('手动项目开始合成', assembled.status === 202, `status=${assembled.status} error=${assembled.data.error ?? ''}`);
+
+    const deadline = Date.now() + 120_000;
+    let assembledProject = lastView;
+    while (Date.now() < deadline) {
+      await sleep(1000);
+      const res = await json(`/api/drama/projects/${manual.id}`);
+      assembledProject = res.data;
+      if (['done', 'failed'].includes(assembledProject.status)) break;
+    }
+    check('合并跑完', assembledProject.status === 'done',
+      `status=${assembledProject.status} ${assembledProject.error ?? ''}`);
+    check('成片时长约等于各镜之和',
+      Boolean(assembledProject.result?.duration)
+      && Math.abs(assembledProject.result.duration - assembledProject.totalDuration) < 2,
+      `${assembledProject.result?.duration ?? 0}s / ${assembledProject.totalDuration}s`);
+
+    const final = await call(`/api/drama/projects/${manual.id}/final/stream`);
+    const finalBytes = Buffer.from(await final.arrayBuffer());
+    check('合成成片可播放（mp4）',
+      final.status === 200 && finalBytes.length > 0
+      && finalBytes.subarray(4, 8).toString('latin1') === 'ftyp',
+      `${finalBytes.length} bytes`);
+
+    const reopened = await json(`/api/drama/projects/${manual.id}/reopen`, { method: 'POST' });
+    check('已合成项目可以重新编辑视频',
+      reopened.status === 200 && reopened.data.status === 'draft'
+      && reopened.data.stage === 'videos' && reopened.data.result === null,
+      `status=${reopened.status} project=${reopened.data.status} stage=${reopened.data.stage}`);
+
+    const removedVideo = await json(
+      `/api/drama/projects/${manual.id}/shots/${manualShots[0].id}/video`,
+      { method: 'DELETE' }
+    );
+    check('删除回传视频后镜头回到未完成',
+      removedVideo.status === 200 && removedVideo.data.shots?.[0]?.status === 'pending'
+      && removedVideo.data.progress?.completed === manualShots.length - 1,
+      `status=${removedVideo.status} shot=${removedVideo.data.shots?.[0]?.status}`);
+
+    const blocked = await json(`/api/drama/projects/${manual.id}/assemble`, { method: 'POST' });
+    check('缺镜头时拒绝合成', blocked.status === 409, `status=${blocked.status}`);
+  } finally {
+    await videos.cleanup();
+  }
+}
+
+const manualRemoved = await json(`/api/drama/projects/${manual.id}`, { method: 'DELETE' });
+check('删除手动项目', manualRemoved.status === 200, `status=${manualRemoved.status}`);
 
 let finished = project;
 if (!capabilities.ffmpeg) {

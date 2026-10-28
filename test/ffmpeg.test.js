@@ -4,6 +4,8 @@ import test from 'node:test';
 import {
   Ffmpeg,
   FfmpegError,
+  aspectRatioOf,
+  clipProbeError,
   concatListLine,
   isUniform,
   normalizeArgs,
@@ -101,6 +103,37 @@ test('normalizeArgs 有音轨时映射原音轨', () => {
   const joined = args.join(' ');
   assert.doesNotMatch(joined, /anullsrc/);
   assert.match(joined, /-map 0:a:0/);
+});
+
+test('aspectRatioOf 解析工作流的画幅字符串', () => {
+  assert.equal(aspectRatioOf('9:16 (Portrait)'), 0.5625);
+  assert.equal(aspectRatioOf('16:9 (Widescreen)'), 16 / 9);
+  assert.equal(aspectRatioOf('bad'), null);
+});
+
+test('clipProbeError 接受时长接近、画幅一致、有音轨的 mp4', () => {
+  assert.equal(clipProbeError(probe({ duration: 6.2 }), {
+    duration: 6,
+    aspectRatio: '9:16 (Portrait)'
+  }), null);
+});
+
+test('clipProbeError 拒绝无音轨、时长差太多、画幅不符', () => {
+  assert.match(
+    clipProbeError(probe({ hasAudio: false }), { duration: 6, aspectRatio: '9:16 (Portrait)' }),
+    /音轨/
+  );
+  assert.match(
+    clipProbeError(probe({ duration: 10 }), { duration: 6, aspectRatio: '9:16 (Portrait)' }),
+    /时长/
+  );
+  assert.match(
+    clipProbeError(probe({ width: 1280, height: 720, duration: 6 }), {
+      duration: 6,
+      aspectRatio: '9:16 (Portrait)'
+    }),
+    /画幅/
+  );
 });
 
 test('isAvailable 依赖 ffmpeg 和 ffprobe 都返回 0', async () => {

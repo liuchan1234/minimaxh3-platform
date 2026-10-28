@@ -7,12 +7,22 @@
 const DEFAULT_OPTIONS = {
   maxShots: 10,
   maxProjectSeconds: 60,
+  targetSeconds: 0,
   minShotSeconds: 2,
   maxShotSeconds: 15,
   maxPromptChars: 2000,
   maxDialogueChars: 1000,
-  maxStoryChars: 12000
+  maxStoryChars: 12000,
+  maxSubjects: 24
 };
+
+export const KINDS = ['character', 'scene', 'prop'];
+export const SIX_VIEWS = [
+  'head_front', 'head_three_quarter', 'head_back',
+  'body_front', 'body_three_quarter', 'body_back'
+];
+const kindOf = (value) => (KINDS.includes(value) ? value : 'character');
+const subjectKey = (kind, name) => `${kind}:${String(name ?? '').trim().toLowerCase()}`;
 
 export function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -97,7 +107,7 @@ function normalizeDurations(shots, maxSeconds, minSeconds) {
  */
 export function normalizeStoryboard(raw, options = {}) {
   const opts = { ...DEFAULT_OPTIONS, ...options };
-  const characters = Array.isArray(options.characters) ? options.characters : [];
+  const libraryAssets = Array.isArray(options.characters) ? options.characters : [];
   const warnings = [];
 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -107,7 +117,12 @@ export function normalizeStoryboard(raw, options = {}) {
     throw httpError(422, '分镜里没有 shots 数组');
   }
 
-  const byName = new Map(characters.map((char) => [String(char.name).trim().toLowerCase(), char]));
+  const libByName = new Map();
+  for (const asset of libraryAssets) {
+    libByName.set(subjectKey(kindOf(asset.kind), asset.name), asset);
+  }
+  const findLibrary = (kind, name) => libByName.get(subjectKey(kind, name)) ?? null;
+
   const visuals = new Map();
   for (const item of Array.isArray(raw.characters) ? raw.characters : []) {
     if (!item || typeof item !== 'object') continue;
@@ -119,15 +134,122 @@ export function normalizeStoryboard(raw, options = {}) {
     });
   }
 
+  const characters = libraryAssets.filter((asset) => kindOf(asset.kind) === 'character');
+  const charsByName = new Map(characters.map((char) => [String(char.name).trim().toLowerCase(), char]));
   const fallbackCharacter = characters[0] ?? null;
-  const mapNames = (names) => {
+
+  // ------------------------------------------------------------- asset plan
+  const subjects = [];
+  const subjectByKey = new Map();
+  const addSubject = (input = {}) => {
+    const kind = kindOf(input.kind);
+    const name = text(input.name, 40);
+    if (!name) return null;
+    const key = subjectKey(kind, name);
+    const existing = subjectByKey.get(key);
+    if (existing) {
+      if (!existing.description && input.description) existing.description = text(input.description, 600);
+      if (!existing.imagePrompt && input.imagePrompt) existing.imagePrompt = text(input.imagePrompt, 1000);
+      if (!existing.libraryId && input.libraryId) existing.libraryId = input.libraryId;
+      if (input.requiredViews?.length && !existing.requiredViews.length) {
+        existing.requiredViews = uniqueViews(input.requiredViews);
+      }
+      return existing;
+    }
+    if (subjects.length >= opts.maxSubjects) return null;
+
+    const sheetLayout = kind === 'character'
+      ? (input.sheetLayout === '' ? '' : '2x3')
+      : (input.sheetLayout ?? '');
+    const sheetViews = Array.isArray(input.sheetViews) && input.sheetViews.length
+      ? uniqueViews(input.sheetViews)
+      : (sheetLayout === '2x3' ? [...SIX_VIEWS] : []);
+    const visual = visuals.get(name.toLowerCase());
+    const subject = {
+      key,
+      kind,
+      name,
+      description: text(input.description ?? visual?.visual, 600),
+      imagePrompt: text(input.imagePrompt, 1000),
+      libraryId: input.libraryId ?? null,
+      sheet: sheetLayout === '2x3',
+      sheetLayout,
+      sheetViews,
+      requiredViews: input.requiredViews?.length ? uniqueViews(input.requiredViews) : [...sheetViews],
+      usedInShots: []
+    };
+    subjects.push(subject);
+    subjectByKey.set(key, subject);
+    return subject;
+  };
+
+  for (const asset of libraryAssets) {
+    addSubject({
+      kind: asset.kind,
+      name: asset.name,
+      description: asset.description,
+      imagePrompt: asset.imagePrompt,
+      libraryId: asset.id,
+      sheetLayout: asset.sheetLayout,
+      sheetViews: asset.sheetViews
+    });
+  }
+
+  const rawAssets = Array.isArray(raw.assets)
+    ? raw.assets
+    : (Array.isArray(raw.assetPlan?.subjects) ? raw.assetPlan.subjects : []);
+  for (const item of rawAssets) {
+    if (!item || typeof item !== 'object') continue;
+    const kind = kindOf(item.kind);
+    const name = text(item.name, 40);
+    if (!name) continue;
+    const lib = findLibrary(kind, name);
+    if (kind === 'character' && !lib) {
+      warnings.push(`模型列出的角色「${name}」不在资产库里，已忽略`);
+      continue;
+    }
+    addSubject({
+      kind,
+      name,
+      description: item.description ?? (kind === 'character' ? visuals.get(name.toLowerCase())?.visual : ''),
+      imagePrompt: item.imagePrompt ?? item.prompt,
+      libraryId: lib?.id,
+      sheetLayout: item.sheetLayout ?? lib?.sheetLayout,
+      sheetViews: item.sheetViews ?? lib?.sheetViews,
+      requiredViews: item.views ?? item.requiredViews
+    });
+  }
+
+  const subjectByName = (name, preferredKind = null) => {
+    const clean = text(name, 40).toLowerCase();
+    if (!clean) return null;
+    if (preferredKind) {
+      const hit = subjectByKey.get(subjectKey(preferredKind, name));
+      if (hit) return hit;
+    }
+    return subjects.find((subject) => subject.name.toLowerCase() === clean) ?? null;
+  };
+
+  const ensureSubject = (name, kind, item = {}) => {
+    const found = subjectByName(name, kind);
+    if (found) return found;
+    return addSubject({
+      kind,
+      name,
+      description: item.description,
+      imagePrompt: item.imagePrompt,
+      requiredViews: kind === 'scene' ? ['wide_establishing', 'reverse_wide', 'medium', 'detail'] : []
+    });
+  };
+
+  const mapNames = (names, shotIndex) => {
     const ids = [];
     for (const name of Array.isArray(names) ? names : []) {
       const key = text(name, 80).toLowerCase();
       if (!key) continue;
-      const char = byName.get(key);
+      const char = charsByName.get(key);
       if (!char) {
-        warnings.push(`模型提到的角色「${text(name, 40)}」不在角色库里，已忽略`);
+        warnings.push(`第 ${shotIndex + 1} 镜提到的角色「${text(name, 40)}」不在资产库里，已忽略`);
         continue;
       }
       if (!ids.includes(char.id)) ids.push(char.id);
@@ -149,23 +271,85 @@ export function normalizeStoryboard(raw, options = {}) {
     const prompt = text(item.prompt ?? item.description ?? item.text, opts.maxPromptChars);
     if (!prompt) throw httpError(422, `第 ${index + 1} 个镜头缺少画面描述`);
 
-    let characterIds = mapNames(item.characters ?? item.characterIds);
+    const subjectKeys = [];
+    const pushSubject = (subject) => {
+      if (subject && !subjectKeys.includes(subject.key)) subjectKeys.push(subject.key);
+    };
+
+    let characterIds = mapNames(item.characters ?? item.characterIds, index);
     if (!characterIds.length && fallbackCharacter) {
       characterIds = [fallbackCharacter.id];
       warnings.push(`第 ${index + 1} 个镜头没有指定角色，已使用「${fallbackCharacter.name}」`);
     }
+    for (const id of characterIds) {
+      const char = libraryAssets.find((asset) => asset.id === id);
+      if (char) pushSubject(subjectByName(char.name, 'character'));
+    }
+
+    const sceneName = text(item.scene ?? item.location ?? item.setting, 40);
+    if (sceneName) pushSubject(ensureSubject(sceneName, 'scene', item.sceneAsset ?? {}));
+
+    const propNames = Array.isArray(item.props)
+      ? item.props
+      : (item.prop ? [item.prop] : []);
+    for (const prop of propNames) {
+      const name = typeof prop === 'object' ? prop?.name : prop;
+      if (text(name, 40)) pushSubject(ensureSubject(name, 'prop', typeof prop === 'object' ? prop : {}));
+    }
+
+    for (const required of Array.isArray(item.requiredAssets) ? item.requiredAssets : []) {
+      const name = typeof required === 'object' ? required?.name : required;
+      const kind = typeof required === 'object' && KINDS.includes(required?.kind) ? required.kind : null;
+      const clean = text(name, 40);
+      if (!clean) continue;
+      const found = subjectByName(clean, kind);
+      if (found) pushSubject(found);
+      else warnings.push(`第 ${index + 1} 镜需要的资产「${clean}」没有在资产清单里`);
+    }
+
+    const speakerName = text(item.speaker, 40);
+    let speakerId = null;
+    if (speakerName) {
+      const hit = libraryAssets.find((asset) => (
+        kindOf(asset.kind) === 'character'
+        && String(asset.name).trim().toLowerCase() === speakerName.toLowerCase()
+      ));
+      if (hit && (characterIds.includes(hit.id) || !characterIds.length)) {
+        speakerId = hit.id;
+        if (!characterIds.includes(hit.id)) characterIds = [hit.id, ...characterIds];
+      } else {
+        warnings.push(`第 ${index + 1} 镜的说话人「${speakerName}」不在本镜角色里，已改用第一个角色`);
+      }
+    }
+    if (!speakerId) speakerId = characterIds[0] ?? null;
 
     normalizedShots.push({
       prompt,
       duration: clampInt(item.duration, opts.minShotSeconds, opts.maxShotSeconds, 6),
       characterIds,
+      subjectKeys,
+      speakerId,
+      framing: text(item.framing ?? item.shotSize, 40),
+      angle: text(item.angle ?? item.camera, 40),
       dialogue: text(item.dialogue, opts.maxDialogueChars),
       sound: text(item.sound ?? item.soundscape, opts.maxDialogueChars)
     });
   }
 
-  const shrunk = normalizeDurations(normalizedShots, opts.maxProjectSeconds, opts.minShotSeconds);
+  const maxSeconds = opts.targetSeconds > 0
+    ? Math.min(opts.targetSeconds, opts.maxProjectSeconds)
+    : opts.maxProjectSeconds;
+  const shrunk = normalizeDurations(normalizedShots, maxSeconds, opts.minShotSeconds);
   warnings.push(...shrunk.warnings);
+
+  shrunk.shots.forEach((shot, index) => {
+    for (const key of shot.subjectKeys ?? []) {
+      const subject = subjectByKey.get(key);
+      if (subject && !subject.usedInShots.includes(index + 1)) {
+        subject.usedInShots.push(index + 1);
+      }
+    }
+  });
 
   const firstLine = String(options.story ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
   const title = text(raw.title, 120) || text(firstLine, 60) || '未命名短剧';
@@ -174,9 +358,16 @@ export function normalizeStoryboard(raw, options = {}) {
     title,
     synopsis: text(raw.synopsis ?? raw.summary, 1000),
     style: text(raw.style, 1000),
+    assetPlan: { subjects },
     shots: shrunk.shots,
     warnings
   };
+}
+
+function uniqueViews(views) {
+  return [...new Set((Array.isArray(views) ? views : [])
+    .map((view) => String(view ?? '').trim().slice(0, 40))
+    .filter(Boolean))].slice(0, 12);
 }
 
 /** Convenience wrapper used by routes: parse then validate. */
@@ -192,12 +383,30 @@ export function normalizeShotEdit(shot, { characters, existing = null, index = 0
     : existing?.characterIds ?? [];
   const prompt = text(shot.prompt ?? existing?.prompt, DEFAULT_OPTIONS.maxPromptChars);
   if (!prompt) throw httpError(400, `第 ${index + 1} 个镜头缺少画面描述`);
+
+  const knownKeys = new Set(
+    characters.map((char) => subjectKey(kindOf(char.kind), char.name))
+  );
+  const subjectKeys = Array.isArray(shot.subjectKeys)
+    ? [...new Set(shot.subjectKeys.map(String).filter((key) => knownKeys.has(key)))]
+    : existing?.subjectKeys ?? [];
+
+  const rawSpeaker = shot.speakerId ?? existing?.speakerId ?? null;
+  const speakerId = rawSpeaker && characterIds.includes(rawSpeaker) ? rawSpeaker : (characterIds[0] ?? null);
+
+  const promptFinal = text(shot.promptFinal ?? existing?.promptFinal, 8000);
+
   return {
     prompt,
     duration: clampInt(shot.duration ?? existing?.duration, DEFAULT_OPTIONS.minShotSeconds, DEFAULT_OPTIONS.maxShotSeconds, 6),
     characterIds,
+    subjectKeys,
+    speakerId,
+    framing: text(shot.framing ?? existing?.framing, 40),
+    angle: text(shot.angle ?? existing?.angle, 40),
     dialogue: text(shot.dialogue ?? existing?.dialogue, DEFAULT_OPTIONS.maxDialogueChars),
     sound: text(shot.sound ?? existing?.sound, DEFAULT_OPTIONS.maxDialogueChars),
+    promptFinal,
     seed: shot.seed === undefined || shot.seed === null || shot.seed === ''
       ? existing?.seed ?? Math.floor(Math.random() * 2 ** 48)
       : Math.floor(clampInt(shot.seed, 0, 2 ** 48, 0))

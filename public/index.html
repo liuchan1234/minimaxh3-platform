@@ -177,22 +177,35 @@
     <div class="column">
       <section class="card">
         <div class="card-head">
-          <h2>角色库</h2>
+          <h2>资产库</h2>
           <span id="char-count" class="muted tiny"></span>
         </div>
         <div id="characters" class="character-grid">
-          <p class="muted">还没有角色，先添加一个。</p>
+          <p class="muted">还没有资产，先添加角色 / 场景 / 道具。</p>
         </div>
         <form id="character-form" class="character-form">
           <div class="row wrap">
-            <input id="char-name" type="text" maxlength="40" required placeholder="角色名（必填）">
-            <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（可选）">
+            <select id="char-kind" class="char-kind" aria-label="资产类型">
+              <option value="character">角色</option>
+              <option value="scene">场景</option>
+              <option value="prop">道具</option>
+            </select>
+            <input id="char-name" type="text" maxlength="40" required placeholder="名称（必填）">
+            <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（角色可选）">
           </div>
-          <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形描述：年龄、发型、服装、气质……"></textarea>
+          <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形 / 环境 / 材质描述：年龄发型服装，或空间布局、陈设、光线……"></textarea>
+          <label class="row wrap sheet-row" id="char-sheet-row">
+            <span class="muted tiny">角色图形式</span>
+            <select id="char-sheet" class="char-kind">
+              <option value="2x3">六视图角色板（一张图）</option>
+              <option value="">单张定妆照</option>
+            </select>
+            <span class="muted tiny">六视图：头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</span>
+          </label>
           <div class="row wrap">
-            <label class="upload-btn">＋ 定妆图（1–3 张）<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
+            <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
             <span id="char-file-hint" class="muted tiny"></span>
-            <button id="char-submit" class="primary small" type="submit">添加角色</button>
+            <button id="char-submit" class="primary small" type="submit">添加资产</button>
             <button id="char-cancel" class="ghost small hidden" type="button">取消编辑</button>
           </div>
           <p id="char-error" class="error"></p>
@@ -204,12 +217,23 @@
           <h2>新建短剧</h2>
           <span id="drama-config-hint" class="muted tiny"></span>
         </div>
-        <textarea id="drama-story" rows="7" maxlength="12000" placeholder="粘贴一段故事原文（≤12000 字）。模型会拆成 6–10 个镜头，总时长控制在 60 秒内。"></textarea>
+        <textarea id="drama-story" rows="7" maxlength="12000" placeholder="粘贴一段故事原文（≤12000 字）。模型会按剧情需要拆镜，并列出这一集需要的角色 / 场景 / 道具。"></textarea>
         <div class="row wrap">
-          <span class="muted tiny">本集角色</span>
+          <span class="muted tiny">本集资产</span>
           <span id="drama-char-picker" class="checklist"></span>
         </div>
         <div class="param-grid">
+          <label class="field">
+            <span>工作方式</span>
+            <select id="drama-mode">
+              <option value="manual" selected>手动工作台（推荐）</option>
+              <option value="auto">自动逐镜生成 + 拼接</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>目标总时长（秒，0 = 不限）</span>
+            <input id="drama-target" type="number" min="0" max="60" step="1" value="60">
+          </label>
           <label class="field">
             <span>画幅比例</span>
             <select id="drama-aspect"></select>
@@ -248,12 +272,16 @@
           <span id="detail-status" class="pill"></span>
         </div>
         <p id="detail-meta" class="muted tiny"></p>
+        <div id="detail-stepper" class="stepper"></div>
         <p id="detail-error" class="error"></p>
         <div id="detail-actions" class="job-actions"></div>
         <div id="detail-final"></div>
+        <div id="detail-assets" class="asset-plan"></div>
         <div class="row wrap detail-toolbar">
           <button id="detail-save" class="ghost small" type="button">保存修改</button>
           <button id="detail-add-shot" class="ghost small" type="button">＋ 镜头</button>
+          <button id="detail-generate-prompts" class="ghost small" type="button">生成全部提示词</button>
+          <button id="detail-copy-prompts" class="ghost small" type="button">复制全部提示词</button>
           <span id="detail-duration" class="muted tiny"></span>
           <span id="detail-save-hint" class="muted tiny"></span>
         </div>
@@ -295,6 +323,27 @@
       <span id="pick-count" class="muted tiny"></span>
       <button id="pick-cancel" class="ghost" type="button">取消</button>
       <button id="pick-confirm" class="primary" type="button">使用所选</button>
+    </div>
+  </div>
+</div>
+
+<div id="drama-asset-dialog" class="modal hidden">
+  <div class="modal-box library-box">
+    <div class="card-head">
+      <h3 id="drama-pick-title">从我的资产选择图片</h3>
+      <button id="drama-pick-close" class="ghost small" type="button">关闭</button>
+    </div>
+    <p class="muted tiny">选中的图片会复制到本项目的资产库里，原图仍保留在 R2。</p>
+    <label class="row wrap hidden" id="drama-pick-view-row">
+      <span class="muted tiny">这张图的视角</span>
+      <select id="drama-pick-view" class="char-kind"></select>
+    </label>
+    <p id="drama-pick-hint" class="error tiny"></p>
+    <div id="drama-pick-grid" class="library-grid pick-grid"></div>
+    <div class="modal-actions pick-actions">
+      <span id="drama-pick-count" class="muted tiny"></span>
+      <button id="drama-pick-cancel" class="ghost" type="button">取消</button>
+      <button id="drama-pick-confirm" class="primary" type="button">使用所选</button>
     </div>
   </div>
 </div>

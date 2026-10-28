@@ -17,12 +17,12 @@ import {
   verifySession
 } from './auth.js';
 import { Assets } from './lib/assets.js';
-import { CharacterLibrary } from './lib/characters.js';
+import { CharacterLibrary, SCENE_VIEWS, SIX_VIEWS } from './lib/characters.js';
 import { Comfy, comfyUrlFor } from './lib/comfy.js';
 import { DramaRunner } from './lib/drama-runner.js';
-import { DramaManager } from './lib/drama.js';
+import { DramaManager, MANUAL_START_ERROR, STAGES } from './lib/drama.js';
 import { normalizeStoryboard, parseStoryboard } from './lib/drama-schema.js';
-import { Ffmpeg } from './lib/ffmpeg.js';
+import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
 import { EXTENSIONS, decodeUploadName, looksLike, safeName } from './lib/media.js';
@@ -54,11 +54,11 @@ const config = {
   comfyPollMs: Number(env.COMFY_POLL_MS ?? 3000),
   hourlyUsd: Number(env.POD_HOURLY_USD ?? 0.89),
   maxStoryChars: Number(env.MAX_STORY_CHARS ?? 12_000),
-  characterImagesMax: Number(env.CHARACTER_IMAGES_MAX ?? 3),
+  characterImagesMax: Number(env.CHARACTER_IMAGES_MAX ?? 6),
   drama: {
     maxShots: Number(env.DRAMA_MAX_SHOTS ?? 10),
     maxProjectSeconds: Number(env.DRAMA_MAX_PROJECT_SECONDS ?? 60),
-    maxCharacters: Number(env.DRAMA_MAX_CHARACTERS ?? 6),
+    maxCharacters: Number(env.DRAMA_MAX_CHARACTERS ?? 12),
     shotMaxRuntimeMs: Number(env.DRAMA_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000),
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
     characterImagesPerShot: Number(env.CHARACTER_IMAGES_PER_SHOT ?? 2),
@@ -274,6 +274,22 @@ const characterUpload = multer({
   }
 });
 
+/** Manual-workbench shot clips: one mp4, probed before it is accepted. */
+const videoUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, path.join(config.dataDir, 'drama', '.tmp')),
+    filename: (req, file, cb) => cb(null, `${crypto.randomUUID()}.mp4`)
+  }),
+  limits: { fileSize: config.maxUploadBytes, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (ext !== '.mp4') {
+      return cb(Object.assign(new Error('只支持 mp4 视频'), { status: 400 }));
+    }
+    cb(null, true);
+  }
+});
+
 app.post('/api/uploads', requireAuth, (req, res, next) => {
   const limit = uploadLimiter(req.ip);
   if (!limit.ok) return res.status(429).json({ error: '上传过于频繁' });
@@ -329,7 +345,10 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxCharacters: config.drama.maxCharacters,
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
-      characterImagesPerShot: config.drama.characterImagesPerShot
+      characterImagesPerShot: config.drama.characterImagesPerShot,
+      stages: STAGES,
+      sheetViews: SIX_VIEWS,
+      sceneViews: SCENE_VIEWS
     }
   });
 });
@@ -797,8 +816,10 @@ app.get('/api/characters', requireAuth, (req, res) => {
 
 app.post('/api/characters', requireAuth, async (req, res, next) => {
   try {
-    const { name, description, voice } = req.body ?? {};
-    const character = await characters.create({ name, description, voice });
+    const { name, description, voice, kind, sheetLayout, sheetViews, imagePrompt } = req.body ?? {};
+    const character = await characters.create({
+      name, description, voice, kind, sheetLayout, sheetViews, imagePrompt
+    });
     res.status(201).json({ character: characters.publicView(character) });
   } catch (err) {
     next(err);
@@ -835,21 +856,23 @@ app.post('/api/characters/:id/images', requireAuth, (req, res, next) => {
     const character = characters.get(req.params.id);
     if (!character) return res.status(404).json({ error: '角色不存在' });
 
+    const imageOptions = { view: req.body?.view ?? '' };
     let added = 0;
     if (files.length) {
       for (const file of files) {
         await characters.addImageFromPath(
           req.params.id,
           file.path,
-          decodeUploadName(file.originalname)
+          decodeUploadName(file.originalname),
+          imageOptions
         );
         added += 1;
       }
     } else if (req.body?.uploadId) {
-      await characters.addImageFromUpload(req.params.id, req.body.uploadId);
+      await characters.addImageFromUpload(req.params.id, req.body.uploadId, imageOptions);
       added = 1;
     } else if (req.body?.assetId) {
-      await characters.addImageFromAsset(req.params.id, req.body.assetId, assets);
+      await characters.addImageFromAsset(req.params.id, req.body.assetId, assets, imageOptions);
       added = 1;
     } else {
       return res.status(400).json({ error: '请上传图片，或提供 uploadId / assetId' });
@@ -889,22 +912,27 @@ app.get('/api/characters/:id/images/:file', requireAuth, (req, res) => {
 
 // ---------------------------------------------------------------- drama
 
-async function analyzeStory({ story, characterIds, params }) {
+async function analyzeStory({ story, characterIds, params, targetSeconds = 0 }) {
   if (!llm.enabled) {
     throw Object.assign(new Error('服务端未配置 DEEPSEEK_API_KEY，不能自动拆镜'), { status: 503 });
   }
   const snapshot = characters.snapshot(characterIds);
+  const target = Number(targetSeconds) > 0
+    ? Math.min(Number(targetSeconds), config.drama.maxProjectSeconds)
+    : 0;
   const options = {
     characters: snapshot,
     story,
     maxShots: config.drama.maxShots,
-    maxProjectSeconds: config.drama.maxProjectSeconds
+    maxProjectSeconds: config.drama.maxProjectSeconds,
+    targetSeconds: target
   };
   const messages = buildStoryboardMessages({
     story,
     characters: snapshot,
     maxShots: options.maxShots,
     maxSeconds: options.maxProjectSeconds,
+    targetSeconds: target,
     aspectRatio: params?.aspect_ratio ?? ''
   });
 
@@ -959,9 +987,11 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
   try {
     const body = req.body ?? {};
     const story = String(body.story ?? '');
+    const targetSeconds = Number(body.targetSeconds) > 0 ? Number(body.targetSeconds) : 0;
+    const mode = body.mode === 'auto' ? 'auto' : 'manual';
     const characterIds = [...new Set((Array.isArray(body.characterIds) ? body.characterIds : []).map(String))];
     for (const id of characterIds) {
-      if (!characters.get(id)) throw Object.assign(new Error('选中的角色不存在，请刷新角色库'), { status: 400 });
+      if (!characters.get(id)) throw Object.assign(new Error('选中的资产不存在，请刷新资产库'), { status: 400 });
     }
 
     let storyboard = body.storyboard;
@@ -970,30 +1000,44 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
         characters: characters.snapshot(characterIds),
         story,
         maxShots: config.drama.maxShots,
-        maxProjectSeconds: config.drama.maxProjectSeconds
+        maxProjectSeconds: config.drama.maxProjectSeconds,
+        targetSeconds
       });
     } else {
       const limit = llmLimiter(req.ip);
       if (!limit.ok) return res.status(429).json({ error: '拆镜太频繁，请稍后再试' });
-      storyboard = await analyzeStory({ story, characterIds, params: body.params ?? {} });
+      storyboard = await analyzeStory({
+        story,
+        characterIds,
+        params: body.params ?? {},
+        targetSeconds
+      });
     }
 
     const project = await drama.create({
       story,
       characterIds,
       params: body.params ?? {},
-      storyboard
+      storyboard,
+      mode,
+      targetSeconds
     });
+    await drama.refreshAssets(project);
     res.status(201).json(drama.publicView(project));
   } catch (err) {
     next(err);
   }
 });
 
-app.get('/api/drama/projects/:id', requireAuth, (req, res) => {
-  const project = projectOr404(req, res);
-  if (!project) return;
-  res.json(drama.publicView(project));
+app.get('/api/drama/projects/:id', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    await drama.refreshAssets(project);
+    res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.patch('/api/drama/projects/:id', requireAuth, async (req, res, next) => {
@@ -1001,6 +1045,7 @@ app.patch('/api/drama/projects/:id', requireAuth, async (req, res, next) => {
     const project = projectOr404(req, res);
     if (!project) return;
     await drama.update(project, req.body ?? {});
+    await drama.refreshAssets(project);
     res.json(drama.publicView(project));
   } catch (err) {
     next(err);
@@ -1014,13 +1059,17 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
     if (project.status !== 'draft') {
       return res.status(409).json({ error: '只有草稿状态可以重新拆镜' });
     }
+    if (drama.stageOf(project) !== 'storyboard') {
+      return res.status(409).json({ error: '已经确认过资产或提示词，不能再重新拆镜' });
+    }
     const limit = llmLimiter(req.ip);
     if (!limit.ok) return res.status(429).json({ error: '拆镜太频繁，请稍后再试' });
 
     const storyboard = await analyzeStory({
       story: project.story,
       characterIds: project.characterIds ?? [],
-      params: project.params
+      params: project.params,
+      targetSeconds: project.targetSeconds ?? 0
     });
     await drama.update(project, {
       title: storyboard.title,
@@ -1030,12 +1079,125 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
         prompt: shot.prompt,
         duration: shot.duration,
         characterIds: shot.characterIds,
+        subjectKeys: shot.subjectKeys,
+        speakerId: shot.speakerId,
+        framing: shot.framing,
+        angle: shot.angle,
         dialogue: shot.dialogue,
         sound: shot.sound
       }))
     });
+    project.assetPlan = { subjects: storyboard.assetPlan?.subjects ?? [] };
     project.warnings = storyboard.warnings;
+    await drama.refreshAssets(project);
     await drama.touch(project);
+    res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    const { subjectKey, libraryId } = req.body ?? {};
+    if (!subjectKey) return res.status(400).json({ error: '缺少 subjectKey' });
+    await drama.mapAsset(project, subjectKey, libraryId ?? null);
+    res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/drama/projects/:id/prompts', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    const result = await drama.generatePrompts(project, { shotId: req.body?.shotId ?? null });
+    res.json({ ...drama.publicView(project), promptWarnings: result.warnings });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/drama/projects/:id/confirm', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    await drama.confirmStage(project, req.body?.stage, { force: Boolean(req.body?.force) });
+    res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/drama/projects/:id/reopen', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    await drama.reopen(project);
+    res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/drama/projects/:id/shots/:sid/video', requireAuth, (req, res, next) => {
+  if (!ffmpegAvailable) return res.status(503).json({ error: '服务器未安装 ffmpeg，无法校验视频' });
+  const limit = uploadLimiter(req.ip);
+  if (!limit.ok) return res.status(429).json({ error: '上传过于频繁' });
+  next();
+}, (req, res, next) => {
+  videoUpload.single('video')(req, res, next);
+}, async (req, res, next) => {
+  const file = req.file;
+  try {
+    if (!file) return res.status(400).json({ error: '请选择一个 mp4 视频' });
+    const project = projectOr404(req, res);
+    if (!project) return;
+    const shot = shotOr404(project, req, res);
+    if (!shot) return;
+
+    drama.assertVideoEditable(project);
+
+    let probe;
+    try {
+      probe = await ffmpeg.probe(file.path);
+    } catch (err) {
+      throw Object.assign(new Error(`无法读取这个视频：${err.message}`), { status: 400 });
+    }
+    const invalid = clipProbeError(probe, {
+      duration: shot.duration,
+      aspectRatio: project.params?.aspect_ratio
+    });
+    if (invalid) throw Object.assign(new Error(invalid), { status: 400 });
+
+    await fsp.mkdir(drama.clipDir(project.id), { recursive: true });
+    const target = drama.clipPath(project.id, shot.id);
+    await fsp.rm(target, { force: true });
+    await fsp.rename(file.path, target);
+
+    await drama.setShotVideo(project, shot, {
+      probe,
+      size: file.size,
+      originalName: safeName(file.originalname)
+    });
+    res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  } finally {
+    if (file) await fsp.rm(file.path, { force: true }).catch(() => {});
+  }
+});
+
+app.delete('/api/drama/projects/:id/shots/:sid/video', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    const shot = shotOr404(project, req, res);
+    if (!shot) return;
+    await drama.clearShotVideo(project, shot);
     res.json(drama.publicView(project));
   } catch (err) {
     next(err);
@@ -1046,6 +1208,9 @@ app.post('/api/drama/projects/:id/start', requireAuth, async (req, res, next) =>
   try {
     const project = projectOr404(req, res);
     if (!project) return;
+    if (project.mode === 'manual') {
+      return res.status(400).json({ error: MANUAL_START_ERROR });
+    }
     if (!ffmpegAvailable) {
       return res.status(503).json({ error: '服务器未安装 ffmpeg，无法合成短剧' });
     }
@@ -1060,6 +1225,9 @@ app.post('/api/drama/projects/:id/resume', requireAuth, async (req, res, next) =
   try {
     const project = projectOr404(req, res);
     if (!project) return;
+    if (project.mode === 'manual') {
+      return res.status(400).json({ error: MANUAL_START_ERROR });
+    }
     if (!ffmpegAvailable) {
       return res.status(503).json({ error: '服务器未安装 ffmpeg，无法合成短剧' });
     }
