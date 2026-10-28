@@ -7,6 +7,7 @@ const PNG = Buffer.concat([
   Buffer.alloc(24)
 ]);
 const MP4 = Buffer.concat([Buffer.from('\x00\x00\x00\x18ftypisom', 'latin1'), Buffer.alloc(24)]);
+const MP3 = Buffer.concat([Buffer.from('ID3', 'latin1'), Buffer.alloc(24)]);
 
 class FakeR2 {
   constructor() {
@@ -165,6 +166,44 @@ test('renaming a folder moves nested assets and folder entries', async () => {
   assert.ok(folderPaths.includes('角色/主角'));
   assert.ok(!folderPaths.includes('人物'));
   assert.ok(r2.objects.has('assets/image/角色/主角/'));
+});
+
+test('listing filters by kind/folder/search and pages the result', async () => {
+  const { assets } = await setup();
+  await assets.upload({ kind: 'image', name: '封面 1.png', folder: '人物', buffer: PNG });
+  await assets.upload({ kind: 'image', name: '封面 2.png', folder: '场景', buffer: PNG });
+  await assets.upload({ kind: 'audio', name: '配音.mp3', folder: '人物', buffer: MP3 });
+  await assets.upload({ kind: 'image', name: '根图.png', folder: '', buffer: PNG });
+
+  assert.equal((await assets.list({})).total, 4);
+  assert.equal((await assets.list({ kind: 'image' })).total, 3);
+  assert.equal((await assets.list({ kind: 'audio' })).total, 1);
+  assert.equal((await assets.list({ folder: '人物' })).total, 2);
+  assert.equal((await assets.list({ folder: '' })).total, 1);
+  assert.equal((await assets.list({ q: '封面' })).total, 2);
+  assert.equal((await assets.list({ kind: 'image', q: '根' })).total, 1);
+
+  const page = await assets.list({ limit: 2, offset: 1 });
+  assert.equal(page.total, 4);
+  assert.equal(page.assets.length, 2);
+  const all = await assets.list({});
+  assert.deepEqual(page.assets.map((item) => item.id), all.assets.slice(1, 3).map((item) => item.id));
+
+  assert.deepEqual(assets.totals(), { image: 3, audio: 1, video: 0 });
+  assert.deepEqual(assets.rootCounts(), { image: 1, audio: 0, video: 0 });
+});
+
+test('rename changes the display name but keeps the key', async () => {
+  const { assets } = await setup();
+  const asset = await assets.upload({ kind: 'image', name: 'a.png', folder: '人物', buffer: PNG });
+  const key = assets.get(asset.id).key;
+
+  const renamed = await assets.rename(asset.id, '新名字');
+  assert.equal(renamed.name, '新名字.png');
+  assert.equal(assets.get(asset.id).key, key);
+  assert.equal(assets.get(asset.id).name, '新名字.png');
+
+  await assert.rejects(assets.rename(asset.id, '   '), /不能为空/);
 });
 
 test('result clips can be categorised and report their new key', async () => {

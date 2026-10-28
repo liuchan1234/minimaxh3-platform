@@ -117,10 +117,54 @@ export class Assets {
     };
   }
 
-  async list(limit = 200) {
-    if (!this.enabled) return [];
-    const items = this.items.slice(0, limit);
-    return Promise.all(items.map((item) => this.publicView(item)));
+  /** Per-kind counts for the whole library. */
+  totals() {
+    const counts = { image: 0, audio: 0, video: 0 };
+    for (const item of this.items) counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+    return counts;
+  }
+
+  /** Counts for assets that do not live in any folder. */
+  rootCounts() {
+    const counts = { image: 0, audio: 0, video: 0 };
+    for (const item of this.items) {
+      if (!item.folder) counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  /**
+   * Filtered, paged listing for the asset manager. `folder` omitted = all
+   * folders; `folder: ''` = uncategorised; a path includes its descendants.
+   */
+  async list({ kind, folder, q = '', offset = 0, limit = 200 } = {}) {
+    if (!this.enabled) return { assets: [], total: 0 };
+    let items = this.items;
+    if (KINDS.has(kind)) items = items.filter((item) => item.kind === kind);
+    if (folder === '') {
+      items = items.filter((item) => !item.folder);
+    } else if (typeof folder === 'string' && folder) {
+      const prefix = normalizeFolder(folder);
+      if (prefix) items = items.filter((item) => item.folder === prefix || item.folder.startsWith(`${prefix}/`));
+    }
+    const needle = String(q ?? '').trim().toLowerCase();
+    if (needle) items = items.filter((item) => String(item.name ?? '').toLowerCase().includes(needle));
+
+    const total = items.length;
+    const page = items.slice(offset, offset + limit);
+    return { assets: await Promise.all(page.map((item) => this.publicView(item))), total };
+  }
+
+  /** Change the display name only; the bucket key stays put. */
+  async rename(id, rawName) {
+    const item = this.get(id);
+    if (!item) throw Object.assign(new Error('素材不存在'), { status: 404 });
+    const name = safeName(String(rawName ?? '').trim());
+    if (!name || /^[._-]+$/.test(name)) throw Object.assign(new Error('名称不能为空'), { status: 400 });
+    const ext = path.extname(item.key).toLowerCase();
+    item.name = path.extname(name) ? name : `${name}${ext}`;
+    await this.persist();
+    return this.publicView(item);
   }
 
   /** Step 1 of a direct upload: validate and hand the browser a signed PUT. */

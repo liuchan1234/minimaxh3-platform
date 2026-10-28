@@ -14,6 +14,7 @@
 | GPU 控制 | 页面顶部启动/停止 pod，显示运行时长与估算花费 |
 | 参考素材 | 图片 ≤ 9、音频 ≤ 3、视频 ≤ 1，拖不上就直接点按上传 |
 | 素材库 | 配了 R2 后图片/音频/视频永久保存，可建文件夹分类、移动素材，下次生成直接点选复用 |
+| 资产管理 | 独立页面 `/assets`：文件夹树、搜索、筛选、分页、预览、改名、批量移动/删除 |
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
 | 恢复 | pod 停着会自动唤醒；pod 被删会按 payload 重建（每小时最多 2 次） |
@@ -166,6 +167,17 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 - **文件夹**：R2 没有真目录，文件夹就是 key 前缀。素材落在 `assets/<kind>/<文件夹>/<id><ext>`，成片落在 `results/<文件夹>/<jobId>.mp4`，桶里看到的结构和页面一致。新建空文件夹会写一个零字节的 `<文件夹>/` 占位对象（S3 控制台靠它显示目录）；删文件夹要求里面没有素材、也没有子文件夹。移动/重命名文件夹时服务端先复制对象，元数据写成功后才删旧对象，复制失败不会丢原文件。
 - 如果桶的 CORS 没配好，浏览器控制台会报 `blocked by CORS policy`，按上面第 3 步补上即可。
 
+### 资产管理页面
+
+生成台右上角的「资产管理」进入 `/assets`，是一个独立的素材管理界面：
+
+- 左侧文件夹树（含「未分类」），点文件夹筛选，支持新建/重命名/删除空文件夹
+- 顶部按类型筛选、按文件名搜索；每页 60 个，可继续加载
+- 上传直接进入当前文件夹；图片/音频/视频自动识别
+- 单张卡片支持预览、改名（只改显示名，桶里的 key 不动）、移动、删除
+- 勾选多张后可批量移动或删除
+- 下载走 `/api/assets/:id/download`，由服务端签一个带 `attachment` 的地址后 302
+
 ## 接口
 
 | 方法 | 路径 | 说明 |
@@ -183,8 +195,9 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | POST | `/api/assets/presign` | `{name, kind, size, folder?}` → `{assetId, key, folder, uploadUrl, headers}` |
 | POST | `/api/assets/commit` | `{assetId, kind, ext, name, folder?}` → 素材元数据 + 1 小时签名地址 |
 | POST | `/api/assets/upload` | multipart `kind` + `folder?` + `file` → 服务端直接写 R2（直传失败时的退路） |
-| GET | `/api/assets` | `{assets, folders}`，素材带签名地址，文件夹带各类型数量 |
-| PATCH | `/api/assets/:id` | `{folder}` → 把素材移动到文件夹（`""` = 根目录） |
+| GET | `/api/assets` | 支持 `kind` / `folder` / `q` / `offset` / `limit`；返回 `{assets, total, folders, root, totals}` |
+| GET | `/api/assets/:id/download` | 302 到带下载文件名的签名地址 |
+| PATCH | `/api/assets/:id` | `{folder}` 移动（`""` = 根目录），或 `{name}` 改显示名 |
 | DELETE | `/api/assets/:id` | 删除素材（含 R2 对象） |
 | POST | `/api/assets/folders` | `{path}` → 新建文件夹（可多级，`人物/主角`） |
 | PATCH | `/api/assets/folders` | `{from, to}` → 重命名文件夹（连同子文件夹和素材一起移动） |

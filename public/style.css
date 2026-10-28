@@ -61,6 +61,17 @@ button.ghost {
 }
 button.ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 button.small { padding: 5px 10px; font-size: 12.5px; }
+a.ghost {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+a.ghost:hover { border-color: var(--accent); color: var(--accent); }
 
 input, select, textarea {
   font: inherit;

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>素材资产管理 · MiniMax H3</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/manager.css">
+</head>
+<body>
+
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <h1>素材资产管理</h1>
+    <p class="muted">输入访问密码</p>
+    <input id="password" type="password" name="password" autocomplete="current-password" required placeholder="访问密码">
+    <button type="submit" class="primary">进入</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</div>
+
+<div id="manager" class="hidden">
+  <header class="topbar">
+    <div class="brand">素材资产管理</div>
+    <div class="podbar">
+      <span id="storage-hint" class="muted tiny"></span>
+      <a href="/" class="ghost small">← 返回生成台</a>
+      <button id="logout" class="ghost small" type="button">退出</button>
+    </div>
+  </header>
+
+  <main class="manager">
+    <aside class="manager-side card">
+      <div class="card-head">
+        <h2>文件夹</h2>
+        <span id="folder-total" class="muted tiny"></span>
+      </div>
+      <div id="folder-tree" class="folder-tree"></div>
+      <div class="row wrap folder-buttons">
+        <button id="folder-new" class="ghost small" type="button">＋ 新建文件夹</button>
+        <button id="folder-rename" class="ghost small hidden" type="button">重命名</button>
+        <button id="folder-delete" class="ghost small danger hidden" type="button">删除</button>
+      </div>
+    </aside>
+
+    <section class="manager-main">
+      <div class="card toolbar">
+        <div class="row wrap">
+          <button class="ghost small kind-btn active" type="button" data-kind="">全部</button>
+          <button class="ghost small kind-btn" type="button" data-kind="image">图片</button>
+          <button class="ghost small kind-btn" type="button" data-kind="audio">音频</button>
+          <button class="ghost small kind-btn" type="button" data-kind="video">视频</button>
+          <input id="search" class="search" type="search" placeholder="搜索文件名…" autocomplete="off">
+          <label class="upload-btn">＋ 上传到这里<input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac,video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo" multiple hidden></label>
+          <span id="upload-target" class="muted tiny upload-target"></span>
+        </div>
+        <div id="selection-bar" class="selection-bar hidden">
+          <span id="selection-count" class="tiny"></span>
+          <button id="select-page" class="ghost small" type="button">全选本页</button>
+          <button id="selection-clear" class="ghost small" type="button">清空选择</button>
+          <span class="spacer"></span>
+          <button id="selection-move" class="ghost small" type="button">移动到…</button>
+          <button id="selection-delete" class="ghost small danger" type="button">删除</button>
+        </div>
+        <p id="status" class="muted tiny"></p>
+      </div>
+
+      <div id="grid" class="manager-grid"></div>
+      <div class="pager">
+        <button id="load-more" class="ghost small hidden" type="button">加载更多</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="move-dialog" class="modal hidden">
+  <div class="modal-box">
+    <h3>移动到文件夹</h3>
+    <label class="field">
+      <span>已有文件夹</span>
+      <select id="move-folder"></select>
+    </label>
+    <label class="field">
+      <span>或新建（可多级，用 / 分隔）</span>
+      <input id="move-folder-new" type="text" maxlength="120" placeholder="例如 人物/主角">
+    </label>
+    <div class="modal-actions">
+      <button id="move-cancel" class="ghost" type="button">取消</button>
+      <button id="move-confirm" class="primary" type="button">移动</button>
+    </div>
+  </div>
+</div>
+
+<div id="preview-dialog" class="modal hidden">
+  <div class="modal-box preview-box">
+    <div class="card-head">
+      <h3 id="preview-name">预览</h3>
+      <button id="preview-close" class="ghost small" type="button">关闭</button>
+    </div>
+    <div id="preview-body" class="preview-body"></div>
+    <div class="modal-actions">
+      <button id="preview-rename" class="ghost small" type="button">改名</button>
+      <button id="preview-move" class="ghost small" type="button">移动</button>
+      <button id="preview-delete" class="ghost small danger" type="button">删除</button>
+      <a id="preview-download" class="ghost small" href="#">下载</a>
+    </div>
+  </div>
+</div>
+
+<script src="/manager.js" type="module"></script>
+</body>
+</html>

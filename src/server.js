@@ -302,7 +302,35 @@ app.post('/api/assets/upload', requireAuth, (req, res, next) => {
 
 app.get('/api/assets', requireAuth, async (req, res, next) => {
   try {
-    res.json({ assets: await assets.list(), folders: assets.listFolders() });
+    const int = (value, fallback) => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? Math.floor(parsed) : fallback;
+    };
+    const page = await assets.list({
+      kind: typeof req.query.kind === 'string' ? req.query.kind : '',
+      folder: typeof req.query.folder === 'string' ? req.query.folder : undefined,
+      q: typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : '',
+      offset: Math.max(0, int(req.query.offset, 0)),
+      limit: Math.min(500, Math.max(1, int(req.query.limit, 200)))
+    });
+    res.json({
+      ...page,
+      folders: assets.listFolders(),
+      root: assets.rootCounts(),
+      totals: assets.totals()
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/assets/:id/download', requireAuth, async (req, res, next) => {
+  try {
+    if (!assets.enabled) return res.status(404).json({ error: '没有配置 R2' });
+    const item = assets.get(req.params.id);
+    if (!item) return res.status(404).json({ error: '素材不存在' });
+    const url = await r2.presignGet(item.key, { filename: item.name, attachment: true });
+    res.redirect(302, url);
   } catch (err) {
     next(err);
   }
@@ -339,9 +367,20 @@ app.delete('/api/assets/folders', requireAuth, async (req, res, next) => {
 
 app.patch('/api/assets/:id', requireAuth, async (req, res, next) => {
   try {
-    const moved = await assets.move(req.params.id, req.body?.folder);
-    await jobs.relocateResults(moved.relocated);
-    res.json({ asset: moved.asset });
+    const { folder, name } = req.body ?? {};
+    if (folder === undefined && name === undefined) {
+      return res.status(400).json({ error: '没有要修改的内容' });
+    }
+    let asset = null;
+    let relocated = [];
+    if (name !== undefined) asset = await assets.rename(req.params.id, name);
+    if (folder !== undefined) {
+      const moved = await assets.move(req.params.id, folder);
+      asset = moved.asset;
+      relocated = moved.relocated;
+    }
+    await jobs.relocateResults(relocated);
+    res.json({ asset });
   } catch (err) {
     next(err);
   }
@@ -596,6 +635,7 @@ app.get('/api/jobs/:id/stream', requireAuth, async (req, res, next) => {
 
 // ---------------------------------------------------------------- static
 
+app.get('/assets', (req, res) => res.sendFile(path.join(config.publicDir, 'assets.html')));
 app.use(express.static(config.publicDir, { index: 'index.html', maxAge: '1h' }));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
