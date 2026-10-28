@@ -255,8 +255,8 @@ app.post('/api/assets/presign', requireAuth, (req, res, next) => {
   next();
 }, async (req, res, next) => {
   try {
-    const { name, kind, size } = req.body ?? {};
-    res.json(await assets.presign({ name, kind, size }));
+    const { name, kind, size, folder } = req.body ?? {};
+    res.json(await assets.presign({ name, kind, size, folder }));
   } catch (err) {
     next(err);
   }
@@ -268,8 +268,8 @@ app.post('/api/assets/commit', requireAuth, (req, res, next) => {
   next();
 }, async (req, res, next) => {
   try {
-    const { assetId, kind, ext, name } = req.body ?? {};
-    res.json(await assets.commit({ assetId, kind, ext, name }));
+    const { assetId, kind, ext, name, folder } = req.body ?? {};
+    res.json(await assets.commit({ assetId, kind, ext, name, folder }));
   } catch (err) {
     next(err);
   }
@@ -289,6 +289,7 @@ app.post('/api/assets/upload', requireAuth, (req, res, next) => {
     const asset = await assets.upload({
       kind: String(req.body.kind ?? ''),
       name: decodeUploadName(req.file.originalname),
+      folder: String(req.body.folder ?? ''),
       buffer
     });
     res.json(asset);
@@ -301,7 +302,46 @@ app.post('/api/assets/upload', requireAuth, (req, res, next) => {
 
 app.get('/api/assets', requireAuth, async (req, res, next) => {
   try {
-    res.json({ assets: await assets.list() });
+    res.json({ assets: await assets.list(), folders: assets.listFolders() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Folder routes must come before `/api/assets/:id` so "folders" is not read as
+// an asset id. R2 stores folders as key prefixes; the API keeps them in sync.
+app.post('/api/assets/folders', requireAuth, async (req, res, next) => {
+  try {
+    res.json(await assets.createFolder(req.body?.path));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/assets/folders', requireAuth, async (req, res, next) => {
+  try {
+    const moved = await assets.renameFolder(req.body?.from, req.body?.to);
+    await jobs.relocateResults(moved.relocated);
+    res.json({ ok: true, path: moved.path, folders: assets.listFolders() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/assets/folders', requireAuth, async (req, res, next) => {
+  try {
+    await assets.deleteFolder(req.query?.path);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/assets/:id', requireAuth, async (req, res, next) => {
+  try {
+    const moved = await assets.move(req.params.id, req.body?.folder);
+    await jobs.relocateResults(moved.relocated);
+    res.json({ asset: moved.asset });
   } catch (err) {
     next(err);
   }

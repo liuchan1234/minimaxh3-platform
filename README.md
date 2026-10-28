@@ -13,7 +13,7 @@
 | 登录 | 单一共享密码，签名 HttpOnly cookie，7 天有效 |
 | GPU 控制 | 页面顶部启动/停止 pod，显示运行时长与估算花费 |
 | 参考素材 | 图片 ≤ 9、音频 ≤ 3、视频 ≤ 1，拖不上就直接点按上传 |
-| 素材库 | 配了 R2 后图片/音频/视频永久保存，下次生成直接点选复用 |
+| 素材库 | 配了 R2 后图片/音频/视频永久保存，可建文件夹分类、移动素材，下次生成直接点选复用 |
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
 | 恢复 | pod 停着会自动唤醒；pod 被删会按 payload 重建（每小时最多 2 次） |
@@ -163,6 +163,7 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 - 上传两步：`POST /api/assets/presign` 拿签名 PUT 地址 → 浏览器直传 → `POST /api/assets/commit` 由服务端 `HEAD` 校验大小、读文件头校验真实类型，不合格的会被删掉。
 - 直传失败（多半是 CORS 没配）会**自动退回**服务端中转：`POST /api/assets/upload` 直接写 R2；没配 R2 时才落到卷里。
 - 素材库的项目记在 `/data/assets.json`（只有元数据）；删库项会同时删掉 R2 对象。
+- **文件夹**：R2 没有真目录，文件夹就是 key 前缀。素材落在 `assets/<kind>/<文件夹>/<id><ext>`，成片落在 `results/<文件夹>/<jobId>.mp4`，桶里看到的结构和页面一致。新建空文件夹会写一个零字节的 `<文件夹>/` 占位对象（S3 控制台靠它显示目录）；删文件夹要求里面没有素材、也没有子文件夹。移动/重命名文件夹时服务端先复制对象，元数据写成功后才删旧对象，复制失败不会丢原文件。
 - 如果桶的 CORS 没配好，浏览器控制台会报 `blocked by CORS policy`，按上面第 3 步补上即可。
 
 ## 接口
@@ -179,11 +180,15 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | GET | `/api/options` | 画幅/采样器/调度器选项（优先从 pod 的 `/object_info` 拉） |
 | GET | `/api/prompt-template` | 模板里的示例提示词 |
 | GET | `/api/config` | `{r2, maxUploadMb, limits}`，前端据此决定走直传还是中转 |
-| POST | `/api/assets/presign` | `{name, kind, size}` → `{assetId, key, uploadUrl, headers}` |
-| POST | `/api/assets/commit` | `{assetId, kind, ext, name}` → 素材元数据 + 1 小时签名地址 |
-| POST | `/api/assets/upload` | multipart `kind` + `file` → 服务端直接写 R2（直传失败时的退路） |
-| GET | `/api/assets` | 素材库列表（带签名地址） |
+| POST | `/api/assets/presign` | `{name, kind, size, folder?}` → `{assetId, key, folder, uploadUrl, headers}` |
+| POST | `/api/assets/commit` | `{assetId, kind, ext, name, folder?}` → 素材元数据 + 1 小时签名地址 |
+| POST | `/api/assets/upload` | multipart `kind` + `folder?` + `file` → 服务端直接写 R2（直传失败时的退路） |
+| GET | `/api/assets` | `{assets, folders}`，素材带签名地址，文件夹带各类型数量 |
+| PATCH | `/api/assets/:id` | `{folder}` → 把素材移动到文件夹（`""` = 根目录） |
 | DELETE | `/api/assets/:id` | 删除素材（含 R2 对象） |
+| POST | `/api/assets/folders` | `{path}` → 新建文件夹（可多级，`人物/主角`） |
+| PATCH | `/api/assets/folders` | `{from, to}` → 重命名文件夹（连同子文件夹和素材一起移动） |
+| DELETE | `/api/assets/folders?path=` | 删除空文件夹 |
 | POST | `/api/uploads` | multipart `kind` + `file` → `{uploadId}`（R2 未配置或直传失败时） |
 | GET | `/api/uploads/:file` | 图片预览（需登录） |
 | POST | `/api/jobs` | `{prompt, params, assets:{images[],audios[],video}}` → `{jobId}`；也接受旧的 `images/audios/video` |
@@ -203,8 +208,8 @@ src/auth.js          共享密码、HMAC cookie、Origin 校验、限流
 src/lib/workflow.js  按任务重建 API 图（核心）+ 不变量校验
 src/lib/jobs.js      单并发队列、状态机、持久化、恢复
 src/lib/comfy.js     ComfyUI HTTP 客户端（上传/提交/历史/取片）
-src/lib/r2.js        R2 客户端（签名 URL、HEAD、GET/PUT/DELETE）
-src/lib/assets.js    素材库元数据 + 提交后校验 + 成片归档
+src/lib/r2.js        R2 客户端（签名 URL、HEAD、GET/PUT/COPY/DELETE）
+src/lib/assets.js    素材库元数据 + 文件夹/移动 + 提交后校验 + 成片归档
 src/lib/media.js     扩展名/文件头白名单（上传和素材库共用）
 src/lib/runpod.js    RunPod REST（查询/启停/重建/每小时 2 次上限）
 src/lib/store.js     原子 JSON 写、目录初始化

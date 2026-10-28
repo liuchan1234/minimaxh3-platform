@@ -30,6 +30,32 @@ export const extensionOf = (name) => path.extname(String(name ?? '')).toLowerCas
 export const safeName = (name) => String(name).replace(/[^\w.\-一-龥]/g, '_').slice(0, 120);
 
 /**
+ * R2 has no directories: a "folder" is just a key prefix. Normalise what the UI
+ * sends into `人物/主角` style paths, collapsing stray slashes and rejecting
+ * anything that could escape the prefix.
+ */
+export function normalizeFolder(input) {
+  const raw = String(input ?? '').replace(/\\/g, '/').trim();
+  if (!raw) return '';
+  const segments = [];
+  for (const part of raw.split('/')) {
+    const segment = part.trim();
+    if (!segment || segment === '.') continue;
+    if (segment === '..') throw Object.assign(new Error('文件夹名称不合法'), { status: 400 });
+    if (/[\u0000-\u001f\u007f]/.test(segment)) {
+      throw Object.assign(new Error('文件夹名称包含非法字符'), { status: 400 });
+    }
+    if (segment.length > 60) throw Object.assign(new Error('文件夹名称太长'), { status: 400 });
+    segments.push(segment);
+  }
+  if (!segments.length) return '';
+  if (segments.length > 4) throw Object.assign(new Error('文件夹最多 4 级'), { status: 400 });
+  const folder = segments.join('/');
+  if (folder.length > 160) throw Object.assign(new Error('文件夹路径太长'), { status: 400 });
+  return folder;
+}
+
+/**
  * Busboy decodes `filename="..."` as latin1 while browsers send UTF-8 bytes, so
  * Chinese filenames arrive as mojibake. Re-decode only when that round-trips.
  */

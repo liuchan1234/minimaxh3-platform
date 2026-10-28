@@ -79,6 +79,20 @@ export class JobManager {
     };
   }
 
+  /** Keep result redirects pointing at the object after it moved folders. */
+  async relocateResults(entries) {
+    if (!entries?.length) return;
+    let changed = false;
+    for (const { assetId, key } of entries) {
+      const job = this.jobs.find((item) => item.result?.assetId === assetId);
+      if (job?.result) {
+        job.result.r2Key = key;
+        changed = true;
+      }
+    }
+    if (changed) await this.persist();
+  }
+
   queueDepth() {
     return this.jobs.filter((job) => ['queued', 'waking', 'uploading', 'submitting', 'generating', 'downloading'].includes(job.status)).length;
   }

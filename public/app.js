@@ -51,7 +51,10 @@ const state = {
   config: { r2: false, maxUploadMb: 100 },
   direct: true,
   library: [],
+  folders: [],
   libraryKind: 'image',
+  libraryFolder: '',
+  moveAssetId: null,
   librarySig: ''
 };
 
@@ -313,9 +316,10 @@ $('video-list').addEventListener('click', (event) => {
 });
 
 async function uploadToR2(file, kind) {
+  const folder = state.libraryFolder;
   const presign = await api('/api/assets/presign', {
     method: 'POST',
-    body: { name: file.name, kind, size: file.size }
+    body: { name: file.name, kind, size: file.size, folder }
   });
   const put = await fetch(presign.uploadUrl, {
     method: presign.method || 'PUT',
@@ -326,7 +330,7 @@ async function uploadToR2(file, kind) {
   const ext = presign.key.slice(presign.key.lastIndexOf('.'));
   return api('/api/assets/commit', {
     method: 'POST',
-    body: { assetId: presign.assetId, kind, ext, name: file.name }
+    body: { assetId: presign.assetId, kind, ext, name: file.name, folder: presign.folder ?? folder }
   });
 }
 
@@ -345,6 +349,7 @@ async function storeFile(file, kind) {
   }
   const form = new FormData();
   form.append('kind', kind);
+  form.append('folder', state.libraryFolder);
   form.append('file', file);
   return api(state.config.r2 ? '/api/assets/upload' : '/api/uploads', { method: 'POST', body: form });
 }
@@ -387,6 +392,8 @@ async function uploadFiles(files, kind) {
     }
   }
   $('upload-status').textContent = state.uploading ? `上传中…（${state.uploading} 个）` : '';
+  // Pick up new folders (an upload into a fresh folder registers it server-side).
+  if (state.config.r2 && accepted.length) await loadLibrary();
 }
 
 // ------------------------------------------------------------------ library (R2)
@@ -406,6 +413,7 @@ async function loadLibrary() {
   try {
     const data = await api('/api/assets');
     state.library = data.assets ?? [];
+    state.folders = data.folders ?? [];
     renderLibrary();
   } catch (err) {
     $('library-status').textContent = err.message;
@@ -414,20 +422,46 @@ async function loadLibrary() {
 
 function renderLibrary() {
   const kind = state.libraryKind;
-  const items = state.library.filter((item) => item.kind === kind);
+  const folder = state.libraryFolder;
+  const all = state.library.filter((item) => item.kind === kind);
+  const items = folder
+    ? all.filter((item) => item.folder === folder || item.folder.startsWith(`${folder}/`))
+    : all;
   const selected = selectedAssetIds();
 
-  $('library-status').textContent = items.length ? `${items.length} 个${KIND_LABEL[kind]}素材` : `还没有${KIND_LABEL[kind]}素材`;
+  $('library-status').textContent =
+    `${items.length} 个${KIND_LABEL[kind]}素材${folder ? ` · ${folder}` : ''}`;
+
+  const chips = [{ path: '', label: '全部', count: all.length }].concat(
+    state.folders.map((entry) => ({
+      path: entry.path,
+      label: entry.path,
+      count: entry.counts?.[kind] ?? 0
+    }))
+  );
+  $('folder-list').innerHTML = chips.map((chip) => `
+    <button class="ghost small folder-chip${chip.path === folder ? ' active' : ''}" type="button"
+      data-folder="${escapeHtml(chip.path)}" title="${escapeHtml(chip.path || '根目录')}">
+      ${chip.path ? '📁 ' : ''}${escapeHtml(chip.label)}${chip.path ? ` (${chip.count})` : ''}
+    </button>
+  `).join('');
+  $('folder-rename').classList.toggle('hidden', !folder);
+  $('folder-delete').classList.toggle('hidden', !folder);
 
   $('library-grid').innerHTML = items.map((item) => {
     const isSelected = selected.has(item.id);
     const preview = item.kind === 'image'
       ? `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.name)}" loading="lazy">`
       : `<span class="asset-glyph">${KIND_ICON[item.kind]}</span>`;
+    const folderTag = item.folder && !folder
+      ? `<span class="asset-folder">📁 ${escapeHtml(item.folder)}</span>`
+      : '';
     return `
       <div class="asset${isSelected ? ' selected' : ''}" data-asset="${item.id}" title="${escapeHtml(item.name)}">
         ${preview}
+        ${folderTag}
         <span class="asset-name">${escapeHtml(item.name)}</span>
+        <button class="move" type="button" data-move-asset="${item.id}" title="移动到文件夹">📁</button>
         <button class="remove" type="button" data-delete-asset="${item.id}" title="从素材库删除">×</button>
       </div>
     `;
@@ -445,7 +479,102 @@ document.querySelectorAll('[data-library-kind]').forEach((button) => {
   });
 });
 
+$('folder-list').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-folder]');
+  if (!button) return;
+  state.libraryFolder = button.dataset.folder;
+  renderLibrary();
+});
+
+$('folder-new').addEventListener('click', async () => {
+  const name = prompt('新建文件夹（可用 / 分隔多级，例如 人物/主角）');
+  if (name === null) return;
+  try {
+    const created = await api('/api/assets/folders', { method: 'POST', body: { path: name } });
+    state.libraryFolder = created.path;
+    await loadLibrary();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$('folder-rename').addEventListener('click', async () => {
+  const from = state.libraryFolder;
+  if (!from) return;
+  const to = prompt(`把「${from}」重命名为：`, from);
+  if (to === null || !to.trim() || to.trim() === from) return;
+  try {
+    const result = await api('/api/assets/folders', { method: 'PATCH', body: { from, to } });
+    state.libraryFolder = result.path ?? to.trim();
+    await loadLibrary();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$('folder-delete').addEventListener('click', async () => {
+  const path = state.libraryFolder;
+  if (!path) return;
+  if (!confirm(`删除文件夹「${path}」？（只能删空文件夹）`)) return;
+  try {
+    await api(`/api/assets/folders?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+    state.libraryFolder = '';
+    await loadLibrary();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+// ------------------------------------------------------------------ move dialog
+
+function closeMoveDialog() {
+  state.moveAssetId = null;
+  $('move-dialog').classList.add('hidden');
+}
+
+function openMoveDialog(assetId) {
+  const asset = state.library.find((item) => item.id === assetId);
+  if (!asset) return;
+  state.moveAssetId = assetId;
+  const options = ['<option value="">根目录</option>'].concat(
+    state.folders.map((entry) => `<option value="${escapeHtml(entry.path)}">${escapeHtml(entry.path)}</option>`)
+  );
+  $('move-folder').innerHTML = options.join('');
+  $('move-folder').value = asset.folder || '';
+  $('move-folder-new').value = '';
+  $('move-dialog').classList.remove('hidden');
+  $('move-folder-new').focus();
+}
+
+$('move-cancel').addEventListener('click', closeMoveDialog);
+$('move-dialog').addEventListener('click', (event) => {
+  if (event.target.id === 'move-dialog') closeMoveDialog();
+});
+
+$('move-confirm').addEventListener('click', async () => {
+  const id = state.moveAssetId;
+  if (!id) return;
+  const folder = $('move-folder-new').value.trim() || $('move-folder').value;
+  $('move-confirm').disabled = true;
+  try {
+    await api(`/api/assets/${id}`, { method: 'PATCH', body: { folder } });
+    closeMoveDialog();
+    await loadLibrary();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    $('move-confirm').disabled = false;
+  }
+});
+
 $('library-grid').addEventListener('click', async (event) => {
+  const move = event.target.closest('[data-move-asset]');
+  if (move) {
+    event.stopPropagation();
+    openMoveDialog(move.dataset.moveAsset);
+    return;
+  }
+
   const del = event.target.closest('[data-delete-asset]');
   if (del) {
     event.stopPropagation();

@@ -22,9 +22,12 @@ export class R2 {
   }
 
   /** Logical keys stay stable in assets.json; the shared-bucket prefix is added here. */
+  fullKey(key) {
+    return this.prefix ? `${this.prefix}/${key}` : key;
+  }
+
   objectUrl(key) {
-    const full = this.prefix ? `${this.prefix}/${key}` : key;
-    return new URL(`${this.origin.replace(/\/+$/, '')}/${this.bucket}/${encodeKey(full)}`);
+    return new URL(`${this.origin.replace(/\/+$/, '')}/${this.bucket}/${encodeKey(this.fullKey(key))}`);
   }
 
   async presignPut(key, contentType, expires = 900) {
@@ -68,6 +71,23 @@ export class R2 {
       }
     }
     throw lastError;
+  }
+
+  /**
+   * Server-side CopyObject. R2 has no rename; moving a key means copying the
+   * object and deleting the source once the copy has landed.
+   */
+  async copy(fromKey, toKey) {
+    const source = `/${this.bucket}/${encodeKey(this.fullKey(fromKey))}`;
+    const res = await this.send(this.objectUrl(toKey), {
+      method: 'PUT',
+      headers: { 'x-amz-copy-source': source },
+      signal: AbortSignal.timeout(300_000)
+    });
+    const body = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`R2 COPY ${fromKey} -> ${toKey} -> ${res.status} ${body.slice(0, 200)}`);
+    // S3 can report a copy failure inside a 200 response.
+    if (/<Error>/i.test(body)) throw new Error(`R2 COPY ${fromKey} -> ${toKey} 失败：${body.slice(0, 200)}`);
   }
 
   async put(key, body, contentType) {

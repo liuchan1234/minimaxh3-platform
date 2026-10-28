@@ -76,6 +76,14 @@
           <button class="ghost small" type="button" data-library-kind="video">视频</button>
           <span class="muted tiny">点击素材加入 / 移出本次生成</span>
         </div>
+        <div class="folder-bar">
+          <span id="folder-list" class="folder-list"></span>
+          <span class="folder-actions">
+            <button id="folder-new" class="ghost small" type="button">＋ 新建文件夹</button>
+            <button id="folder-rename" class="ghost small hidden" type="button">重命名</button>
+            <button id="folder-delete" class="ghost small hidden" type="button">删除文件夹</button>
+          </span>
+        </div>
         <div id="library-grid" class="library-grid"></div>
       </section>
 
@@ -162,6 +170,24 @@
       </section>
     </div>
   </main>
+</div>
+
+<div id="move-dialog" class="modal hidden">
+  <div class="modal-box">
+    <h3>移动到文件夹</h3>
+    <label class="field">
+      <span>已有文件夹</span>
+      <select id="move-folder"></select>
+    </label>
+    <label class="field">
+      <span>或新建（可多级，用 / 分隔）</span>
+      <input id="move-folder-new" type="text" maxlength="120" placeholder="例如 人物/主角">
+    </label>
+    <div class="modal-actions">
+      <button id="move-cancel" class="ghost" type="button">取消</button>
+      <button id="move-confirm" class="primary" type="button">移动</button>
+    </div>
+  </div>
 </div>
 
 <script src="/app.js" type="module"></script>

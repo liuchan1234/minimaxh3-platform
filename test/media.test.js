@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EXTENSIONS, decodeUploadName, extensionOf, looksLike, safeName } from '../src/lib/media.js';
+import { EXTENSIONS, decodeUploadName, extensionOf, looksLike, normalizeFolder, safeName } from '../src/lib/media.js';
 
 const head = (...bytes) => Buffer.concat([Buffer.from(bytes), Buffer.alloc(16)]).subarray(0, 16);
 
@@ -24,6 +24,17 @@ test('safeName strips separators but keeps CJK', () => {
   assert.equal(safeName('../../etc/passwd'), '.._.._etc_passwd');
   assert.equal(safeName('参考图 1.png'), '参考图_1.png');
   assert.ok(safeName('a'.repeat(300)).length <= 120);
+});
+
+test('folder paths normalise to key prefixes', () => {
+  assert.equal(normalizeFolder(' 人物 / 主角 '), '人物/主角');
+  assert.equal(normalizeFolder('a//b'), 'a/b');
+  assert.equal(normalizeFolder('a\\b'), 'a/b');
+  assert.equal(normalizeFolder('///'), '');
+  assert.equal(normalizeFolder(null), '');
+  assert.throws(() => normalizeFolder('../etc'), /不合法/);
+  assert.throws(() => normalizeFolder('a/b/c/d/e'), /4 级/);
+  assert.throws(() => normalizeFolder('x'.repeat(61)), /太长/);
 });
 
 test('magic bytes: png / jpeg / gif / webp', () => {
