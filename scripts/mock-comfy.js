@@ -1,0 +1,125 @@
+// Fake ComfyUI for local end-to-end runs without a GPU.
+//
+//   node scripts/mock-comfy.js            # listens on 8188
+//   COMFY_URL=http://127.0.0.1:8188 npm run dev
+//
+// It accepts uploads, records submitted prompts, answers /history and serves a
+// small fake mp4 from /view. It deliberately does NOT validate the graph — the
+// real graph checks live in test/workflow.test.js.
+
+import crypto from 'node:crypto';
+import http from 'node:http';
+
+const PORT = Number(process.env.MOCK_COMFY_PORT ?? 8188);
+const DELAY_MS = Number(process.env.MOCK_COMFY_DELAY_MS ?? 1500);
+
+const submissions = new Map();
+const uploads = new Map();
+
+const fakeVideo = (() => {
+  const head = Buffer.alloc(32);
+  head.writeUInt32BE(24, 0);
+  head.write('ftypisom', 4, 'latin1');
+  head.writeUInt32BE(0x200, 8);
+  head.write('isomiso2avc1mp41', 12, 'latin1');
+  const body = Buffer.alloc(4096);
+  for (let i = 0; i < body.length; i += 1) body[i] = (i * 7) % 256;
+  return Buffer.concat([head, body]);
+})();
+
+const json = (res, status, body) => {
+  const data = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) });
+  res.end(data);
+};
+
+const readBody = (req) =>
+  new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host ?? 'localhost'}`);
+  const path = url.pathname;
+
+  if (path === '/system_stats') {
+    return json(res, 200, { system: { os: 'mock', ram_total: 64 * 1024 ** 3 }, devices: [] });
+  }
+
+  if (path === '/object_info') {
+    return json(res, 200, {
+      ResolutionSelector: { input: { required: { aspect_ratio: [['16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)']] } } },
+      KSamplerSelect: { input: { required: { sampler_name: [['euler', 'dpmpp_2m']] } } },
+      BasicScheduler: { input: { required: { scheduler: [['simple', 'normal', 'beta']] } } }
+    });
+  }
+
+  if (path === '/upload/image' && req.method === 'POST') {
+    const body = await readBody(req);
+    const text = body.toString('latin1');
+    const match = /name="image";\s*filename="([^"]*)"/.exec(text) ?? /filename="([^"]*)"/.exec(text);
+    const name = match?.[1] || `upload_${crypto.randomBytes(4).toString('hex')}.bin`;
+    uploads.set(name, body.length);
+    console.log(`[mock] upload ${name} (${body.length} bytes)`);
+    return json(res, 200, { name, subfolder: '', type: 'input' });
+  }
+
+  if (path === '/prompt' && req.method === 'POST') {
+    const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+    const prompt = body.prompt ?? {};
+    const promptId = crypto.randomUUID();
+
+    const loaders = Object.values(prompt)
+      .filter((node) => ['LoadImage', 'LoadAudio', 'VHS_LoadVideo'].includes(node?.class_type))
+      .map((node) => node.inputs?.image ?? node.inputs?.audio ?? node.inputs?.video);
+    const missing = loaders.filter((name) => !uploads.has(name));
+    if (missing.length) {
+      return json(res, 400, { error: 'uploaded file not found', node_errors: { refs: missing } });
+    }
+
+    const prefix = prompt['364']?.inputs?.filename_prefix ?? 'mock_';
+    const filename = `${prefix}00001.mp4`;
+    submissions.set(promptId, { prompt, filename, readyAt: Date.now() + DELAY_MS });
+    console.log(`[mock] prompt ${promptId} accepted, ${loaders.length} media file(s)`);
+    setTimeout(() => console.log(`[mock] prompt ${promptId} done -> ${filename}`), DELAY_MS);
+    return json(res, 200, { prompt_id: promptId, number: submissions.size, node_errors: {} });
+  }
+
+  if (path.startsWith('/history/')) {
+    const promptId = decodeURIComponent(path.slice('/history/'.length));
+    const entry = submissions.get(promptId);
+    if (!entry || Date.now() < entry.readyAt) return json(res, 200, {});
+    return json(res, 200, {
+      [promptId]: {
+        prompt: [],
+        status: { status_str: 'success', completed: true, messages: [] },
+        outputs: { '364': { gifs: [{ filename: entry.filename, subfolder: '', type: 'output', format: 'video/h264-mp4' }] } }
+      }
+    });
+  }
+
+  if (path === '/view') {
+    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': fakeVideo.length });
+    return res.end(fakeVideo);
+  }
+
+  if (path === '/queue') {
+    const running = [...submissions.values()].filter((s) => Date.now() < s.readyAt).length;
+    return json(res, 200, { queue_running: [], queue_pending: new Array(running).fill(0) });
+  }
+
+  if (path === '/interrupt' && req.method === 'POST') {
+    return json(res, 200, {});
+  }
+
+  if (path === '/debug/prompts') {
+    return json(res, 200, [...submissions.entries()].map(([id, value]) => ({ id, filename: value.filename, prompt: value.prompt })));
+  }
+
+  json(res, 404, { error: `mock: unknown route ${req.method} ${path}` });
+});
+
+server.listen(PORT, () => console.log(`[mock] fake ComfyUI on http://127.0.0.1:${PORT}`));

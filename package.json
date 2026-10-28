@@ -1,0 +1,20 @@
+{
+  "name": "minimaxh3-platform",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Web front-end for the MiniMax-H3 ComfyUI workflow on RunPod",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "mock": "node scripts/mock-comfy.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "4.21.2",
+    "multer": "2.0.2"
+  }
+}

@@ -1,0 +1,175 @@
+# MiniMax H3 生成台
+
+把 RunPod 上那套 MiniMax-H3 ComfyUI 工作流包成一个网页：登录、传参考素材、写提示词、点生成、下载 mp4。
+
+- 后端：Node 22 + Express + multer，单进程，无数据库。
+- 前端：原生 HTML/CSS/JS，无构建步骤。
+- 部署：Railway 单副本 + `/data` 卷；GPU 在 RunPod 上手动开关。
+
+## 它能做什么
+
+| 功能 | 说明 |
+|---|---|
+| 登录 | 单一共享密码，签名 HttpOnly cookie，7 天有效 |
+| GPU 控制 | 页面顶部启动/停止 pod，显示运行时长与估算花费 |
+| 参考素材 | 图片 ≤ 9、音频 ≤ 3、视频 ≤ 1，拖不上就直接点按上传 |
+| 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
+| 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
+| 恢复 | pod 停着会自动唤醒；pod 被删会按 payload 重建（每小时最多 2 次） |
+
+分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–15 秒，步数夹在 4–40。
+
+## 本地跑（不需要 GPU）
+
+```bash
+cd platform
+npm install
+
+# 终端 1：假 ComfyUI（接受上传、返回假 mp4）
+npm run mock
+
+# 终端 2：平台，外部模式
+APP_PASSWORD=test1234 SESSION_SECRET=devsecret \
+COMFY_URL=http://127.0.0.1:8188 DATA_DIR=./.tmp-data PORT=3100 \
+npm start
+
+# 终端 3：端到端冒烟
+BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/smoke.mjs
+```
+
+打开 <http://127.0.0.1:3100>，输入 `test1234`。冒烟脚本会走完登录 → 上传 → 提交 → 等完成 → 下载，并校验成片是 mp4。
+
+单测：
+
+```bash
+npm test
+```
+
+覆盖图构建（0/1/9 张图、0/3 音频、1 视频、参数覆盖、越界夹取、悬空引用/占位/槽位不连续检测）、cookie 签名、限流、原子写。
+
+## 部署到 Railway
+
+前置：GitHub 私有仓库里有本项目；Railway 账号已登录。
+
+1. **新建项目**：<https://railway.com/new> → *Deploy from GitHub repo* → 选 `minimaxh3-platform`。
+   如果列表里看不到私有仓库，点 *Configure GitHub App* 把该仓库授权给 Railway。
+2. **配构建**：Railway 会自动读到根目录的 `Dockerfile` 和 `railway.json`，不用改。
+3. **加变量**（*Variables* → *Raw Editor* 一次粘贴）：
+
+   ```
+   RUNPOD_API_KEY=你的 RunPod API key
+   APP_PASSWORD=给同事用的访问密码
+   SESSION_SECRET=用下面命令生成的随机串
+   POD_ID=现有的 pod id
+   DATA_DIR=/data
+   PUBLIC_ORIGIN=https://占位，生成域名后回来改
+   MAX_UPLOAD_MB=100
+   POD_WAKE_TIMEOUT_MS=1200000
+   POD_HOURLY_USD=0.89
+   ```
+
+   ```bash
+   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+   ```
+
+   `POD_ID` 是 RunPod 控制台里那个 8 位左右的 pod id（也记在本机 `h3-pod-pack/pod-id.txt`）。留空也能跑：第一次生成时会按 `workflows/h3-gpu-pod.json` 新建一个。
+
+4. **挂卷**：服务 *Settings → Volumes → Add Volume*，挂载路径填 `/data`。
+   没挂卷也能启动，但重启后任务记录和成片会丢（`DATA_DIR` 会回退到容器临时目录）。
+5. **生成域名**：*Settings → Networking → Generate Domain*，拿到 `https://xxx.up.railway.app`。
+6. **回填**：把第 3 步的 `PUBLIC_ORIGIN` 改成这个域名（带 `https://`），Railway 会自动重新部署。
+7. **验证**：打开域名 → 输密码 → 顶部状态应显示「GPU 已停止 / 不计费」→ 点「启动 GPU」。
+   首次冷启动 4–5 分钟，状态变「GPU 运行中」后提一条 2 秒任务试水。
+
+区域建议 Singapore（Railway *Settings → Region*）。控制在网页上实时看，真机生成在 RunPod 上跑，区域只影响页面响应速度。
+
+### 只想连一台已经在跑的 GPU
+
+不想让平台管 pod 的话，把 `POD_ID` 去掉，改成：
+
+```
+COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
+```
+
+外部模式下「启动/停止 GPU」按钮会隐藏，pod 得自己在 RunPod 控制台或 `h3-pod-pack` 里开关。
+
+## 环境变量
+
+| 变量 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `RUNPOD_API_KEY` | 托管模式必填 | — | 只存在服务端，不发给浏览器 |
+| `APP_PASSWORD` | 是 | — | 网页登录密码；不设则永远登录不上 |
+| `SESSION_SECRET` | 强烈建议 | 随机临时值 | 换掉会让所有人重新登录 |
+| `POD_ID` | 否 | — | 现有 pod；为空时首次生成自动创建 |
+| `COMFY_URL` | 否 | — | 设置后进入外部模式，禁用 pod 生命周期管理 |
+| `DATA_DIR` | 否 | `./data` | Railway 上填 `/data` |
+| `PUBLIC_ORIGIN` | 建议 | 同请求 Host | 写操作 Origin 白名单；生成域名后填上 |
+| `PORT` | 否 | `3000` | Railway 会自动注入 |
+| `MAX_UPLOAD_MB` | 否 | `100` | 单文件上限 |
+| `MAX_TOTAL_UPLOAD_MB` | 否 | `150` | 单条任务素材合计上限 |
+| `MAX_QUEUE` | 否 | `5` | 排队上限 |
+| `JOB_MAX_RUNTIME_MS` | 否 | `1200000` | 单条任务生成超时（20 分钟） |
+| `POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等 GPU 就绪的超时 |
+| `COMFY_POLL_MS` | 否 | `3000` | 轮询 `/history` 的间隔 |
+| `POD_HOURLY_USD` | 否 | `0.89` | 只用于页面估算，不影响计费 |
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/login` | `{password}` → 种 cookie；5 次/15 分钟限流 |
+| POST | `/api/logout` | 清 cookie |
+| GET | `/api/health` | 健康检查，不探 pod |
+| GET | `/api/me` | 当前是否已登录 |
+| GET | `/api/pod` | 模式、状态、运行时长、估算费用 |
+| POST | `/api/pod/start` | 启动或重建 pod |
+| POST | `/api/pod/stop` | 停止计费 |
+| GET | `/api/options` | 画幅/采样器/调度器选项（优先从 pod 的 `/object_info` 拉） |
+| GET | `/api/prompt-template` | 模板里的示例提示词 |
+| POST | `/api/uploads` | multipart `kind` + `file` → `{uploadId}` |
+| GET | `/api/uploads/:file` | 图片预览（需登录） |
+| POST | `/api/jobs` | `{prompt, params, images[], audios[], video}` → `{jobId}` |
+| GET | `/api/jobs` | 最近 50 条 + 队列深度 |
+| GET | `/api/jobs/:id` | 单条状态 |
+| POST | `/api/jobs/:id/cancel` | 取消排队中或生成中的任务 |
+| GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
+| GET | `/api/jobs/:id/result` | 成片（附件下载） |
+
+任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`，进程重启时未完成的任务标 `interrupted`。
+
+## 代码结构
+
+```
+src/server.js        启动、路由、上传、鉴权中间件
+src/auth.js          共享密码、HMAC cookie、Origin 校验、限流
+src/lib/workflow.js  按任务重建 API 图（核心）+ 不变量校验
+src/lib/jobs.js      单并发队列、状态机、持久化、恢复
+src/lib/comfy.js     ComfyUI HTTP 客户端（上传/提交/历史/取片）
+src/lib/runpod.js    RunPod REST（查询/启停/重建/每小时 2 次上限）
+src/lib/store.js     原子 JSON 写、目录初始化
+public/              单页前端
+workflows/           api-base.json（已验证的 26 节点 API 图）、pod 创建 payload
+scripts/             mock-comfy.js、smoke.mjs
+test/                node:test 单测
+```
+
+工作流的约束都在 [src/lib/workflow.js](src/lib/workflow.js)：媒体槽位 `ref_images.ref_image_N` 必须从 0 连续；API 格式没有 bypass，所以占位节点会被校验拦下；最终图提交前会自查所有连线。
+
+## 安全说明
+
+- `RUNPOD_API_KEY`、`APP_PASSWORD`、`SESSION_SECRET` 只在服务端环境变量里，任何时候都不会出现在响应或日志里。
+- 写操作校验 `Origin`；登录限流；上传扩展名 + 文件头双重校验，服务端重命名，禁止路径穿越。
+- **残余风险**：RunPod 的 `<pod-id>-8188.proxy.runpod.net` 本身没有鉴权，知道 pod id 的人可以绕过本平台直接用 ComfyUI。别把这个地址外传；停止 GPU 时它自然不可用。
+- 共享密码意味着无法区分是谁提交的任务，也没有单人配额。
+
+## 常见问题
+
+**「等待 GPU 启动超时」** — 去 RunPod 看 pod 日志，通常是镜像启动脚本或模型软链挂了。平台不会无脑重试，20 分钟后标失败。
+
+**「megapixels 超过 1.0」** — 不会出现：前端滑杆最高 1.0，服务端再夹一次。若真报这条，说明有人直接调了接口。
+
+**任务失败写着 `pod_lost` 或 `RunPod ... 404`** — pod 被删了。下一次提交会自动重建（每小时最多 2 次，超过要人工到控制台确认）。
+
+**成片下载 404** — 结果文件只保留 7 天，上传素材保留 24 小时。
+
+**重启后任务全变「已中断」** — 单进程单队列，重启就会丢正在跑的那条；ComfyUI 那边的任务可能仍在跑，重新提交一次即可。
