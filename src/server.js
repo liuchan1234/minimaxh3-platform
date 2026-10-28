@@ -224,7 +224,7 @@ app.post('/api/uploads', requireAuth, (req, res, next) => {
       originalName: safeName(decodeUploadName(req.file.originalname)),
       kind: req.body.kind,
       size: req.file.size,
-      previewUrl: req.body.kind === 'image' ? `/api/uploads/${encodeURIComponent(req.file.filename)}` : null
+      previewUrl: `/api/uploads/${encodeURIComponent(req.file.filename)}`
     });
   } catch (err) {
     next(err);

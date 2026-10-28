@@ -131,13 +131,26 @@
   cursor: zoom-in;
   overflow: hidden;
 }
-.manager-card .cover img {
+.manager-card .cover img,
+.manager-card .cover video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  pointer-events: none;
+  background: #000;
 }
 .manager-card .glyph { font-size: 34px; }
+.manager-card .cover .play-badge {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 28px;
+  color: #fff;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, .9);
+  pointer-events: none;
+}
 
 .manager-card .check {
   position: absolute;

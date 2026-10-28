@@ -246,6 +246,22 @@ main {
 .file-item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-item button { padding: 2px 8px; font-size: 12px; }
 
+.ref-media {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 13px;
+}
+.ref-media-head { display: flex; align-items: center; gap: 10px; }
+.ref-media-head .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-media-head button { padding: 2px 8px; font-size: 12px; }
+.ref-media video { width: 100%; max-height: 280px; border-radius: 6px; background: #000; display: block; }
+.ref-media audio { width: 100%; }
+
 button.ghost.active { border-color: var(--accent); color: var(--accent); background: rgba(45, 212, 191, .08); }
 
 .library-grid {
@@ -347,6 +363,53 @@ button.ghost.active { border-color: var(--accent); color: var(--accent); backgro
 }
 .asset:hover .move { opacity: 1; }
 .asset .move:hover { background: var(--accent-strong); color: #04231f; }
+
+.asset .view {
+  position: absolute;
+  top: 4px;
+  left: 30px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  border: none;
+  background: rgba(0, 0, 0, .6);
+  color: var(--text);
+  opacity: 0;
+  transition: opacity .15s;
+  font-size: 11px;
+}
+.asset:hover .view { opacity: 1; }
+.asset .view:hover { background: rgba(0, 0, 0, .85); }
+
+.asset .asset-thumb {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+  background: #000;
+}
+.asset .play-badge {
+  position: absolute;
+  inset: 0 0 22px 0;
+  display: grid;
+  place-items: center;
+  font-size: 22px;
+  color: #fff;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, .9);
+  pointer-events: none;
+}
+
+/* viewer */
+.modal-box.view-box { width: min(880px, 100%); }
+.view-body { display: grid; place-items: center; min-height: 100px; }
+.view-body img,
+.view-body video { max-width: 100%; max-height: 70vh; border-radius: 8px; display: block; background: #000; }
+.view-body audio { width: 100%; }
 
 /* ---------------------------------------------------------------- modal */
 

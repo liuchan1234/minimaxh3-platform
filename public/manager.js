@@ -268,7 +268,9 @@ function assetCard(item) {
   const checked = state.selected.has(item.id);
   const cover = item.kind === 'image'
     ? `<img src="${escapeHtml(item.url)}" alt="" loading="lazy">`
-    : `<span class="glyph">${KIND_ICON[item.kind]}</span>`;
+    : item.kind === 'video'
+      ? `<video src="${escapeHtml(item.url)}" preload="metadata" muted playsinline></video><span class="play-badge">▶</span>`
+      : `<span class="glyph">${KIND_ICON[item.kind]}</span>`;
   return `
     <div class="manager-card${checked ? ' selected' : ''}" data-id="${item.id}">
       <input class="check" type="checkbox" data-check="${item.id}" ${checked ? 'checked' : ''}

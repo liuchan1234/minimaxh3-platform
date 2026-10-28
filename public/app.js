@@ -262,7 +262,7 @@ const toEntry = (data, kind) => ({
   kind,
   name: data.originalName ?? data.name ?? 'file',
   size: data.size ?? 0,
-  previewUrl: kind === 'image' ? (data.previewUrl ?? data.url ?? null) : null,
+  previewUrl: data.previewUrl ?? data.url ?? null,
   url: data.url ?? null,
   assetId: data.id ?? null,
   uploadId: data.uploadId ?? null
@@ -271,7 +271,7 @@ const toEntry = (data, kind) => ({
 function renderMedia() {
   const grid = $('image-grid');
   grid.innerHTML = state.images.map((item, index) => `
-    <div class="thumb">
+    <div class="thumb" data-image-index="${index}" title="点击放大">
       <img src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)}">
       <span class="idx">${index + 1}</span>
       <button class="remove" type="button" data-remove-image="${index}" title="移除">×</button>
@@ -279,16 +279,26 @@ function renderMedia() {
   `).join('');
 
   $('audio-list').innerHTML = state.audios.map((item, index) => `
-    <div class="file-item">
-      <span class="name">🎵 ${escapeHtml(item.name)}</span>
-      <button type="button" data-remove-audio="${index}">移除</button>
+    <div class="ref-media">
+      <div class="ref-media-head">
+        <span class="name">🎵 ${escapeHtml(item.name)}</span>
+        <button type="button" data-remove-audio="${index}">移除</button>
+      </div>
+      ${item.previewUrl
+        ? `<audio src="${escapeHtml(item.previewUrl)}" controls preload="metadata"></audio>`
+        : ''}
     </div>
   `).join('');
 
   $('video-list').innerHTML = state.video ? `
-    <div class="file-item">
-      <span class="name">🎬 ${escapeHtml(state.video.name)}</span>
-      <button type="button" data-remove-video="1">移除</button>
+    <div class="ref-media">
+      <div class="ref-media-head">
+        <span class="name">🎬 ${escapeHtml(state.video.name)}</span>
+        <button type="button" data-remove-video="1">移除</button>
+      </div>
+      ${state.video.previewUrl
+        ? `<video src="${escapeHtml(state.video.previewUrl)}" controls playsinline preload="metadata"></video>`
+        : ''}
     </div>
   ` : '';
 
@@ -313,6 +323,45 @@ $('video-list').addEventListener('click', (event) => {
   if (!event.target.closest('[data-remove-video]')) return;
   state.video = null;
   renderMedia();
+});
+
+// ------------------------------------------------------------------ viewer
+
+function openViewer(item) {
+  const url = item.url ?? item.previewUrl;
+  if (!url) return;
+  $('view-name').textContent = item.name ?? '预览';
+  const src = escapeHtml(url);
+  const media = item.kind === 'image'
+    ? `<img src="${src}" alt="${escapeHtml(item.name ?? '')}">`
+    : item.kind === 'video'
+      ? `<video src="${src}" controls playsinline preload="metadata"></video>`
+      : `<audio src="${src}" controls preload="metadata"></audio>`;
+  $('view-body').innerHTML = media;
+  const download = $('view-download');
+  download.href = item.assetId ? `/api/assets/${item.assetId}/download` : url;
+  $('view-dialog').classList.remove('hidden');
+}
+
+function closeViewer() {
+  $('view-body').innerHTML = '';
+  $('view-dialog').classList.add('hidden');
+}
+
+$('view-close').addEventListener('click', closeViewer);
+$('view-dialog').addEventListener('click', (event) => {
+  if (event.target.id === 'view-dialog') closeViewer();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !$('view-dialog').classList.contains('hidden')) closeViewer();
+});
+
+$('image-grid').addEventListener('click', (event) => {
+  if (event.target.closest('[data-remove-image]')) return;
+  const thumb = event.target.closest('[data-image-index]');
+  if (!thumb) return;
+  const item = state.images[Number(thumb.dataset.imageIndex)];
+  if (item) openViewer({ ...item, kind: 'image' });
 });
 
 async function uploadToR2(file, kind) {
@@ -452,7 +501,9 @@ function renderLibrary() {
     const isSelected = selected.has(item.id);
     const preview = item.kind === 'image'
       ? `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.name)}" loading="lazy">`
-      : `<span class="asset-glyph">${KIND_ICON[item.kind]}</span>`;
+      : item.kind === 'video'
+        ? `<video class="asset-thumb" src="${escapeHtml(item.url)}" preload="metadata" muted playsinline></video><span class="play-badge">▶</span>`
+        : `<span class="asset-glyph">${KIND_ICON[item.kind]}</span>`;
     const folderTag = item.folder && !folder
       ? `<span class="asset-folder">📁 ${escapeHtml(item.folder)}</span>`
       : '';
@@ -461,6 +512,7 @@ function renderLibrary() {
         ${preview}
         ${folderTag}
         <span class="asset-name">${escapeHtml(item.name)}</span>
+        <button class="view" type="button" data-view-asset="${item.id}" title="预览">🔍</button>
         <button class="move" type="button" data-move-asset="${item.id}" title="移动到文件夹">📁</button>
         <button class="remove" type="button" data-delete-asset="${item.id}" title="从素材库删除">×</button>
       </div>
@@ -568,6 +620,14 @@ $('move-confirm').addEventListener('click', async () => {
 });
 
 $('library-grid').addEventListener('click', async (event) => {
+  const view = event.target.closest('[data-view-asset]');
+  if (view) {
+    event.stopPropagation();
+    const asset = state.library.find((item) => item.id === view.dataset.viewAsset);
+    if (asset) openViewer(asset);
+    return;
+  }
+
   const move = event.target.closest('[data-move-asset]');
   if (move) {
     event.stopPropagation();
