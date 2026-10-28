@@ -190,3 +190,69 @@ test('队列和历史里都没有该 prompt 时提前结束等待', async () => 
   );
   await fsp.rm(dir, { recursive: true, force: true });
 });
+
+test('历史中断的任务开机时再查一次，能找回就改成完成', async () => {
+  const { dir, store, manager } = await setup({
+    jobs: [makeJob({ status: 'interrupted', error: '服务重启，任务已中断', finishedAt: Date.now() - 60_000 })]
+  });
+  await manager.init();
+
+  const job = await waitFor(() => {
+    const current = manager.get(JOB_ID);
+    return ['done', 'interrupted', 'failed'].includes(current?.status) ? current : null;
+  });
+
+  assert.equal(job.status, 'done');
+  assert.equal(job.error, null);
+  assert.equal(job.recoverAttempted, true);
+  assert.equal(await fsp.readFile(store.path('results', `${JOB_ID}.mp4`), 'utf8'), 'mp4-bytes');
+  await fsp.rm(dir, { recursive: true, force: true });
+});
+
+test('补查过的中断任务不会每次开机都重试', async () => {
+  let calls = 0;
+  const comfy = makeComfy({
+    history: async () => {
+      calls += 1;
+      return {};
+    }
+  });
+  const { dir, manager } = await setup({
+    jobs: [
+      makeJob({
+        status: 'interrupted',
+        error: '服务重启后 GPU 已停止，任务未能续跑，请重新提交',
+        finishedAt: Date.now() - 60_000,
+        recoverAttempted: true
+      })
+    ],
+    comfy
+  });
+  manager.pump = () => {};
+  await manager.init();
+
+  const job = manager.get(JOB_ID);
+  assert.equal(job.status, 'interrupted');
+  assert.equal(calls, 0);
+  await fsp.rm(dir, { recursive: true, force: true });
+});
+
+test('太久以前的中断任务不再补查', async () => {
+  let calls = 0;
+  const comfy = makeComfy({
+    history: async () => {
+      calls += 1;
+      return {};
+    }
+  });
+  const { dir, manager } = await setup({
+    jobs: [makeJob({ status: 'interrupted', finishedAt: Date.now() - 3 * 24 * 60 * 60 * 1000 })],
+    comfy
+  });
+  manager.pump = () => {};
+  await manager.init();
+
+  assert.equal(manager.get(JOB_ID).status, 'interrupted');
+  assert.equal(calls, 0);
+  await fsp.rm(dir, { recursive: true, force: true });
+});

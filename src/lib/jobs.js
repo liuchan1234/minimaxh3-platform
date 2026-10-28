@@ -4,6 +4,8 @@ import path from 'node:path';
 import { buildPrompt, extractVideoOutputs, LIMITS } from './workflow.js';
 
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'interrupted']);
+/** How far back to look for interrupted jobs that ComfyUI may still hold. */
+const RECOVER_WINDOW_MS = 24 * 60 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class JobManager {
@@ -25,7 +27,28 @@ export class JobManager {
     this.jobs = Array.isArray(data.jobs) ? data.jobs : [];
     let changed = false;
     for (const job of this.jobs) {
-      if (TERMINAL.has(job.status)) continue;
+      if (TERMINAL.has(job.status)) {
+        // Older interrupts (from before resume existed, or a crash during
+        // resume) get one more chance while ComfyUI may still have the clip.
+        // recoverAttempted keeps a boot loop from retrying them forever.
+        const recent = Date.now() - (job.finishedAt ?? 0) < RECOVER_WINDOW_MS;
+        if (
+          job.status === 'interrupted' &&
+          job.kind !== 'drama' &&
+          job.comfyPromptId &&
+          !job.recoverAttempted &&
+          recent
+        ) {
+          job.recoverAttempted = true;
+          job.resume = true;
+          job.status = 'queued';
+          job.error = null;
+          job.finishedAt = null;
+          job.updatedAt = Date.now();
+          changed = true;
+        }
+        continue;
+      }
 
       // Never-started jobs stay in the queue: the pump will run them as usual.
       if (job.status === 'queued') continue;

@@ -142,8 +142,8 @@ const jobs = new JobManager({
 await store.init();
 await characters.init();
 await drama.init(); // reconcile projects before jobs.init marks old jobs interrupted
+await assets.init(); // resume may archive a recovered clip, so R2 must be ready first
 await jobs.init();
-await assets.init();
 
 const ffmpegAvailable = await ffmpeg.isAvailable();
 if (!ffmpegAvailable) {
