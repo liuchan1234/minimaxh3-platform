@@ -1,0 +1,9 @@
+node_modules
+.git
+.gitignore
+.env
+.env.local
+data
+.tmp-data
+test
+*.log
