@@ -70,7 +70,27 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
 
   if (path === '/system_stats') {
-    return json(res, 200, { system: { os: 'mock', ram_total: 64 * 1024 ** 3 }, devices: [] });
+    // A fake 4090 whose VRAM usage drifts, so the GPU panel has something to draw.
+    const total = 24 * 1024 ** 3;
+    const used = (6 + 3 * Math.abs(Math.sin(Date.now() / 20_000))) * 1024 ** 3;
+    return json(res, 200, {
+      system: {
+        os: 'posix',
+        ram_total: 64 * 1024 ** 3,
+        python_version: '3.12.3',
+        pytorch_version: '2.6.0+cu124',
+        comfyui_version: '0.3.37'
+      },
+      devices: [
+        {
+          name: 'cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync',
+          type: 'cuda',
+          index: 0,
+          vram_total: total,
+          vram_free: Math.round(total - used)
+        }
+      ]
+    });
   }
 
   if (path === '/object_info') {

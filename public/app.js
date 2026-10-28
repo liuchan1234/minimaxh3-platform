@@ -59,7 +59,11 @@ const state = {
   libraryFolder: '',
   moveAssetId: null,
   librarySig: '',
-  view: 'single'
+  view: 'single',
+  pod: null,
+  gpu: null,
+  gpuSamples: [],
+  gpuBusy: false
 };
 
 // ------------------------------------------------------------------ utils
@@ -146,6 +150,8 @@ $('logout').addEventListener('click', async () => {
 // ------------------------------------------------------------------ pod
 
 function renderPod(pod) {
+  state.pod = pod;
+  renderGpu();
   const sig = JSON.stringify(pod);
   const dot = $('pod-dot');
   const label = $('pod-status');
@@ -218,6 +224,113 @@ $('pod-stop').addEventListener('click', async () => {
   }
   await refresh();
 });
+
+// ------------------------------------------------------------------ gpu
+
+function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  const gb = bytes / 1024 ** 3;
+  return `${gb.toFixed(gb >= 10 ? 1 : 2)} GB`;
+}
+
+function gpuVisible() {
+  const pod = state.pod;
+  if (!pod) return false;
+  if (pod.mode === 'external') return pod.status === 'running';
+  return pod.status === 'running' || pod.status === 'starting';
+}
+
+function renderGpu() {
+  const card = $('gpu-card');
+  if (!gpuVisible()) {
+    card.classList.add('hidden');
+    state.gpu = null;
+    state.gpuSamples = [];
+    return;
+  }
+  card.classList.remove('hidden');
+
+  const pod = state.pod;
+  const gpu = state.gpu;
+  const device = gpu?.ready ? gpu.device : null;
+  const total = device?.vramTotal ?? 0;
+
+  $('gpu-name').textContent = device?.name ?? (pod.status === 'starting' ? '等待 ComfyUI 启动…' : '等待数据…');
+  $('gpu-hint').textContent = device && gpu.system?.comfyui
+    ? `ComfyUI ${gpu.system.comfyui} · 每 5 秒刷新`
+    : '每 5 秒刷新';
+
+  if (device && total > 0) {
+    const used = Math.max(0, Math.min(device.vramUsed, total));
+    const pct = used / total;
+    $('gpu-vram').textContent = `${fmtBytes(used)} / ${fmtBytes(total)} · ${Math.round(pct * 100)}%`;
+    $('gpu-free').textContent = fmtBytes(device.vramFree);
+    $('gpu-bar-fill').style.width = `${(pct * 100).toFixed(1)}%`;
+    $('gpu-bar-fill').classList.toggle('hot', pct >= 0.9);
+  } else {
+    $('gpu-vram').textContent = pod.status === 'starting' ? '启动中…' : '—';
+    $('gpu-free').textContent = '—';
+    $('gpu-bar-fill').style.width = '0%';
+    $('gpu-bar-fill').classList.remove('hot');
+  }
+
+  if (pod.status === 'running' && Number.isFinite(pod.runningHours)) {
+    $('gpu-uptime').textContent = `${pod.runningHours.toFixed(2)} 小时`;
+  } else if (pod.status === 'starting') {
+    $('gpu-uptime').textContent = '启动中';
+  } else {
+    $('gpu-uptime').textContent = '—';
+  }
+  if (pod.status === 'running' && Number.isFinite(pod.estimatedUsd)) {
+    $('gpu-cost').textContent = `$${pod.estimatedUsd.toFixed(2)}`;
+  } else if (pod.status === 'starting') {
+    $('gpu-cost').textContent = '已开始计费';
+  } else {
+    $('gpu-cost').textContent = '—';
+  }
+
+  renderSpark();
+}
+
+function renderSpark() {
+  const svg = $('gpu-spark');
+  const samples = state.gpuSamples;
+  if (samples.length < 2) {
+    svg.innerHTML = '';
+    return;
+  }
+  const w = 300;
+  const h = 46;
+  const pad = 4;
+  const points = samples.map((sample, index) => {
+    const x = (index / (samples.length - 1)) * w;
+    const y = h - pad - Math.min(1, Math.max(0, sample.pct)) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const area = `0,${h} ${points.join(' ')} ${w},${h}`;
+  svg.innerHTML = `
+    <polygon points="${area}" class="spark-area"></polygon>
+    <polyline points="${points.join(' ')}" class="spark-line" vector-effect="non-scaling-stroke"></polyline>
+  `;
+}
+
+async function loadGpuStats() {
+  if (state.gpuBusy || !gpuVisible()) return;
+  state.gpuBusy = true;
+  try {
+    const data = await api('/api/pod/stats');
+    state.gpu = data;
+    if (data.ready && data.device?.vramTotal > 0) {
+      state.gpuSamples.push({ pct: data.device.vramUsed / data.device.vramTotal });
+      if (state.gpuSamples.length > 60) state.gpuSamples.shift();
+    }
+  } catch {
+    // A transient proxy hiccup is not worth a toast; the next tick retries.
+  } finally {
+    state.gpuBusy = false;
+  }
+  renderGpu();
+}
 
 // ------------------------------------------------------------------ options
 
@@ -735,6 +848,8 @@ async function refresh() {
       api('/api/jobs')
     ]);
     renderPod(pod);
+    // Fire and forget: a slow /system_stats must not hold up the job list.
+    loadGpuStats();
     const list = jobsData.jobs ?? [];
     // Drama jobs get their own progress UI; keep them out of the single-shot list.
     renderJobs(list.filter((job) => job.kind !== 'drama'));

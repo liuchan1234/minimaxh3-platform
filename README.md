@@ -12,6 +12,7 @@
 |---|---|
 | 登录 | 单一共享密码，签名 HttpOnly cookie，7 天有效 |
 | GPU 控制 | 启动时现租一台 4090，停止时释放 pod；显示运行时长与估算花费 |
+| GPU 监控 | 运行中显示显卡型号、显存占用/剩余、运行时长、估算花费和近 5 分钟显存趋势，每 5 秒刷新 |
 | 参考素材 | 图片 ≤ 9、音频 ≤ 3、视频 ≤ 1，拖不上就直接点按上传 |
 | 素材库 | 配了 R2 后图片/音频/视频永久保存，可建文件夹分类、移动素材，下次生成直接点选复用 |
 | 资产管理 | 独立页面 `/assets`：文件夹树、搜索、筛选、分页、预览、改名、批量移动/删除 |
@@ -218,6 +219,19 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 - 勾选多张后可批量移动或删除
 - 下载走 `/api/assets/:id/download`，由服务端签一个带 `attachment` 的地址后 302
 
+### GPU 资源面板
+
+页面顶部（「单镜头 / 短剧」页签下面）的「GPU 资源」卡片只在 pod 运行或启动中显示，数据每 5 秒从 `/api/pod/stats` 拉一次：
+
+- **显卡型号**：取 ComfyUI `/system_stats` 里的 `devices[0].name`，去掉 `cuda:0` 前缀和后缀的分配器名。
+- **显存占用 / 剩余 / 进度条**：`vram_total - vram_free` 算占用；超过 90% 进度条转黄红色，方便判断是不是快到 OOM 了。
+- **运行时长与估算花费**：来自平台自己的 `pod.json`（启动时记的时间）× `POD_HOURLY_USD`，不是 RunPod 的账单。
+- **显存趋势**：保留最近 60 个采样点，约 5 分钟，纯前端绘制。
+
+ComfyUI 的 `/system_stats` 只给显存，不提供 GPU 利用率、温度和功耗，所以面板没有这几项。要看这些得在 pod 上另起一个 `nvidia-smi` 小服务，超出当前范围。
+
+pod 停着的时候前端完全不发这个请求（`/api/pod` 的状态不是 `running/starting` 就不轮询），服务端也会先用 RunPod 接口确认 `desiredStatus === RUNNING`，避免每次查询都卡在代理超时上。
+
 ## 接口
 
 | 方法 | 路径 | 说明 |
@@ -227,6 +241,7 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | GET | `/api/health` | 健康检查，不探 pod |
 | GET | `/api/me` | 当前是否已登录 |
 | GET | `/api/pod` | 模式、状态、运行时长、估算费用 |
+| GET | `/api/pod/stats` | 显卡型号、显存总量/占用/剩余、ComfyUI 版本（读 pod 的 `/system_stats`） |
 | POST | `/api/pod/start` | 启动或重建 pod |
 | POST | `/api/pod/stop` | 删除 pod、释放 GPU（网络卷里的模型保留） |
 | GET | `/api/options` | 画幅/采样器/调度器选项（优先从 pod 的 `/object_info` 拉） |

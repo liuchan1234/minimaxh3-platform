@@ -585,6 +585,51 @@ app.get('/api/pod', requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/pod/stats', requireAuth, async (req, res) => {
+  try {
+    let base = config.comfyUrlOverride;
+    let podId = null;
+    if (!base) {
+      if (!runpod) return res.json({ running: false });
+      podId = await currentPodId();
+      if (!podId) return res.json({ running: false });
+      // Cheap pre-check so a stopped pod does not sit in a 5s proxy timeout.
+      const pod = await runpod.getPod(podId).catch(() => null);
+      if (!pod || pod.desiredStatus !== 'RUNNING') return res.json({ running: false, podId });
+      base = RunPod.urlFor(podId);
+    }
+
+    const response = await fetch(`${base}/system_stats`, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return res.json({ running: true, ready: false, podId });
+    const data = await response.json();
+    const device = Array.isArray(data.devices) ? data.devices[0] : null;
+    if (!device) return res.json({ running: true, ready: false, podId });
+
+    const vramTotal = Number(device.vram_total) || 0;
+    const vramFree = Number(device.vram_free) || 0;
+    // "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync" -> "NVIDIA GeForce RTX 4090"
+    const name = String(device.name ?? '')
+      .replace(/^cuda:\d+\s*/, '')
+      .replace(/\s*:\s*[^:]+$/, '')
+      .trim();
+
+    res.json({
+      running: true,
+      ready: true,
+      podId,
+      device: { name, type: device.type ?? '', vramTotal, vramFree, vramUsed: Math.max(0, vramTotal - vramFree) },
+      system: {
+        os: data.system?.os ?? '',
+        python: data.system?.python_version ?? '',
+        torch: data.system?.pytorch_version ?? '',
+        comfyui: data.system?.comfyui_version ?? ''
+      }
+    });
+  } catch (err) {
+    res.json({ running: true, ready: false, error: err.message });
+  }
+});
+
 app.post('/api/pod/start', requireAuth, async (req, res) => {
   if (config.comfyUrlOverride) return res.status(400).json({ error: '外部模式不支持启动 pod' });
   try {

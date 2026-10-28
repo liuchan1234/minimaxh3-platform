@@ -38,6 +38,22 @@
     <button id="tab-drama" class="tab" type="button">短剧</button>
   </nav>
 
+  <section id="gpu-card" class="card gpu-card hidden">
+    <div class="card-head">
+      <h2>GPU 资源</h2>
+      <span id="gpu-name" class="muted tiny"></span>
+      <span id="gpu-hint" class="muted tiny"></span>
+    </div>
+    <div class="gpu-metrics">
+      <div class="gpu-metric"><span>显存占用</span><b id="gpu-vram">—</b></div>
+      <div class="gpu-metric"><span>剩余</span><b id="gpu-free">—</b></div>
+      <div class="gpu-metric"><span>运行时长</span><b id="gpu-uptime">—</b></div>
+      <div class="gpu-metric"><span>估算花费</span><b id="gpu-cost">—</b></div>
+    </div>
+    <div class="gpu-bar"><span id="gpu-bar-fill"></span></div>
+    <svg id="gpu-spark" class="gpu-spark" viewBox="0 0 300 46" preserveAspectRatio="none" aria-label="显存占用趋势"></svg>
+  </section>
+
   <main id="view-single">
     <div class="column">
       <section class="card">
