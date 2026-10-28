@@ -11,13 +11,13 @@
 | 功能 | 说明 |
 |---|---|
 | 登录 | 单一共享密码，签名 HttpOnly cookie，7 天有效 |
-| GPU 控制 | 页面顶部启动/停止 pod，显示运行时长与估算花费 |
+| GPU 控制 | 启动时现租一台 4090，停止时释放 pod；显示运行时长与估算花费 |
 | 参考素材 | 图片 ≤ 9、音频 ≤ 3、视频 ≤ 1，拖不上就直接点按上传 |
 | 素材库 | 配了 R2 后图片/音频/视频永久保存，可建文件夹分类、移动素材，下次生成直接点选复用 |
 | 资产管理 | 独立页面 `/assets`：文件夹树、搜索、筛选、分页、预览、改名、批量移动/删除 |
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
-| 恢复 | pod 停着会自动唤醒；pod 被删会按 payload 重建（每小时最多 2 次） |
+| 恢复 | pod 不在或原机器没空卡时，删除旧 pod 按 payload 新租一台（后台自动重建每小时最多 2 次，手动启动不受限） |
 | 短剧 | 故事原文 → DeepSeek 拆 6–10 镜 → 人工编辑确认 → 逐镜生成 → ffmpeg 拼成一集 ≤60 秒；角色定妆图跨镜复用 |
 
 分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–15 秒，步数夹在 4–40。
@@ -96,7 +96,7 @@ npm test
    node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
    ```
 
-   `POD_ID` 是 RunPod 控制台里那个 8 位左右的 pod id（也记在本机 `h3-pod-pack/pod-id.txt`）。留空也能跑：第一次生成时会按 `workflows/h3-gpu-pod.json` 新建一个。
+   `POD_ID` 是 RunPod 控制台里那个 8 位左右的 pod id（也记在本机 `h3-pod-pack/pod-id.txt`）。留空也能跑：第一次生成时会按 `workflows/h3-gpu-pod.json` 新建一个。平台租到新 pod 后会把 id 写进 `/data/pod.json`，之后以它为准，不用改这个变量。
 
 4. **挂卷**：服务 *Settings → Volumes → Add Volume*，挂载路径填 `/data`。
    没挂卷也能启动，但重启后任务记录和成片会丢（`DATA_DIR` 会回退到容器临时目录）。
@@ -228,7 +228,7 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | GET | `/api/me` | 当前是否已登录 |
 | GET | `/api/pod` | 模式、状态、运行时长、估算费用 |
 | POST | `/api/pod/start` | 启动或重建 pod |
-| POST | `/api/pod/stop` | 停止计费 |
+| POST | `/api/pod/stop` | 删除 pod、释放 GPU（网络卷里的模型保留） |
 | GET | `/api/options` | 画幅/采样器/调度器选项（优先从 pod 的 `/object_info` 拉） |
 | GET | `/api/prompt-template` | 模板里的示例提示词 |
 | GET | `/api/config` | `{r2, maxUploadMb, limits, drama}`，前端据此决定走直传还是中转、短剧按钮是否可用 |
@@ -312,6 +312,10 @@ test/                node:test 单测
 ## 常见问题
 
 **「等待 GPU 启动超时」** — 去 RunPod 看 pod 日志，通常是镜像启动脚本或模型软链挂了。平台不会无脑重试，20 分钟后标失败。
+
+**启动报 `There are not enough free GPUs on the host machine`** — 已停止的 pod 绑定在原物理机上，那张 4090 被别的租户占走了，RunPod 对恢复不做排队。平台的做法是删掉旧 pod、按 payload 在 EU-RO-1 重新租一台（网络卷会跟着挂到新机器，模型和 ComfyUI 环境都在卷里）。如果整个数据中心都没有空闲 4090，接口会返回一句中文提示，此时再点一次启动即可，失败不产生 GPU 费用。
+
+**停止 GPU 后 RunPod 控制台里找不到 pod** — 这是预期行为：停止等于释放（`DELETE /pods/:id`），避免 pod 一直卡在没空卡的机器上。下次启动会重新租一台，网络卷和里面的模型不受影响。RunPod 上只保留 `uy5uwz3txs` 这个网络卷。
 
 **「megapixels 超过 1.0」** — 不会出现：前端滑杆最高 1.0，服务端再夹一次。若真报这条，说明有人直接调了接口。
 

@@ -56,11 +56,18 @@ export class RunPod {
     return data;
   }
 
-  async create() {
+  /** Delete the pod. The network volume and everything on it stays put. */
+  async terminate(podId) {
+    const { status } = await this.request(`/pods/${encodeURIComponent(podId)}`, { method: 'DELETE' });
+    return status;
+  }
+
+  async create({ manual = false } = {}) {
     // A single create at a time: two concurrent jobs must not rent two GPUs.
     if (!this.createPromise) {
       this.createPromise = (async () => {
-        await this.assertCreateBudget();
+        // A deliberate click may bypass the hourly cap; background recovery may not.
+        if (!manual) await this.assertCreateBudget();
         const payload = JSON.parse(await fsp.readFile(this.payloadPath, 'utf8'));
         const { data } = await this.request('/pods', { method: 'POST', body: payload, timeout: 180_000 });
         if (!data?.id) throw new Error('RunPod 创建 pod 后没有返回 id');
@@ -98,22 +105,38 @@ export class RunPod {
     await this.store.writeJson('pod.json', { ...current, podId, startedAt: current.podId === podId ? current.startedAt ?? Date.now() : Date.now(), updatedAt: Date.now() });
   }
 
-  /** Resolve the pod (recreating when deleted) and make sure it is RUNNING. */
-  async ensureRunning(podId) {
+  /** Host-capacity refusals are recoverable by renting a pod elsewhere. */
+  static isCapacityError(err) {
+    return /not enough free GPUs|no resources|does not have the resources|out of capacity/i.test(err?.message ?? '');
+  }
+
+  /**
+   * Resolve the pod and make sure it is RUNNING.
+   *
+   * Resuming a stopped pod pins it to its old machine, which may have no free
+   * GPU left. In that case the pod is deleted and a fresh one is rented on any
+   * host in the data center that has capacity; the network volume reattaches.
+   */
+  async ensureRunning(podId, { manual = false } = {}) {
     let pod = podId ? await this.getPod(podId) : null;
 
-    if (!pod) {
-      const newId = await this.create();
-      console.log(`[runpod] pod 不存在，已重建 ${newId}`);
-      if (this.store) await this.store.writeJson('pod.json', { podId: newId, startedAt: Date.now(), updatedAt: Date.now() });
-      return newId;
+    if (pod) {
+      if (pod.desiredStatus === 'RUNNING') return podId;
+      try {
+        await this.start(podId);
+        console.log(`[runpod] 已启动 pod ${podId}`);
+        return podId;
+      } catch (err) {
+        if (!RunPod.isCapacityError(err)) throw err;
+        console.log(`[runpod] ${podId} 所在机器没有空闲 GPU，删除后重新租用`);
+        await this.terminate(podId).catch((e) => console.log('[runpod] 删除旧 pod 失败', e.message));
+      }
     }
 
-    if (pod.desiredStatus !== 'RUNNING') {
-      await this.start(podId);
-      console.log(`[runpod] 已启动 pod ${podId}`);
-    }
-    return podId;
+    const newId = await this.create({ manual });
+    console.log(`[runpod] 已租用新 pod ${newId}`);
+    if (this.store) await this.store.writeJson('pod.json', { podId: newId, startedAt: Date.now(), updatedAt: Date.now() });
+    return newId;
   }
 
   static urlFor(podId) {

@@ -172,8 +172,8 @@ function renderPod(pod) {
     running: ['running', 'GPU 运行中'],
     starting: ['starting', 'GPU 启动中'],
     stopped: ['stopped', 'GPU 已停止'],
-    deleted: ['error', 'pod 已被删除'],
-    absent: ['error', '还没有 pod'],
+    deleted: ['stopped', 'GPU 已释放'],
+    absent: ['stopped', 'GPU 未启动'],
     unconfigured: ['error', '未配置']
   };
   const [cls, text] = map[pod.status] ?? ['error', `状态：${pod.status}`];
@@ -196,7 +196,7 @@ function renderPod(pod) {
 }
 
 $('pod-start').addEventListener('click', async () => {
-  if (!confirm('启动 GPU 后按小时计费，确认启动？')) return;
+  if (!confirm('启动会现租一台 4090（约 $0.89/小时，冷启动 4–5 分钟），确认启动？')) return;
   $('pod-start').disabled = true;
   try {
     await api('/api/pod/start', { method: 'POST' });
@@ -208,7 +208,7 @@ $('pod-start').addEventListener('click', async () => {
 });
 
 $('pod-stop').addEventListener('click', async () => {
-  if (!confirm('停止 GPU 会中断正在跑的任务，确认停止？')) return;
+  if (!confirm('停止会删除这台 pod（模型和 ComfyUI 环境都在网络卷里，不会丢），正在跑的任务会中断。确认停止？')) return;
   $('pod-stop').disabled = true;
   try {
     await api('/api/pod/stop', { method: 'POST' });

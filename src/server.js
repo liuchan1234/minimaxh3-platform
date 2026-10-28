@@ -133,7 +133,9 @@ const jobs = new JobManager({
   comfyFactory: (url) => new Comfy(url),
   config: {
     ...config,
-    podId: config.podId
+    podId: config.podId,
+    // pod.json wins over the env id: renting a fresh pod changes the id.
+    getPodId: currentPodId
   }
 });
 
@@ -586,11 +588,14 @@ app.get('/api/pod', requireAuth, async (req, res) => {
 app.post('/api/pod/start', requireAuth, async (req, res) => {
   if (config.comfyUrlOverride) return res.status(400).json({ error: '外部模式不支持启动 pod' });
   try {
-    const podId = await runpod.ensureRunning(await currentPodId());
+    const podId = await runpod.ensureRunning(await currentPodId(), { manual: true });
     const saved = await store.readJson('pod.json', {});
     if (saved.podId !== podId) await store.writeJson('pod.json', { podId, startedAt: Date.now(), updatedAt: Date.now() });
     res.json({ ok: true, podId });
   } catch (err) {
+    if (RunPod.isCapacityError(err)) {
+      return res.status(503).json({ error: '当前数据中心没有空闲的 4090 可租，稍后再点一次启动（本次未产生 GPU 费用）' });
+    }
     res.status(502).json({ error: err.message });
   }
 });
@@ -600,8 +605,10 @@ app.post('/api/pod/stop', requireAuth, async (req, res) => {
   try {
     const podId = await currentPodId();
     if (!podId) return res.status(400).json({ error: '还没有 pod' });
-    await runpod.stop(podId);
-    res.json({ ok: true, podId });
+    // Release the pod instead of leaving it bound to a host that may never free up.
+    await runpod.terminate(podId);
+    await store.writeJson('pod.json', { podId: '', stoppedAt: Date.now(), updatedAt: Date.now() });
+    res.json({ ok: true, podId, released: true });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }

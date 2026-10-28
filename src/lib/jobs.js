@@ -231,8 +231,8 @@ export class JobManager {
       return { comfy: this.comfyFactory(this.config.comfyUrlOverride), podId: this.config.podId };
     }
     if (!this.runpod) throw new Error('未配置 RunPod 控制面，也没有 COMFY_URL');
-    let podId = this.config.podId;
-    if (!podId) podId = await this.runpod.ensureRunning(null);
+    // The id can change when the platform rents a fresh pod, so read it live.
+    let podId = await (this.config.getPodId?.() ?? this.config.podId);
     podId = await this.runpod.ensureRunning(podId);
     return { comfy: this.comfyFactory(`https://${podId}-8188.proxy.runpod.net`), podId };
   }
