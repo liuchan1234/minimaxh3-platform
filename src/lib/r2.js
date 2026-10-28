@@ -49,8 +49,29 @@ export class R2 {
     return signed.url;
   }
 
+  /**
+   * aws4fetch only retries 5xx/429 responses; a transient DNS/connect failure
+   * rejects before it sees a response. Retry those here — every attempt signs a
+   * fresh request, so a retry after a minute still carries a valid signature.
+   */
+  async send(url, init, retries = 2) {
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      try {
+        return await this.client.fetch(url, init);
+      } catch (err) {
+        lastError = err;
+        const transient = err.name === 'TimeoutError' || err.name === 'TypeError' ||
+          /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|socket/i.test(err.message);
+        if (attempt === retries || !transient) throw err;
+        await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+      }
+    }
+    throw lastError;
+  }
+
   async put(key, body, contentType) {
-    const res = await this.client.fetch(this.objectUrl(key), {
+    const res = await this.send(this.objectUrl(key), {
       method: 'PUT',
       headers: { 'content-type': contentType },
       body,
@@ -60,7 +81,7 @@ export class R2 {
   }
 
   async get(key) {
-    const res = await this.client.fetch(this.objectUrl(key), {
+    const res = await this.send(this.objectUrl(key), {
       method: 'GET',
       signal: AbortSignal.timeout(300_000)
     });
@@ -70,7 +91,7 @@ export class R2 {
 
   /** First bytes of an object, used for the magic-byte check after a direct upload. */
   async head16(key) {
-    const res = await this.client.fetch(this.objectUrl(key), {
+    const res = await this.send(this.objectUrl(key), {
       method: 'GET',
       headers: { range: 'bytes=0-15' },
       signal: AbortSignal.timeout(30_000)
@@ -80,7 +101,7 @@ export class R2 {
   }
 
   async head(key) {
-    const res = await this.client.fetch(this.objectUrl(key), {
+    const res = await this.send(this.objectUrl(key), {
       method: 'HEAD',
       signal: AbortSignal.timeout(30_000)
     });
@@ -92,7 +113,7 @@ export class R2 {
   }
 
   async delete(key) {
-    const res = await this.client.fetch(this.objectUrl(key), {
+    const res = await this.send(this.objectUrl(key), {
       method: 'DELETE',
       signal: AbortSignal.timeout(30_000)
     });
