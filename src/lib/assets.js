@@ -28,6 +28,7 @@ export class Assets {
     this.maxBytes = maxBytes;
     this.items = [];
     this.folderEntries = [];
+    this.settings = { resultFolder: '' };
   }
 
   get enabled() {
@@ -40,6 +41,10 @@ export class Assets {
     this.folderEntries = Array.isArray(data.folders)
       ? data.folders.filter((entry) => entry && typeof entry.path === 'string')
       : [];
+    const settings = await this.store.readJson('settings.json', {});
+    this.settings = {
+      resultFolder: typeof settings?.resultFolder === 'string' ? settings.resultFolder : ''
+    };
 
     let changed = false;
     for (const item of this.items) {
@@ -57,6 +62,18 @@ export class Assets {
       assets: this.items,
       folders: this.folderEntries
     });
+  }
+
+  /** R2 folder that finished clips are archived into ('' = results root). */
+  get resultFolder() {
+    return this.settings.resultFolder;
+  }
+
+  async setResultFolder(raw) {
+    const folder = normalizeFolder(raw);
+    this.settings = { ...this.settings, resultFolder: folder };
+    await this.store.writeJson('settings.json', this.settings);
+    return folder;
   }
 
   get(id) {
@@ -437,11 +454,16 @@ export class Assets {
     return this.r2.get(key);
   }
 
-  /** Persist a finished clip in R2 and surface it in the library. */
-  async saveResult({ jobId, buffer, filename }) {
+  /**
+   * Persist a finished clip in R2 and surface it in the library. `folder`
+   * defaults to the configured result folder; pass it explicitly to override
+   * (an empty string means the results root).
+   */
+  async saveResult({ jobId, buffer, filename, folder }) {
     if (!this.enabled) return null;
+    const target = normalizeFolder(folder === undefined ? this.resultFolder : folder);
     const id = crypto.randomUUID();
-    const key = resultKey('', jobId);
+    const key = resultKey(target, jobId);
     await this.r2.put(key, buffer, 'video/mp4');
     const item = {
       id,
@@ -450,11 +472,12 @@ export class Assets {
       size: buffer.length,
       contentType: 'video/mp4',
       key,
-      folder: '',
+      folder: target,
       source: 'result',
       jobId,
       createdAt: Date.now()
     };
+    this.registerChain(target);
     this.items.unshift(item);
     await this.persist();
     return { id, key };

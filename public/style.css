@@ -550,6 +550,12 @@ button.ghost.active { border-color: var(--accent); color: var(--accent); backgro
 .pick-actions { align-items: center; }
 .pick-actions #pick-count { margin-right: auto; }
 
+.modal-box.settings-box { width: min(540px, 100%); }
+.settings-box .field input { width: 100%; }
+#settings-preview { margin: 2px 0 8px; }
+#settings-hint { margin: 2px 0 0; }
+#settings-hint:empty { display: none; }
+
 /* ---------------------------------------------------------------- params */
 
 .param-grid {

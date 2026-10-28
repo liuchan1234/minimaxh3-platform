@@ -51,7 +51,7 @@ const state = {
   jobSig: '',
   podSig: '',
   timer: null,
-  config: { r2: false, maxUploadMb: 100 },
+  config: { r2: false, resultFolder: '', maxUploadMb: 100 },
   direct: true,
   library: [],
   folders: [],
@@ -359,11 +359,16 @@ function fillSelect(id, options, preferred) {
 async function loadConfig() {
   try {
     const cfg = await api('/api/config');
-    state.config = { r2: Boolean(cfg.r2), maxUploadMb: cfg.maxUploadMb ?? 100 };
+    state.config = {
+      r2: Boolean(cfg.r2),
+      resultFolder: typeof cfg.resultFolder === 'string' ? cfg.resultFolder : '',
+      maxUploadMb: cfg.maxUploadMb ?? 100
+    };
   } catch {
-    state.config = { r2: false, maxUploadMb: 100 };
+    state.config = { r2: false, resultFolder: '', maxUploadMb: 100 };
   }
   $('open-library').classList.toggle('hidden', !state.config.r2);
+  $('settings').classList.toggle('hidden', !state.config.r2);
   $('storage-hint').textContent = state.config.r2
     ? '素材存在 Cloudflare R2，直传不经过服务器'
     : '素材暂存在服务器（未配置 R2）';
@@ -469,6 +474,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
   if (!$('view-dialog').classList.contains('hidden')) closeViewer();
   else if (state.pickOpen) closeLibraryPicker();
+  else if (!$('settings-dialog').classList.contains('hidden')) closeSettings();
 });
 
 $('image-grid').addEventListener('click', (event) => {
@@ -736,6 +742,70 @@ $('pick-confirm').addEventListener('click', () => {
   state.video = chosen.video[0] ?? (state.video && !state.video.assetId ? state.video : null);
   closeLibraryPicker();
   renderMedia();
+});
+
+// ------------------------------------------------------------------ settings
+
+function cleanFolderInput(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+function updateSettingsPreview() {
+  const folder = cleanFolderInput($('settings-result-folder').value);
+  $('settings-preview').textContent = `成片会存到：results/${folder ? `${folder}/` : ''}<任务ID>.mp4`;
+}
+
+async function openSettings() {
+  if (!state.config.r2) return;
+  $('settings-result-folder').value = state.config.resultFolder ?? '';
+  $('settings-hint').textContent = '';
+  updateSettingsPreview();
+  $('settings-dialog').classList.remove('hidden');
+  $('settings-result-folder').focus();
+  try {
+    // Results are library items too, so this also lists folders used before.
+    const data = await api('/api/assets?limit=1');
+    const paths = new Set((data.folders ?? []).map((entry) => entry.path));
+    if (state.config.resultFolder) paths.add(state.config.resultFolder);
+    $('settings-folder-options').innerHTML = [...paths]
+      .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+      .map((path) => `<option value="${escapeHtml(path)}"></option>`)
+      .join('');
+  } catch { /* suggestions are optional */ }
+}
+
+function closeSettings() {
+  $('settings-dialog').classList.add('hidden');
+  $('settings-hint').textContent = '';
+}
+
+$('settings').addEventListener('click', openSettings);
+$('settings-close').addEventListener('click', closeSettings);
+$('settings-cancel').addEventListener('click', closeSettings);
+$('settings-dialog').addEventListener('click', (event) => {
+  if (event.target.id === 'settings-dialog') closeSettings();
+});
+$('settings-result-folder').addEventListener('input', updateSettingsPreview);
+
+$('settings-save').addEventListener('click', async () => {
+  const button = $('settings-save');
+  button.disabled = true;
+  $('settings-hint').textContent = '';
+  try {
+    const data = await api('/api/settings', {
+      method: 'POST',
+      body: { resultFolder: cleanFolderInput($('settings-result-folder').value) }
+    });
+    state.config.resultFolder = data.resultFolder ?? '';
+    closeSettings();
+  } catch (err) {
+    $('settings-hint').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
 });
 
 $('image-input').addEventListener('change', (event) => {

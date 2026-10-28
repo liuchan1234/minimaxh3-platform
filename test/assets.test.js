@@ -217,3 +217,46 @@ test('result clips can be categorised and report their new key', async () => {
   assert.ok(!r2.objects.has('results/job-1.mp4'));
   assert.ok(r2.objects.has('results/成片/广告/job-1.mp4'));
 });
+
+test('finished clips follow the configured result folder', async () => {
+  const { assets, r2 } = await setup();
+  assert.equal(assets.resultFolder, '');
+  assert.equal(await assets.setResultFolder(' 成片 / 十月 '), '成片/十月');
+  assert.equal(assets.resultFolder, '成片/十月');
+
+  const saved = await assets.saveResult({ jobId: 'job-2', buffer: MP4, filename: 'out.mp4' });
+  assert.equal(assets.get(saved.id).key, 'results/成片/十月/job-2.mp4');
+  assert.equal(assets.get(saved.id).folder, '成片/十月');
+  assert.ok(r2.objects.has('results/成片/十月/job-2.mp4'));
+  assert.ok(assets.listFolders().some((entry) => entry.path === '成片/十月'));
+});
+
+test('an explicit folder overrides the setting; bad paths are rejected', async () => {
+  const { assets } = await setup();
+  await assets.setResultFolder('成片');
+
+  const saved = await assets.saveResult({ jobId: 'job-3', buffer: MP4, filename: 'out.mp4', folder: '' });
+  assert.equal(assets.get(saved.id).key, 'results/job-3.mp4');
+
+  await assert.rejects(assets.setResultFolder('a/../b'), /不合法/);
+  await assert.rejects(assets.setResultFolder('1/2/3/4/5'), /最多 4 级/);
+  assert.equal(assets.resultFolder, '成片');
+});
+
+test('the result folder setting survives a restart', async () => {
+  const files = new Map();
+  const store = {
+    readJson: async (name, fallback) => files.get(name) ?? fallback,
+    writeJson: async (name, value) => { files.set(name, value); }
+  };
+  const r2 = new FakeR2();
+  const first = new Assets({ store, r2 });
+  await first.init();
+  await first.setResultFolder('项目/第一集');
+  await first.saveResult({ jobId: 'job-4', buffer: MP4, filename: 'out.mp4' });
+
+  const second = new Assets({ store, r2 });
+  await second.init();
+  assert.equal(second.resultFolder, '项目/第一集');
+  assert.equal(second.items[0].folder, '项目/第一集');
+});

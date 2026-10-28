@@ -318,6 +318,7 @@ app.get('/api/uploads/:file', requireAuth, async (req, res) => {
 app.get('/api/config', requireAuth, (req, res) => {
   res.json({
     r2: assets.enabled,
+    resultFolder: assets.resultFolder,
     maxUploadMb: Math.round(config.maxUploadBytes / 1024 / 1024),
     limits: LIMITS,
     drama: {
@@ -331,6 +332,23 @@ app.get('/api/config', requireAuth, (req, res) => {
       characterImagesPerShot: config.drama.characterImagesPerShot
     }
   });
+});
+
+// ---------------------------------------------------------------- settings
+
+app.get('/api/settings', requireAuth, (req, res) => {
+  res.json({ r2: assets.enabled, resultFolder: assets.resultFolder });
+});
+
+app.post('/api/settings', requireAuth, async (req, res, next) => {
+  try {
+    if (!assets.enabled) return res.status(400).json({ error: '没有配置 R2，成片只保存在服务器' });
+    const folder = await assets.setResultFolder(req.body?.resultFolder);
+    console.log(`[settings] 成片保存目录 -> results/${folder ? `${folder}/` : ''}`);
+    res.json({ resultFolder: folder });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/assets/presign', requireAuth, (req, res, next) => {

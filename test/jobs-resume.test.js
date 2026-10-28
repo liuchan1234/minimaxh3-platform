@@ -67,6 +67,20 @@ async function setup({ jobs, comfy = makeComfy(), runpod = null, cfg = config })
   return { dir, store, manager, comfy };
 }
 
+// The manager's background pump can still be writing when a test ends; on
+// Windows that surfaces as EBUSY on rmdir, so retry briefly.
+async function cleanup(dir) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsp.rm(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (attempt >= 20) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
 async function waitFor(fn, timeout = 4000) {
   const start = Date.now();
   while (Date.now() - start < timeout) {
@@ -92,7 +106,7 @@ test('重启后已提交的任务从 ComfyUI 历史里续跑完成', async () =>
   assert.equal(job.result.filename, 'H3_b88842b4__00001-audio.mp4');
   assert.equal(job.result.size, 'mp4-bytes'.length);
   assert.equal(await fsp.readFile(store.path('results', `${JOB_ID}.mp4`), 'utf8'), 'mp4-bytes');
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('没开始过的排队任务保持排队，不会被标成续跑', async () => {
@@ -103,7 +117,7 @@ test('没开始过的排队任务保持排队，不会被标成续跑', async ()
   const job = manager.get(JOB_ID);
   assert.equal(job.status, 'queued');
   assert.equal(job.resume, undefined);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('pod 已停止时不续跑、也不会偷偷再租一台', async () => {
@@ -135,7 +149,7 @@ test('pod 已停止时不续跑、也不会偷偷再租一台', async () => {
   assert.match(job.error, /GPU 已停止/);
   assert.equal(calls.getPod, 1);
   assert.equal(calls.ensureRunning, 0);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('comfyPromptId 丢失时按输出前缀从历史里找回任务', async () => {
@@ -164,7 +178,7 @@ test('comfyPromptId 丢失时按输出前缀从历史里找回任务', async () 
   assert.equal(job.status, 'done');
   assert.equal(job.comfyPromptId, 'found-by-prefix');
   assert.equal(job.result.filename, 'H3_b88842b4__00001-audio.mp4');
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('prompt 还在队列里时不会被误判成丢失', async () => {
@@ -175,7 +189,7 @@ test('prompt 还在队列里时不会被误判成丢失', async () => {
   const { dir, manager } = await setup({ jobs: [], comfy });
   const output = await manager.pollGeneration(comfy, 'prompt-1', Date.now() + 150, () => false, { detectMissing: true });
   assert.equal(output, null);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('队列和历史里都没有该 prompt 时提前结束等待', async () => {
@@ -188,7 +202,7 @@ test('队列和历史里都没有该 prompt 时提前结束等待', async () => 
     () => manager.pollGeneration(comfy, 'prompt-1', Date.now() + 5000, () => false, { detectMissing: true }),
     (err) => err.missingPrompt === true
   );
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('历史中断的任务开机时再查一次，能找回就改成完成', async () => {
@@ -206,7 +220,7 @@ test('历史中断的任务开机时再查一次，能找回就改成完成', as
   assert.equal(job.error, null);
   assert.equal(job.recoverAttempted, true);
   assert.equal(await fsp.readFile(store.path('results', `${JOB_ID}.mp4`), 'utf8'), 'mp4-bytes');
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('补查过的中断任务不会每次开机都重试', async () => {
@@ -234,7 +248,7 @@ test('补查过的中断任务不会每次开机都重试', async () => {
   const job = manager.get(JOB_ID);
   assert.equal(job.status, 'interrupted');
   assert.equal(calls, 0);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
 
 test('太久以前的中断任务不再补查', async () => {
@@ -254,5 +268,5 @@ test('太久以前的中断任务不再补查', async () => {
 
   assert.equal(manager.get(JOB_ID).status, 'interrupted');
   assert.equal(calls, 0);
-  await fsp.rm(dir, { recursive: true, force: true });
+  await cleanup(dir);
 });
