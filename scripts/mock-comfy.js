@@ -8,15 +8,37 @@
 // real graph checks live in test/workflow.test.js.
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const PORT = Number(process.env.MOCK_COMFY_PORT ?? 8188);
 const DELAY_MS = Number(process.env.MOCK_COMFY_DELAY_MS ?? 1500);
+const FFMPEG_BIN = process.env.FFMPEG_BIN ?? 'ffmpeg';
 
 const submissions = new Map();
 const uploads = new Map();
 
-const fakeVideo = (() => {
+// A real h264/aac clip lets the drama pipeline exercise ffprobe and concat.
+// Without ffmpeg, fall back to the synthetic bytes the single-shot smoke needs.
+function makeFakeVideo() {
+  const out = path.join(os.tmpdir(), `mock-h3-${process.pid}.mp4`);
+  const result = spawnSync(FFMPEG_BIN, [
+    '-v', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=24:duration=2.2',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2.2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+    '-c:a', 'aac', '-shortest', '-movflags', '+faststart', out
+  ], { stdio: 'ignore' });
+  if (result.status === 0) {
+    const bytes = fs.readFileSync(out);
+    fs.rmSync(out, { force: true });
+    console.log(`[mock] serving a real ${bytes.length}-byte h264/aac clip`);
+    return bytes;
+  }
+  console.warn('[mock] ffmpeg unavailable; /view serves synthetic mp4 bytes');
   const head = Buffer.alloc(32);
   head.writeUInt32BE(24, 0);
   head.write('ftypisom', 4, 'latin1');
@@ -25,7 +47,9 @@ const fakeVideo = (() => {
   const body = Buffer.alloc(4096);
   for (let i = 0; i < body.length; i += 1) body[i] = (i * 7) % 256;
   return Buffer.concat([head, body]);
-})();
+}
+
+const fakeVideo = makeFakeVideo();
 
 const json = (res, status, body) => {
   const data = JSON.stringify(body);

@@ -3,6 +3,11 @@ FROM node:22-slim
 ENV NODE_ENV=production
 WORKDIR /app
 
+# ffmpeg + ffprobe are required for drama assembly; single-shot jobs do not need them.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg \
+  && rm -rf /var/lib/apt/lists/*
+
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 

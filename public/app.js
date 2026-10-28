@@ -1,3 +1,6 @@
+import { initDrama, refreshDrama, setDramaVisible } from './drama.js';
+import { api, escapeHtml, fmtTime } from './lib.js';
+
 const $ = (id) => document.getElementById(id);
 
 const SKELETON = `subject_definitions:
@@ -55,35 +58,11 @@ const state = {
   libraryKind: 'image',
   libraryFolder: '',
   moveAssetId: null,
-  librarySig: ''
+  librarySig: '',
+  view: 'single'
 };
 
 // ------------------------------------------------------------------ utils
-
-function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[ch]));
-}
-
-async function api(path, options = {}) {
-  const { allow401 = false, ...rest } = options;
-  const init = { ...rest, headers: { ...(rest.headers || {}) } };
-  if (init.body !== undefined && !(init.body instanceof FormData)) {
-    init.headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(init.body);
-  }
-  const res = await fetch(path, init);
-  if (res.status === 401 && !allow401) {
-    showLogin();
-    throw new Error('登录已过期，请重新输入密码');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
-  return data;
-}
-
-const fmtTime = (ts) => (ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }) : '');
 
 function setBusy(busy, hint = '') {
   state.busy = busy;
@@ -101,10 +80,27 @@ function showError(target, message) {
 function showLogin() {
   clearInterval(state.timer);
   state.timer = null;
+  setDramaVisible(false);
   $('app').classList.add('hidden');
   $('login').classList.remove('hidden');
   $('password').focus();
 }
+
+window.addEventListener('app:unauthorized', () => showLogin());
+
+function showView(view) {
+  const drama = view === 'drama';
+  state.view = drama ? 'drama' : 'single';
+  $('view-single').classList.toggle('hidden', drama);
+  $('view-drama').classList.toggle('hidden', !drama);
+  $('tab-single').classList.toggle('active', !drama);
+  $('tab-drama').classList.toggle('active', drama);
+  setDramaVisible(drama);
+  try { localStorage.setItem('h3-view', state.view); } catch { /* private mode */ }
+}
+
+$('tab-single').addEventListener('click', () => showView('single'));
+$('tab-drama').addEventListener('click', () => showView('drama'));
 
 async function showApp() {
   $('login').classList.add('hidden');
@@ -112,6 +108,10 @@ async function showApp() {
   await Promise.all([loadConfig(), loadOptions()]);
   await refresh();
   if (state.config.r2) await loadLibrary();
+  await initDrama();
+  let saved = 'single';
+  try { saved = localStorage.getItem('h3-view') === 'drama' ? 'drama' : 'single'; } catch { /* private mode */ }
+  showView(saved);
   clearInterval(state.timer);
   state.timer = setInterval(refresh, 5000);
 }
@@ -736,11 +736,13 @@ async function refresh() {
     ]);
     renderPod(pod);
     const list = jobsData.jobs ?? [];
-    renderJobs(list);
+    // Drama jobs get their own progress UI; keep them out of the single-shot list.
+    renderJobs(list.filter((job) => job.kind !== 'drama'));
     $('queue').textContent = jobsData.depth ? `队列 ${jobsData.depth}` : '';
 
     const fresh = list.find((job) => job.result?.assetId && !state.library.some((a) => a.id === job.result.assetId));
     if (fresh && state.config.r2) await loadLibrary();
+    if (state.view === 'drama') refreshDrama().catch(() => {});
   } catch (err) {
     $('pod-dot').className = 'dot error';
     $('pod-status').textContent = err.message;

@@ -11,6 +11,9 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "mock": "node scripts/mock-comfy.js",
+    "mock-llm": "node scripts/mock-llm.js",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:drama": "node scripts/drama-smoke.mjs",
     "test": "node --test"
   },
   "dependencies": {

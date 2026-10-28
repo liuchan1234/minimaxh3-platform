@@ -18,8 +18,22 @@
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
 | 恢复 | pod 停着会自动唤醒；pod 被删会按 payload 重建（每小时最多 2 次） |
+| 短剧 | 故事原文 → DeepSeek 拆 6–10 镜 → 人工编辑确认 → 逐镜生成 → ffmpeg 拼成一集 ≤60 秒；角色定妆图跨镜复用 |
 
 分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–15 秒，步数夹在 4–40。
+
+## 短剧自动化
+
+1. 「短剧」页签 → 角色库添加角色：名字、外形描述、声音特点、1–3 张定妆图（存 `/data/characters/`，不进清理队列）。
+2. 粘贴故事原文、勾选本集角色、选画幅（默认 9:16）→「生成分镜」。服务端调用 DeepSeek 的 JSON 模式，**同步**返回可编辑镜头表；输出会经过时长夹取、角色名匹配和总时长压缩，模型乱写不会直接进生产。
+3. 逐镜改画面描述 / 时长 / 角色 / 台词 / 环境声 / 种子，可增删排序。总时长超上限会标红，保存时服务端再校验一次。
+4. 「开始生成」：整集作为一个任务进入现有单并发队列（会挡住同时提交的单镜任务），逐镜生成并落盘，页面显示 `n/m` 进度与费用估算。
+5. 全部镜头完成后自动 ffmpeg 拼接：先尝试 `-c copy`，探测到编码/分辨率/帧率不一致就自动归一化重编；失败保留全部镜头，可「重新合成」。
+6. 失败、取消或服务重启后项目进入 `paused`/`failed`/`canceled`，点「继续」从未完成的镜头续跑，已完成的不会重生成。
+
+依赖：Docker 镜像里已装 `ffmpeg`/`ffprobe`；自动拆镜需要 `DEEPSEEK_API_KEY`。没有 key 时手工分镜接口仍可用，但网页上的「生成分镜」按钮会禁用。
+
+**注意**：角色图在开始生成时快照进项目，生成过程中改角色库不会影响已入队项目；被项目引用的角色不能删除（返回 409）。
 
 ## 本地跑（不需要 GPU）
 
@@ -27,19 +41,26 @@
 cd platform
 npm install
 
-# 终端 1：假 ComfyUI（接受上传、返回假 mp4）
+# 终端 1：假 ComfyUI（接受上传、返回 mp4；装了 ffmpeg 时返回真实 h264/aac 片段）
 npm run mock
 
-# 终端 2：平台，外部模式
+# 终端 2：假 DeepSeek（固定返回两镜分镜）
+npm run mock-llm
+
+# 终端 3：平台，外部模式
 APP_PASSWORD=test1234 SESSION_SECRET=devsecret \
 COMFY_URL=http://127.0.0.1:8188 DATA_DIR=./.tmp-data PORT=3100 \
+DEEPSEEK_API_KEY=dummy DEEPSEEK_BASE_URL=http://127.0.0.1:8199 \
 npm start
 
-# 终端 3：端到端冒烟
+# 终端 4：单镜 + 短剧端到端冒烟
 BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/smoke.mjs
+BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/drama-smoke.mjs
 ```
 
-打开 <http://127.0.0.1:3100>，输入 `test1234`。冒烟脚本会走完登录 → 上传 → 提交 → 等完成 → 下载，并校验成片是 mp4。
+打开 <http://127.0.0.1:3100>，输入 `test1234`。单镜冒烟走完登录 → 上传 → 提交 → 等完成 → 下载；短剧冒烟再走角色创建/定妆图 → DeepSeek 拆镜 → 编辑镜头 → 入队生成 → 合成 → ffmpeg 校验。
+
+本地跑短剧全链路需要 `ffmpeg` 和 `ffprobe` 在 PATH 里（或设置 `FFMPEG_BIN`/`FFPROBE_BIN`）。没有 ffmpeg 时短剧冒烟会自动跳过生成部分，仍检查角色、拆镜和编辑接口。
 
 单测：
 
@@ -68,6 +89,7 @@ npm test
    MAX_UPLOAD_MB=100
    POD_WAKE_TIMEOUT_MS=1200000
    POD_HOURLY_USD=0.89
+   DEEPSEEK_API_KEY=你的 DeepSeek key
    ```
 
    ```bash
@@ -84,6 +106,8 @@ npm test
    首次冷启动 4–5 分钟，状态变「GPU 运行中」后提一条 2 秒任务试水。
 
 区域建议 Singapore（Railway *Settings → Region*）。控制在网页上实时看，真机生成在 RunPod 上跑，区域只影响页面响应速度。
+
+部署后切到「短剧」页签，右上角不应出现「未配置 DeepSeek / ffmpeg 不可用」提示；先建一个角色、跑一条 2 镜小样，确认每镜都有声音、成片能连续播放，再跑完整单集。
 
 ### 只想连一台已经在跑的 GPU
 
@@ -120,6 +144,22 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `R2_BUCKET` | 否 | — | 存储桶名称 |
 | `R2_ENDPOINT` | 否 | 自动 | 欧盟/自定义 endpoint，一般不用填 |
 | `R2_PREFIX` | 否 | 空 | 共用别的桶时的 key 前缀，例如 `xh_test`；空 = 直接写桶根 |
+| `DEEPSEEK_API_KEY` | 短剧拆镜必填 | — | 只存服务端；没有它「生成分镜」返回 503 |
+| `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | 兼容网关或本地 mock |
+| `DEEPSEEK_MODEL` | 否 | `deepseek-chat` | 需要支持 JSON mode |
+| `DEEPSEEK_TIMEOUT_MS` | 否 | `90000` | 单次补全超时 |
+| `DRAMA_MAX_SHOTS` | 否 | `10` | 单集镜头上限 |
+| `DRAMA_MAX_PROJECT_SECONDS` | 否 | `60` | 单集成片总时长上限 |
+| `DRAMA_MAX_CHARACTERS` | 否 | `6` | 单个项目可选角色上限 |
+| `DRAMA_SHOT_MAX_RUNTIME_MS` | 否 | `1200000` | 单镜生成超时 |
+| `DRAMA_PROJECT_MAX_RUNTIME_MS` | 否 | `10800000` | 整集生成超时 |
+| `DRAMA_FFMPEG_TIMEOUT_MS` | 否 | `600000` | 一次拼接/归一化超时 |
+| `DRAMA_FFMPEG_CONCAT_MODE` | 否 | `auto` | `auto` / `copy` / `reencode` |
+| `FFMPEG_BIN` | 否 | `ffmpeg` | 二进制路径 |
+| `FFPROBE_BIN` | 否 | `ffprobe` | 二进制路径 |
+| `CHARACTER_IMAGES_MAX` | 否 | `3` | 每个角色最多定妆图 |
+| `CHARACTER_IMAGES_PER_SHOT` | 否 | `2` | 每镜每角色最多参考图 |
+| `MAX_STORY_CHARS` | 否 | `12000` | 故事原文长度上限 |
 
 四个 R2 变量缺任何一个都会退回本地卷存储，素材库面板自动隐藏。
 
@@ -191,7 +231,7 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | POST | `/api/pod/stop` | 停止计费 |
 | GET | `/api/options` | 画幅/采样器/调度器选项（优先从 pod 的 `/object_info` 拉） |
 | GET | `/api/prompt-template` | 模板里的示例提示词 |
-| GET | `/api/config` | `{r2, maxUploadMb, limits}`，前端据此决定走直传还是中转 |
+| GET | `/api/config` | `{r2, maxUploadMb, limits, drama}`，前端据此决定走直传还是中转、短剧按钮是否可用 |
 | POST | `/api/assets/presign` | `{name, kind, size, folder?}` → `{assetId, key, folder, uploadUrl, headers}` |
 | POST | `/api/assets/commit` | `{assetId, kind, ext, name, folder?}` → 素材元数据 + 1 小时签名地址 |
 | POST | `/api/assets/upload` | multipart `kind` + `folder?` + `file` → 服务端直接写 R2（直传失败时的退路） |
@@ -210,8 +250,29 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | POST | `/api/jobs/:id/cancel` | 取消排队中或生成中的任务 |
 | GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
 | GET | `/api/jobs/:id/result` | 成片（附件下载） |
+| GET | `/api/characters` | 角色库列表 |
+| POST | `/api/characters` | `{name, description, voice}` |
+| PATCH | `/api/characters/:id` | 改资料 |
+| DELETE | `/api/characters/:id` | 被项目引用时返回 409 |
+| POST | `/api/characters/:id/images` | multipart `files`（1–3）或 `{uploadId}` / `{assetId}` |
+| DELETE | `/api/characters/:id/images/:imageId` | 删图与文件 |
+| GET | `/api/characters/:id/images/:file` | 定妆图预览（需登录） |
+| GET | `/api/drama/projects` | 项目摘要列表 |
+| POST | `/api/drama/projects` | `{story, characterIds, params?, storyboard?}`；不带 `storyboard` 时同步调 DeepSeek |
+| GET | `/api/drama/projects/:id` | 完整项目、镜头、进度、估算 |
+| PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头（仅 draft/paused/failed/canceled） |
+| POST | `/api/drama/projects/:id/reanalyze` | 用已存原文重新拆镜（仅 draft） |
+| POST | `/api/drama/projects/:id/start` | 校验并入队 |
+| POST | `/api/drama/projects/:id/resume` | 从下一个未完成镜头续跑 |
+| POST | `/api/drama/projects/:id/cancel` | 取消任务，保留已完成镜头 |
+| POST | `/api/drama/projects/:id/assemble` | 镜头都完成时只重试合成 |
+| DELETE | `/api/drama/projects/:id` | 删除项目、镜头和成片 |
+| GET | `/api/drama/projects/:id/shots/:sid/stream` | 单镜播放 |
+| GET | `/api/drama/projects/:id/shots/:sid/download` | 单镜下载 |
+| GET | `/api/drama/projects/:id/final/stream` | 成片播放 |
+| GET | `/api/drama/projects/:id/final/download` | 成片下载 |
 
-任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`，进程重启时未完成的任务标 `interrupted`。
+任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`，进程重启时未完成的任务标 `interrupted`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。
 
 ## 代码结构
 
@@ -226,9 +287,16 @@ src/lib/assets.js    素材库元数据 + 文件夹/移动 + 提交后校验 + �
 src/lib/media.js     扩展名/文件头白名单（上传和素材库共用）
 src/lib/runpod.js    RunPod REST（查询/启停/重建/每小时 2 次上限）
 src/lib/store.js     原子 JSON 写、目录初始化
-public/              单页前端
+src/lib/characters.js  角色库 + 定妆图（卷内存储、文件头校验）
+src/lib/drama.js       短剧项目状态机、持久化、重启对账、校验、估算
+src/lib/drama-runner.js 逐镜生成、取消、失败重试、ffmpeg 合成
+src/lib/drama-schema.js 分镜 JSON 解析、夹取、镜头编辑校验（纯函数）
+src/lib/drama-refs.js  参考图分配、<Picture N> 提示词组装（纯函数）
+src/lib/llm.js         DeepSeek JSON mode 客户端
+src/lib/ffmpeg.js      ffprobe 探测、concat-copy、归一化重编（spawn、无 shell）
+public/              单页前端（lib.js 共用工具，drama.js 短剧页签）
 workflows/           api-base.json（已验证的 26 节点 API 图）、pod 创建 payload
-scripts/             mock-comfy.js、smoke.mjs
+scripts/             mock-comfy.js、mock-llm.js、smoke.mjs、drama-smoke.mjs
 test/                node:test 单测
 ```
 
@@ -252,3 +320,9 @@ test/                node:test 单测
 **成片下载 404** — 结果文件只保留 7 天，上传素材保留 24 小时。
 
 **重启后任务全变「已中断」** — 单进程单队列，重启就会丢正在跑的那条；ComfyUI 那边的任务可能仍在跑，重新提交一次即可。
+
+**短剧页签「生成分镜」是灰的** — 没配 `DEEPSEEK_API_KEY`，或服务端启动日志提示 DeepSeek 未启用。配好变量重新部署即可。
+
+**项目点开始提示「服务器未安装 ffmpeg」** — 镜像不是最新版本。`Dockerfile` 已经 `apt-get install ffmpeg`，重新部署后 `/api/config` 的 `drama.ffmpeg` 应为 `true`。
+
+**合成失败但镜头都在** — 点「重新合成」，会先尝试 `-c copy`，不行再逐镜归一化重编；镜头文件不会被删除。

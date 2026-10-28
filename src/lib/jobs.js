@@ -7,13 +7,14 @@ const TERMINAL = new Set(['done', 'failed', 'canceled', 'interrupted']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class JobManager {
-  constructor({ store, runpod, comfyFactory, template, config, assets = null }) {
+  constructor({ store, runpod, comfyFactory, template, config, assets = null, dramaRunner = null }) {
     this.store = store;
     this.runpod = runpod;
     this.comfyFactory = comfyFactory;
     this.template = template;
     this.config = config;
     this.assets = assets;
+    this.dramaRunner = dramaRunner;
     this.jobs = [];
     this.active = null;
     this.persistChain = Promise.resolve();
@@ -63,6 +64,10 @@ export class JobManager {
   publicView(job) {
     return {
       id: job.id,
+      kind: job.kind ?? 'single',
+      projectId: job.projectId ?? null,
+      title: job.title ?? null,
+      progress: job.progress ?? null,
       status: job.status,
       error: job.error ?? null,
       createdAt: job.createdAt,
@@ -123,6 +128,7 @@ export class JobManager {
     const now = Date.now();
     const job = {
       id: crypto.randomUUID(),
+      kind: 'single',
       createdAt: now,
       updatedAt: now,
       status: 'queued',
@@ -133,6 +139,35 @@ export class JobManager {
         audios: media.audios ?? [],
         video: (media.videos ?? [])[0] ?? null
       },
+      comfyPromptId: null,
+      result: null,
+      error: null
+    };
+    this.jobs.unshift(job);
+    await this.persist();
+    this.pump();
+    return job;
+  }
+
+  /** One queue slot for a whole episode. Prompt/media limits do not apply. */
+  async createDrama({ projectId, title, total, mode = 'full' }) {
+    if (this.queueDepth() >= this.config.maxQueue + 1) {
+      throw Object.assign(new Error('队列已满，等前面的任务跑完再提交'), { status: 429 });
+    }
+    const now = Date.now();
+    const job = {
+      id: crypto.randomUUID(),
+      kind: 'drama',
+      projectId,
+      title: String(title ?? '短剧'),
+      mode,
+      createdAt: now,
+      updatedAt: now,
+      status: 'queued',
+      prompt: String(title ?? '短剧'),
+      params: {},
+      media: { images: [], audios: [], video: null },
+      progress: { completed: 0, total: Number(total) || 0 },
       comfyPromptId: null,
       result: null,
       error: null
@@ -169,6 +204,10 @@ export class JobManager {
     this.active = next;
     this.runJob(next)
       .catch(async (err) => {
+        if (next.cancelRequested) {
+          await this.fail(next, '已取消', 'canceled');
+          return;
+        }
         console.error('[jobs] 未捕获错误', err);
         await this.fail(next, err.message ?? String(err));
       })
@@ -179,9 +218,9 @@ export class JobManager {
       });
   }
 
-  async fail(job, message) {
+  async fail(job, message, status = 'failed') {
     if (TERMINAL.has(job.status)) return;
-    job.status = 'failed';
+    job.status = status;
     job.error = String(message).slice(0, 1000);
     job.finishedAt = Date.now();
     await this.persist();
@@ -214,6 +253,14 @@ export class JobManager {
   }
 
   async runJob(job) {
+    if (job.kind === 'drama') {
+      if (!this.dramaRunner) throw new Error('短剧执行器未配置');
+      return this.dramaRunner.run(job, this);
+    }
+    return this.runClipJob(job);
+  }
+
+  async runClipJob(job) {
     const deadline = Date.now() + this.config.jobMaxRuntimeMs + this.config.podWakeTimeoutMs;
     await this.touch(job, { status: 'waking', startedAt: Date.now() });
 
@@ -230,52 +277,32 @@ export class JobManager {
     const uploaded = { images: [], audios: [], video: null };
     const prefix = job.id.slice(0, 8);
 
-    const push = async (entry, index, kind) => {
-      const source = entry.key ?? entry.storedName;
-      const ext = path.extname(source).toLowerCase() || '.bin';
-      const name = `h3_${prefix}_${kind}${index}${ext}`;
-      if (entry.key) {
-        const buffer = await this.assets.buffer(entry.key);
-        const result = await comfy.uploadBlob(new Blob([buffer]), name);
-        return result.name;
-      }
-      const result = await comfy.upload(this.store.path('uploads', entry.storedName), name);
-      return result.name;
-    };
-
     for (const [i, entry] of job.media.images.entries()) {
-      uploaded.images.push(await push(entry, i, 'i'));
+      uploaded.images.push(await this.uploadEntry(comfy, entry, `h3_${prefix}_i${i}${this.entryExt(entry)}`));
     }
     for (const [i, entry] of job.media.audios.entries()) {
-      uploaded.audios.push(await push(entry, i, 'a'));
+      uploaded.audios.push(await this.uploadEntry(comfy, entry, `h3_${prefix}_a${i}${this.entryExt(entry)}`));
     }
-    if (job.media.video) uploaded.video = await push(job.media.video, 0, 'v');
+    if (job.media.video) {
+      uploaded.video = await this.uploadEntry(comfy, job.media.video, `h3_${prefix}_v0${this.entryExt(job.media.video)}`);
+    }
 
-    if (job.cancelRequested) return this.fail(job, '已取消');
+    if (job.cancelRequested) return this.fail(job, '已取消', 'canceled');
 
-    const built = buildPrompt(this.template, {
+    const generated = await this.generateClip({
+      comfy,
+      jobId: job.id,
       prompt: job.prompt,
       images: uploaded.images,
       audios: uploaded.audios,
       video: uploaded.video,
       params: job.params,
-      jobId: job.id
+      deadline,
+      shouldCancel: () => job.cancelRequested,
+      onStatus: (status, patch = {}) => this.touch(job, { status, ...patch })
     });
-    job.params = built.params;
-
-    await this.touch(job, { status: 'submitting' });
-    const promptId = await comfy.submit(built.prompt);
-    await this.touch(job, { status: 'generating', comfyPromptId: promptId });
-
-    const output = await this.pollGeneration(comfy, promptId, job, deadline);
-    if (!output) {
-      if (job.cancelRequested) return this.fail(job, '已取消');
-      return this.fail(job, '生成超时，请检查 ComfyUI 队列');
-    }
-
-    await this.touch(job, { status: 'downloading' });
-    const res = await comfy.download(output);
-    const buffer = Buffer.from(await res.arrayBuffer());
+    job.params = generated.params;
+    const { output, buffer } = generated;
     const storedName = `${job.id}.mp4`;
     await fsp.writeFile(this.store.path('results', storedName), buffer);
 
@@ -302,9 +329,62 @@ export class JobManager {
     console.log(`[jobs] 完成 ${job.id} -> ${output.filename} (${buffer.length} bytes)`);
   }
 
-  async pollGeneration(comfy, promptId, job, deadline) {
+  entryExt(entry) {
+    const source = entry?.filePath ?? entry?.key ?? entry?.storedName ?? '';
+    return path.extname(source).toLowerCase() || '.bin';
+  }
+
+  /** Resolve one media entry to a ComfyUI-visible filename. */
+  async uploadEntry(comfy, entry, name) {
+    if (entry?.filePath) {
+      const result = await comfy.upload(entry.filePath, name);
+      return result.name;
+    }
+    if (entry?.key) {
+      const buffer = await this.assets.buffer(entry.key);
+      const result = await comfy.uploadBlob(new Blob([buffer]), name);
+      return result.name;
+    }
+    const result = await comfy.upload(this.store.path('uploads', entry.storedName), name);
+    return result.name;
+  }
+
+  /**
+   * Submit one clip and wait for its bytes. Shared by single-shot jobs and the
+   * drama runner, so both paths use identical graph/polling/cancel behaviour.
+   */
+  async generateClip({
+    comfy,
+    jobId,
+    prompt,
+    images = [],
+    audios = [],
+    video = null,
+    params = {},
+    deadline,
+    shouldCancel = () => false,
+    onStatus = async () => {}
+  }) {
+    const built = buildPrompt(this.template, { prompt, images, audios, video, params, jobId });
+    await onStatus('submitting');
+    const promptId = await comfy.submit(built.prompt);
+    await onStatus('generating', { comfyPromptId: promptId });
+
+    const output = await this.pollGeneration(comfy, promptId, deadline, shouldCancel);
+    if (!output) {
+      if (shouldCancel()) throw Object.assign(new Error('已取消'), { canceled: true });
+      throw new Error('生成超时，请检查 ComfyUI 队列');
+    }
+
+    await onStatus('downloading');
+    const res = await comfy.download(output);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    return { promptId, output, buffer, params: built.params };
+  }
+
+  async pollGeneration(comfy, promptId, deadline, shouldCancel = () => false) {
     while (Date.now() < deadline) {
-      if (job.cancelRequested) return null;
+      if (shouldCancel()) return null;
 
       const history = await comfy.history(promptId);
       const entry = history?.[promptId];

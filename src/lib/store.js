@@ -11,6 +11,10 @@ export class Store {
   async init() {
     await fsp.mkdir(path.join(this.dir, 'uploads'), { recursive: true });
     await fsp.mkdir(path.join(this.dir, 'results'), { recursive: true });
+    // Character portraits and drama clips live outside the swept dirs.
+    await fsp.mkdir(path.join(this.dir, 'characters', '.tmp'), { recursive: true });
+    await fsp.mkdir(path.join(this.dir, 'drama', 'clips'), { recursive: true });
+    await fsp.mkdir(path.join(this.dir, 'drama', 'final'), { recursive: true });
     await this.assertWritable();
   }
 

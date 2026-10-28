@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { CharacterLibrary } from '../src/lib/characters.js';
+import { DramaRunner } from '../src/lib/drama-runner.js';
+import { DramaManager } from '../src/lib/drama.js';
+import { Store } from '../src/lib/store.js';
+
+const config = {
+  hourlyUsd: 0.89,
+  maxStoryChars: 12_000,
+  drama: {
+    maxShots: 10,
+    maxProjectSeconds: 60,
+    maxCharacters: 6,
+    characterImagesPerShot: 2,
+    concatMode: 'auto',
+    shotMaxRuntimeMs: 1_200_000,
+    projectMaxRuntimeMs: 10_800_000
+  }
+};
+
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.alloc(32, 1)
+]);
+
+const storyboard = (count = 2) => ({
+  title: '测试',
+  synopsis: '梗概',
+  style: '冷色',
+  warnings: [],
+  shots: Array.from({ length: count }, (_, index) => ({
+    prompt: `第${index + 1}镜`,
+    duration: 4,
+    characterIds: [],
+    dialogue: '',
+    sound: ''
+  }))
+});
+
+async function setup({ generateClip, assemble } = {}) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-runner-'));
+  const store = new Store(dir);
+  await store.init();
+  const characters = new CharacterLibrary({ store });
+  await characters.init();
+  const drama = new DramaManager({ store, characters, config });
+  await drama.init();
+
+  const calls = { uploads: [], generates: [], touches: [] };
+  const fakeComfy = { baseUrl: 'http://fake', isReady: async () => true };
+  const jobManager = {
+    activeComfy: null,
+    resolvedComfy: async () => ({ comfy: fakeComfy, podId: 'pod-1' }),
+    waitUntilReady: async () => {},
+    uploadEntry: async (comfy, entry, name) => {
+      calls.uploads.push({ entry, name });
+      return name;
+    },
+    generateClip: async (args) => {
+      calls.generates.push(args);
+      if (generateClip) return generateClip(args, calls);
+      return { buffer: Buffer.from('fake-mp4'), params: args.params };
+    },
+    touch: async (job, patch = {}) => {
+      Object.assign(job, patch);
+      calls.touches.push(patch);
+    },
+    fail: async (job, message, status = 'failed') => {
+      job.status = status;
+      job.error = message;
+    }
+  };
+
+  const ffmpeg = {
+    isAvailable: async () => true,
+    probe: async () => ({ duration: 4, width: 720, height: 1280, hasAudio: true, fps: 24 }),
+    assemble: async ({ clips, outPath }) => {
+      if (assemble) return assemble({ clips, outPath });
+      await fsp.writeFile(outPath, Buffer.concat([Buffer.from('ftyp'), Buffer.alloc(16)]));
+      return { duration: clips.length * 4, width: 720, height: 1280, hasAudio: true };
+    }
+  };
+
+  const runner = new DramaRunner({ drama, characters, ffmpeg, config });
+  return {
+    dir, store, characters, drama, runner, calls, jobManager,
+    cleanup: () => fsp.rm(dir, { recursive: true, force: true })
+  };
+}
+
+function makeJob(project, extra = {}) {
+  return {
+    id: 'job-1',
+    kind: 'drama',
+    projectId: project.id,
+    status: 'queued',
+    progress: { completed: 0, total: project.shots.length },
+    cancelRequested: false,
+    ...extra
+  };
+}
+
+test('逐镜生成并拼接成片', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup();
+  const project = await drama.create({ story: '故事', storyboard: storyboard(2) });
+  const job = makeJob(project);
+
+  await runner.run(job, jobManager);
+
+  assert.equal(project.status, 'done');
+  assert.equal(project.shots.every((shot) => shot.status === 'done'), true);
+  assert.equal(job.status, 'done');
+  assert.equal(job.progress.completed, 2);
+  assert.ok(project.result.size > 0);
+  assert.ok((await fsp.stat(drama.finalPath(project.id))).size > 0);
+  assert.equal(calls.generates.length, 2);
+  assert.deepEqual(calls.generates[0].params.seed, project.shots[0].seed);
+  await cleanup();
+});
+
+test('角色定妆图只上传一次并作为参考图传入', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const character = await characters.create({ name: '苏晚', description: '医生' });
+  const temp = path.join(characters.store.path('characters', '.tmp'), 'a.png');
+  await fsp.writeFile(temp, PNG);
+  await characters.addImageFromPath(character.id, temp, 'a.png');
+
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [character.id],
+    storyboard: {
+      ...storyboard(2),
+      shots: storyboard(2).shots.map((shot) => ({ ...shot, characterIds: [character.id] }))
+    }
+  });
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(calls.uploads.length, 1);
+  assert.ok(calls.uploads[0].entry.filePath);
+  assert.equal(calls.generates.length, 2);
+  assert.equal(calls.generates[0].images.length, 1);
+  assert.equal(calls.generates[1].images.length, 1);
+  await cleanup();
+});
+
+test('继续运行时跳过已完成镜头', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup();
+  const project = await drama.create({ story: '故事', storyboard: storyboard(2) });
+  const first = project.shots[0];
+  const dir = drama.clipDir(project.id);
+  await fsp.mkdir(dir, { recursive: true });
+  await fsp.writeFile(drama.clipPath(project.id, first.id), Buffer.from('old-clip'));
+  Object.assign(first, {
+    status: 'done',
+    attempts: 1,
+    result: {
+      storedName: `drama/clips/${project.id}/${first.id}.mp4`,
+      size: 8, duration: 4, width: 720, height: 1280, hasAudio: true
+    }
+  });
+  await drama.persist();
+
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(calls.generates.length, 1);
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[0].attempts, 1);
+  assert.equal(project.status, 'done');
+  assert.equal(job.progress.completed, 2);
+  await cleanup();
+});
+
+test('单镜失败会重试一次，第二次成功则继续', async () => {
+  let attempts = 0;
+  const { drama, runner, jobManager, cleanup } = await setup({
+    generateClip: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('显存不足');
+      return { buffer: Buffer.from('ok'), params: {} };
+    }
+  });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(attempts, 2);
+  assert.equal(project.status, 'done');
+  assert.equal(project.shots[0].attempts, 2);
+  await cleanup();
+});
+
+test('两次失败后项目 failed，保留已完成镜头', async () => {
+  let attempts = 0;
+  const { drama, runner, jobManager, cleanup } = await setup({
+    generateClip: async () => {
+      attempts += 1;
+      if (attempts > 1) throw new Error('执行失败');
+      return { buffer: Buffer.from('ok'), params: {} };
+    }
+  });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(2) });
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(project.status, 'failed');
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[1].status, 'failed');
+  assert.match(project.error, /第 2 镜生成失败/);
+  assert.equal(job.status, 'failed');
+  assert.ok((await fsp.stat(drama.clipPath(project.id, project.shots[0].id))).size > 0);
+  await cleanup();
+});
+
+test('开始前已取消则项目 canceled，不调用生成', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup();
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+  const job = makeJob(project, { cancelRequested: true });
+  await runner.run(job, jobManager);
+
+  assert.equal(project.status, 'canceled');
+  assert.equal(job.status, 'canceled');
+  assert.equal(calls.generates.length, 0);
+  await cleanup();
+});
+
+test('合成中取消不会被写回 done', async () => {
+  let env;
+  let projectRef;
+  env = await setup({
+    assemble: async ({ outPath }) => {
+      await fsp.writeFile(outPath, 'ftyp');
+      projectRef.status = 'canceled';
+      projectRef.jobId = null;
+      await env.drama.persist();
+      return { duration: 8, width: 720, height: 1280, hasAudio: true };
+    }
+  });
+  const project = await env.drama.create({ story: '故事', storyboard: storyboard(1) });
+  projectRef = project;
+  const job = makeJob(project);
+
+  await env.runner.run(job, env.jobManager);
+
+  assert.equal(project.status, 'canceled');
+  assert.equal(project.result, null);
+  assert.equal(job.status, 'canceled');
+  await assert.rejects(fsp.access(env.drama.finalPath(project.id)));
+  await env.cleanup();
+});
+
+test('合成失败时项目 failed 但保留镜头文件', async () => {
+  const { drama, runner, jobManager, cleanup } = await setup({
+    assemble: async ({ outPath }) => {
+      await fsp.writeFile(outPath, 'bad');
+      throw new Error('时长异常');
+    }
+  });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(project.status, 'failed');
+  assert.match(project.error, /合成失败：时长异常/);
+  assert.equal(project.result, null);
+  assert.equal(job.status, 'failed');
+  assert.ok((await fsp.stat(drama.clipPath(project.id, project.shots[0].id))).size > 0);
+  await cleanup();
+});
