@@ -106,6 +106,11 @@ export class Comfy {
     return this.json(`/history/${encodeURIComponent(promptId)}`, { timeout: 30_000, retries: 1 });
   }
 
+  /** Whole history, newest first, for finding a prompt by its filename prefix. */
+  async historyRecent(maxItems = 200) {
+    return this.json(`/history?max_items=${encodeURIComponent(maxItems)}`, { timeout: 30_000, retries: 1 });
+  }
+
   async queue() {
     return this.json('/queue', { timeout: 20_000, retries: 1 });
   }

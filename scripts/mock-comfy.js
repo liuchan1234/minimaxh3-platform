@@ -138,7 +138,7 @@ const server = http.createServer(async (req, res) => {
     if (!entry || Date.now() < entry.readyAt) return json(res, 200, {});
     return json(res, 200, {
       [promptId]: {
-        prompt: [],
+        prompt: [0, promptId, entry.prompt, {}, []],
         status: { status_str: 'success', completed: true, messages: [] },
         outputs: { '364': { gifs: [{ filename: entry.filename, subfolder: '', type: 'output', format: 'video/h264-mp4' }] } }
       }
@@ -151,8 +151,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/queue') {
-    const running = [...submissions.values()].filter((s) => Date.now() < s.readyAt).length;
-    return json(res, 200, { queue_running: [], queue_pending: new Array(running).fill(0) });
+    // Real ComfyUI entries are [number, prompt_id, prompt, extra_data, outputs].
+    const pending = [...submissions.entries()]
+      .filter(([, entry]) => Date.now() < entry.readyAt)
+      .map(([promptId, entry], index) => [index + 1, promptId, entry.prompt, {}, []]);
+    return json(res, 200, { queue_running: [], queue_pending: pending });
   }
 
   if (path === '/interrupt' && req.method === 'POST') {

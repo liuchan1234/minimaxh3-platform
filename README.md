@@ -287,7 +287,13 @@ pod 停着的时候前端完全不发这个请求（`/api/pod` 的状态不是 `
 | GET | `/api/drama/projects/:id/final/stream` | 成片播放 |
 | GET | `/api/drama/projects/:id/final/download` | 成片下载 |
 
-任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`，进程重启时未完成的任务标 `interrupted`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。
+任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。
+
+**重启续跑**：进程重启时，已经开始执行的单镜头任务不再直接作废，而是带着 `resume` 标记重新入队。续跑时只连已经在运行的 pod，绝不会为了续跑去新租 GPU：
+
+- 任务已提交过 ComfyUI（有 `comfyPromptId`）：直接重新轮询那个 prompt，完成就取回成片、归档 R2、标 `done`。
+- 没有 prompt id（崩在提交前后）：按输出前缀 `H3_<任务id前8位>_` 去 ComfyUI 的队列和历史里找；找到就接管，找不到就重新上传、重新提交。
+- pod 已停止，或 ComfyUI 的队列/历史里都找不到这个任务（pod 被重建过）：标 `interrupted` 并说明原因，不会无限等。
 
 ## 代码结构
 
@@ -338,7 +344,7 @@ test/                node:test 单测
 
 **成片下载 404** — 结果文件只保留 7 天，上传素材保留 24 小时。
 
-**重启后任务全变「已中断」** — 单进程单队列，重启就会丢正在跑的那条；ComfyUI 那边的任务可能仍在跑，重新提交一次即可。
+**重启后任务变「已中断」** — 只有续跑不了的情况才会这样：pod 已经停了，或者 ComfyUI 的队列和历史里都找不到这个 prompt（pod 被重建过）。如果只是平台部署导致的重启，任务会自动续跑并照常出片，不用重新提交。想手动找回 ComfyUI 里已经生成的文件，用 pod 的 `/view?filename=...&type=output` 下载。
 
 **短剧页签「生成分镜」是灰的** — 没配 `DEEPSEEK_API_KEY`，或服务端启动日志提示 DeepSeek 未启用。配好变量重新部署即可。
 

@@ -25,12 +25,30 @@ export class JobManager {
     this.jobs = Array.isArray(data.jobs) ? data.jobs : [];
     let changed = false;
     for (const job of this.jobs) {
-      if (!TERMINAL.has(job.status)) {
+      if (TERMINAL.has(job.status)) continue;
+
+      // Never-started jobs stay in the queue: the pump will run them as usual.
+      if (job.status === 'queued') continue;
+
+      if (job.kind === 'drama') {
+        // Drama projects are reconciled to `paused` by DramaManager.init; the
+        // aggregate job record cannot resume on its own.
         job.status = 'interrupted';
-        job.error = '服务重启，任务已中断';
+        job.error = '服务重启，短剧任务已中断（可在项目里继续）';
         job.finishedAt = Date.now();
         changed = true;
+        continue;
       }
+
+      // A clip was in flight when the process restarted. Re-queue it with a
+      // resume flag so the pump picks it up and reattaches to ComfyUI instead
+      // of throwing the GPU work away.
+      job.resume = true;
+      job.status = 'queued';
+      job.error = null;
+      job.finishedAt = null;
+      job.updatedAt = Date.now();
+      changed = true;
     }
     if (changed) await this.persist();
     this.pump();
@@ -226,13 +244,22 @@ export class JobManager {
     await this.persist();
   }
 
-  async resolvedComfy() {
+  async resolvedComfy({ allowCreate = true } = {}) {
     if (this.config.comfyUrlOverride) {
       return { comfy: this.comfyFactory(this.config.comfyUrlOverride), podId: this.config.podId };
     }
     if (!this.runpod) throw new Error('未配置 RunPod 控制面，也没有 COMFY_URL');
     // The id can change when the platform rents a fresh pod, so read it live.
     let podId = await (this.config.getPodId?.() ?? this.config.podId);
+    if (!allowCreate) {
+      // Resume must never rent a GPU on its own: only talk to a pod that is
+      // already running, otherwise the old work is unrecoverable anyway.
+      const pod = podId ? await this.runpod.getPod(podId).catch(() => null) : null;
+      if (!pod || pod.desiredStatus !== 'RUNNING') {
+        throw Object.assign(new Error('GPU 已停止'), { gpuGone: true });
+      }
+      return { comfy: this.comfyFactory(`https://${podId}-8188.proxy.runpod.net`), podId };
+    }
     podId = await this.runpod.ensureRunning(podId);
     return { comfy: this.comfyFactory(`https://${podId}-8188.proxy.runpod.net`), podId };
   }
@@ -262,6 +289,10 @@ export class JobManager {
 
   async runClipJob(job) {
     const deadline = Date.now() + this.config.jobMaxRuntimeMs + this.config.podWakeTimeoutMs;
+    if (job.resume) {
+      delete job.resume;
+      return this.resumeClipJob(job, deadline);
+    }
     await this.touch(job, { status: 'waking', startedAt: Date.now() });
 
     const { comfy, podId } = await this.resolvedComfy();
@@ -302,7 +333,11 @@ export class JobManager {
       onStatus: (status, patch = {}) => this.touch(job, { status, ...patch })
     });
     job.params = generated.params;
-    const { output, buffer } = generated;
+    await this.finishClipJob(job, generated.output, generated.buffer);
+  }
+
+  /** Persist the bytes and mark the job done. Shared by fresh runs and resumes. */
+  async finishClipJob(job, output, buffer) {
     const storedName = `${job.id}.mp4`;
     await fsp.writeFile(this.store.path('results', storedName), buffer);
 
@@ -317,6 +352,7 @@ export class JobManager {
 
     await this.touch(job, {
       status: 'done',
+      error: null,
       finishedAt: Date.now(),
       result: {
         filename: output.filename,
@@ -327,6 +363,102 @@ export class JobManager {
       }
     });
     console.log(`[jobs] 完成 ${job.id} -> ${output.filename} (${buffer.length} bytes)`);
+  }
+
+  /**
+   * Pick a clip back up after the process restarted mid-flight. Prefers the
+   * prompt id we saved; falls back to matching ComfyUI's history/queue by the
+   * job's filename prefix, which also covers a crash between submit and save.
+   */
+  async resumeClipJob(job, deadline) {
+    await this.touch(job, { status: 'generating', error: null, finishedAt: null, startedAt: job.startedAt ?? Date.now() });
+
+    let comfy;
+    try {
+      ({ comfy } = await this.resolvedComfy({ allowCreate: false }));
+    } catch (err) {
+      console.log(`[jobs] ${job.id} 无法续跑：${err.message}`);
+      return this.fail(job, '服务重启后 GPU 已停止，任务未能续跑，请重新提交', 'interrupted');
+    }
+    this.activeComfy = comfy;
+
+    if (!(await comfy.isReady())) {
+      try {
+        await this.waitUntilReady(comfy, job);
+      } catch (err) {
+        return this.fail(job, `服务重启后 GPU 未就绪，任务未能续跑：${err.message}`, 'interrupted');
+      }
+    }
+
+    let promptId = job.comfyPromptId ?? null;
+    if (!promptId) {
+      const found = await this.findPromptByPrefix(comfy, job.id.slice(0, 8));
+      if (found) {
+        promptId = found;
+        await this.touch(job, { comfyPromptId: promptId });
+      }
+    }
+
+    if (!promptId) {
+      // Nothing ever reached ComfyUI; run it again from the top. Uploads are
+      // idempotent (overwrite=true), so this is safe.
+      console.log(`[jobs] ${job.id} 没有找到 ComfyUI 记录，重新执行`);
+      await this.touch(job, { status: 'queued' });
+      return this.runClipJob(job);
+    }
+
+    console.log(`[jobs] 续跑 ${job.id}，ComfyUI prompt ${promptId}`);
+    let output;
+    try {
+      output = await this.pollGeneration(comfy, promptId, deadline, () => job.cancelRequested, { detectMissing: true });
+    } catch (err) {
+      if (err?.missingPrompt) {
+        return this.fail(job, 'ComfyUI 里已经找不到这个任务（pod 可能被重建过），进度无法恢复，请重新提交', 'interrupted');
+      }
+      throw err;
+    }
+    if (!output) {
+      if (job.cancelRequested) return this.fail(job, '已取消', 'canceled');
+      throw new Error('等待已提交任务超时，请到 pod 的 ComfyUI 里查看');
+    }
+
+    await this.touch(job, { status: 'downloading' });
+    const res = await comfy.download(output);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    await this.finishClipJob(job, output, buffer);
+  }
+
+  /** Find a prompt by our `H3_<jobId8>_` output prefix, in the queue first. */
+  async findPromptByPrefix(comfy, prefix) {
+    const marker = `H3_${prefix}_`;
+    const matches = (graph) => graph?.['364']?.inputs?.filename_prefix === marker;
+    try {
+      const queue = await comfy.queue();
+      for (const entry of [...(queue?.queue_running ?? []), ...(queue?.queue_pending ?? [])]) {
+        if (matches(entry?.[2])) return entry[1];
+      }
+    } catch (err) {
+      console.log('[jobs] 查询 ComfyUI 队列失败', err.message);
+    }
+    try {
+      const history = await comfy.historyRecent(200);
+      for (const [promptId, entry] of Object.entries(history ?? {})) {
+        if (matches(entry?.prompt?.[2])) return promptId;
+      }
+    } catch (err) {
+      console.log('[jobs] 查询 ComfyUI 历史失败', err.message);
+    }
+    return null;
+  }
+
+  /** True/false when ComfyUI can tell us; true (assume alive) when it cannot. */
+  async promptQueued(comfy, promptId) {
+    try {
+      const queue = await comfy.queue();
+      return [...(queue?.queue_running ?? []), ...(queue?.queue_pending ?? [])].some((entry) => entry?.[1] === promptId);
+    } catch {
+      return true;
+    }
   }
 
   entryExt(entry) {
@@ -382,13 +514,15 @@ export class JobManager {
     return { promptId, output, buffer, params: built.params };
   }
 
-  async pollGeneration(comfy, promptId, deadline, shouldCancel = () => false) {
+  async pollGeneration(comfy, promptId, deadline, shouldCancel = () => false, { detectMissing = false } = {}) {
+    let missing = 0;
     while (Date.now() < deadline) {
       if (shouldCancel()) return null;
 
       const history = await comfy.history(promptId);
       const entry = history?.[promptId];
       if (entry) {
+        missing = 0;
         const statusStr = entry.status?.status_str;
         if (statusStr === 'error') {
           const messages = (entry.status?.messages ?? [])
@@ -402,6 +536,13 @@ export class JobManager {
         if (statusStr === 'success') {
           throw new Error('任务完成但没有找到视频输出');
         }
+      } else if (detectMissing && !(await this.promptQueued(comfy, promptId))) {
+        // Two polls in a row where it is neither finished nor queued: the pod
+        // lost the prompt (most likely it was recreated), so stop waiting.
+        missing += 1;
+        if (missing >= 2) throw Object.assign(new Error('ComfyUI 中已找不到该任务'), { missingPrompt: true });
+      } else {
+        missing = 0;
       }
       await sleep(this.config.comfyPollMs);
     }
