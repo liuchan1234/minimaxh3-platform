@@ -245,54 +245,68 @@ function retentionSentence(subject, label) {
 export function composeShotPrompt(project, shot, refs) {
   const subjects = refs.subjects ?? refs.characters ?? [];
   const labels = subjectLabels(subjects);
-  const lines = [];
 
-  if (subjects.length) {
-    lines.push('subject_definitions:');
-    for (const subject of subjects) {
-      lines.push(subjectSentence(subject, labels.get(subject.key)));
+  const build = (description) => {
+    const lines = [];
+
+    if (subjects.length) {
+      lines.push('subject_definitions:');
+      for (const subject of subjects) {
+        lines.push(subjectSentence(subject, labels.get(subject.key)));
+      }
+      lines.push('');
+    }
+
+    const framing = shot.framing ? `，${shot.framing}` : '';
+    const angle = shot.angle ? `，${shot.angle}` : '';
+    const style = project.style ? `；风格：${project.style}` : '';
+    const synopsis = String(project.synopsis || project.title || '单镜头')
+      .trim()
+      .replace(/[。．.!！?？]+$/u, '');
+    lines.push('summary:');
+    lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${style}。`);
+    lines.push('');
+
+    if (subjects.length) {
+      lines.push('retention_analysis:');
+      for (const subject of subjects) {
+        lines.push(retentionSentence(subject, labels.get(subject.key)));
+      }
+      lines.push('');
+    }
+
+    lines.push('detailed_description:');
+    lines.push('[Shot 1]');
+    lines.push(description);
+    if (shot.dialogue) {
+      const speaker = subjects.find((subject) => subject.id && subject.id === shot.speakerId)
+        ?? subjects.find((subject) => subject.kind === 'character')
+        ?? null;
+      const label = speaker ? labels.get(speaker.key) : '';
+      const prefix = label ? `<Subject ${label.slice(1)}> (${label}) says: ` : '';
+      lines.push(`${prefix}<d>[Chinese] ${shot.dialogue}</d>`);
     }
     lines.push('');
-  }
 
-  const framing = shot.framing ? `，${shot.framing}` : '';
-  const angle = shot.angle ? `，${shot.angle}` : '';
-  const style = project.style ? `；风格：${project.style}` : '';
-  const synopsis = String(project.synopsis || project.title || '单镜头')
-    .trim()
-    .replace(/[。．.!！?？]+$/u, '');
-  lines.push('summary:');
-  lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${style}。`);
-  lines.push('');
-
-  if (subjects.length) {
-    lines.push('retention_analysis:');
-    for (const subject of subjects) {
-      lines.push(retentionSentence(subject, labels.get(subject.key)));
-    }
+    lines.push('overall_soundscape:');
+    lines.push(shot.sound || '现场同期声，贴合画面动作与空间混响。');
     lines.push('');
-  }
+    lines.push('non_diegetic_music:');
+    lines.push('N/A');
 
-  lines.push('detailed_description:');
-  lines.push('[Shot 1]');
-  lines.push(shot.prompt);
-  if (shot.dialogue) {
-    const speaker = subjects.find((subject) => subject.id && subject.id === shot.speakerId)
-      ?? subjects.find((subject) => subject.kind === 'character')
-      ?? null;
-    const label = speaker ? labels.get(speaker.key) : '';
-    const prefix = label ? `<Subject ${label.slice(1)}> (${label}) says: ` : '';
-    lines.push(`${prefix}<d>[Chinese] ${shot.dialogue}</d>`);
-  }
-  lines.push('');
+    return lines.join('\n');
+  };
 
-  lines.push('overall_soundscape:');
-  lines.push(shot.sound || '现场同期声，贴合画面动作与空间混响。');
-  lines.push('');
-  lines.push('non_diegetic_music:');
-  lines.push('N/A');
+  let prompt = build(shot.prompt);
+  if (prompt.length <= MAX_PROMPT_CHARS) return prompt;
 
-  const prompt = lines.join('\n');
+  // Cutting the tail would drop overall_soundscape / non_diegetic_music and
+  // leave a malformed six-section prompt, so shorten the shot description
+  // instead and rebuild the whole thing.
+  const overflow = prompt.length - MAX_PROMPT_CHARS;
+  const body = String(shot.prompt ?? '');
+  const keep = Math.max(0, body.length - overflow - 8);
+  if (keep > 0) prompt = build(`${body.slice(0, keep).trimEnd()}…`);
   return prompt.length > MAX_PROMPT_CHARS ? prompt.slice(0, MAX_PROMPT_CHARS) : prompt;
 }
 

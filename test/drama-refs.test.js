@@ -174,6 +174,17 @@ test('buildShotPrompt 返回图片到资产的映射', () => {
   );
 });
 
+test('超长提示词只压缩画面描述，不切断六段结构', () => {
+  const longShot = shot({ prompt: '走廊'.repeat(4000) });
+  const refs = resolveShotReferences(project, longShot);
+  const prompt = composeShotPrompt(project, longShot, refs);
+  assert.ok(prompt.length <= 6000);
+  assert.match(prompt, /^subject_definitions:/);
+  assert.match(prompt, /detailed_description:/);
+  assert.match(prompt, /overall_soundscape:/);
+  assert.match(prompt, /non_diegetic_music:\nN\/A$/);
+});
+
 test('上传文件名带项目/资产/图片短 id', () => {
   const name = characterUploadName(
     '12345678-aaaa-bbbb-cccc-1234567890ab',
