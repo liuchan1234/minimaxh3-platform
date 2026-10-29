@@ -42,12 +42,12 @@ test('concat list 行会转义单引号', () => {
   assert.equal(concatListLine("/tmp/a'b.mp4"), "file '/tmp/a'\\''b.mp4'");
 });
 
-test('parseProbe 提取宽高、时长、音轨、帧率', () => {
+test('parseProbe 提取宽高、时长、音轨、帧率与音频/像素格式', () => {
   const result = parseProbe(JSON.stringify({
     format: { duration: '6.04' },
     streams: [
-      { codec_type: 'video', codec_name: 'h264', width: 720, height: 1280, avg_frame_rate: '24/1' },
-      { codec_type: 'audio', codec_name: 'aac' }
+      { codec_type: 'video', codec_name: 'h264', width: 720, height: 1280, avg_frame_rate: '24/1', pix_fmt: 'yuv420p' },
+      { codec_type: 'audio', codec_name: 'aac', sample_rate: '48000', channels: 2 }
     ]
   }));
   assert.deepEqual(result, {
@@ -57,7 +57,10 @@ test('parseProbe 提取宽高、时长、音轨、帧率', () => {
     videoCodec: 'h264',
     audioCodec: 'aac',
     hasAudio: true,
-    fps: 24
+    fps: 24,
+    pixFmt: 'yuv420p',
+    audioSampleRate: 48000,
+    audioChannels: 2
   });
 });
 
@@ -74,6 +77,14 @@ test('isUniform 要求 h264/aac、同尺寸、24fps', () => {
   assert.equal(isUniform([probe(), probe({ audioCodec: 'opus' })]), false);
   assert.equal(isUniform([probe(), probe({ hasAudio: false })]), false);
   assert.equal(isUniform([probe(), probe({ fps: 30 })]), false);
+});
+
+test('isUniform 拒绝采样率/声道/像素格式不一致的片段', () => {
+  const base = probe({ pixFmt: 'yuv420p', audioSampleRate: 48000, audioChannels: 2 });
+  assert.equal(isUniform([base, probe({ pixFmt: 'yuv420p', audioSampleRate: 48000, audioChannels: 2 })]), true);
+  assert.equal(isUniform([base, probe({ pixFmt: 'yuv420p', audioSampleRate: 44100, audioChannels: 2 })]), false);
+  assert.equal(isUniform([base, probe({ pixFmt: 'yuv420p', audioSampleRate: 48000, audioChannels: 1 })]), false);
+  assert.equal(isUniform([base, probe({ pixFmt: 'yuvj420p', audioSampleRate: 48000, audioChannels: 2 })]), false);
 });
 
 test('normalizeArgs 无音轨时补静音并统一 24fps', () => {

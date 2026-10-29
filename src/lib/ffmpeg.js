@@ -73,7 +73,12 @@ export function parseProbe(json) {
     videoCodec: String(video.codec_name ?? ''),
     audioCodec: String(audio?.codec_name ?? ''),
     hasAudio: Boolean(audio),
-    fps: parseFps(video.avg_frame_rate ?? video.r_frame_rate)
+    fps: parseFps(video.avg_frame_rate ?? video.r_frame_rate),
+    // Audio and pixel format must match for the concat demuxer to copy streams
+    // as-is; differing sample rates silently desync or mute the joined audio.
+    pixFmt: String(video.pix_fmt ?? ''),
+    audioSampleRate: Number(audio?.sample_rate) || 0,
+    audioChannels: Number(audio?.channels) || 0
   };
 }
 
@@ -129,6 +134,9 @@ export function isUniform(probes) {
     && probe.audioCodec === 'aac'
     && probe.fps !== null
     && Math.abs(probe.fps - FPS) < 0.1
+    && (probe.pixFmt ?? '') === (first.pixFmt ?? '')
+    && (probe.audioSampleRate ?? 0) === (first.audioSampleRate ?? 0)
+    && (probe.audioChannels ?? 0) === (first.audioChannels ?? 0)
   ));
 }
 
