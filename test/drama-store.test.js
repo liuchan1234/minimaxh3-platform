@@ -355,6 +355,66 @@ test('已合成项目可以重新编辑视频，成片记录被清空', async ()
   await cleanup();
 });
 
+test('已回传视频的镜头提示词锁定：单镜被拒、批量跳过', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot(), shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  await drama.setShotVideo(project, project.shots[0], {
+    probe: { duration: 6, width: 720, height: 1280, hasAudio: true },
+    size: 1
+  });
+  project.shots[0].promptFinal = '手改过的提示词';
+  project.shots[0].promptUpdatedAt = Date.now();
+
+  await assert.rejects(
+    () => drama.generatePrompts(project, { shotId: project.shots[0].id }),
+    (err) => err.status === 409 && /锁定/.test(err.message)
+  );
+  assert.equal(project.shots[0].promptFinal, '手改过的提示词');
+
+  await drama.generatePrompts(project);
+  assert.equal(project.shots[0].promptFinal, '手改过的提示词');
+  assert.match(project.shots[1].promptFinal, /detailed_description/);
+  await cleanup();
+});
+
+test('映射资产不能突破项目资产上限', async () => {
+  const { store, characters, cleanup } = await setup();
+  // 资产库允许 6 个，这里刻意把项目上限压到 2，验证映射接口自己也守上限。
+  const tight = { ...config, drama: { ...config.drama, maxCharacters: 2 } };
+  const drama = new DramaManager({ store, characters, config: tight });
+  await drama.init();
+
+  const first = await characters.create({ name: '甲' });
+  const second = await characters.create({ name: '乙' });
+  const prop = await characters.create({ name: '钥匙', kind: 'prop' });
+
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [first.id, second.id],
+    storyboard: {
+      ...storyboard([shot({ characterIds: [first.id, second.id] })]),
+      assetPlan: {
+        subjects: [
+          { key: 'prop:钥匙', kind: 'prop', name: '钥匙', libraryId: null, usedInShots: [1] }
+        ]
+      }
+    }
+  });
+
+  await assert.rejects(
+    () => drama.mapAsset(project, 'prop:钥匙', prop.id),
+    (err) => err.status === 400 && /最多/.test(err.message)
+  );
+
+  await drama.mapAsset(project, 'prop:钥匙', null);
+  await cleanup();
+});
+
 test('删除项目会清理镜头目录', async () => {
   const { drama, cleanup } = await setup();
   const project = await drama.create({ story: '故事', storyboard: storyboard([shot()]) });
