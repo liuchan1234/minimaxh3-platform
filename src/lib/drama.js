@@ -36,6 +36,11 @@ function normalizeProjectParams(input = {}) {
 
 const randomSeed = () => Math.floor(Math.random() * 2 ** 48);
 
+/** Picture numbering a stored prompt was built from; used to spot drift. */
+const assetSig = (list) => (Array.isArray(list) ? list : [])
+  .map((item) => `${item.key}:${item.pictureStart}-${item.pictureEnd}`)
+  .join('|');
+
 /** Fields a user can edit; used to decide whether a prompt record is stale. */
 function shotSignature(shot) {
   return JSON.stringify([
@@ -288,7 +293,15 @@ export class DramaManager {
         promptUpdatedAt: shot.promptUpdatedAt ?? null,
         promptStale: Boolean(
           shot.promptFinal && shot.promptUpdatedAt
-          && shot.promptUpdatedAt < (shot.updatedAt ?? 0)
+          && (
+            shot.promptUpdatedAt < (shot.updatedAt ?? 0)
+            // Adding or removing a reference image renumbers <Picture N>, so a
+            // prompt built before that no longer matches the shot's refs.
+            || (
+              Array.isArray(shot.promptAssets) && shot.promptAssets.length > 0
+              && assetSig(shot.promptAssets) !== assetSig(refs.subjects)
+            )
+          )
         ),
         promptAssets: shot.promptAssets ?? [],
         attempts: shot.attempts ?? 0,
@@ -320,6 +333,14 @@ export class DramaManager {
       shots,
       progress: this.progress(project),
       totalDuration: this.totalDuration(project),
+      // Real length of what has actually been uploaded: per-shot tolerance in
+      // clipProbeError is generous, so the sum can drift past maxProjectSeconds.
+      uploadedDuration: Number(
+        (project.shots ?? []).reduce(
+          (sum, shot) => sum + (shot.status === 'done' ? Number(shot.result?.duration) || 0 : 0),
+          0
+        ).toFixed(2)
+      ),
       estimate: this.estimate(project),
       runNumber: project.runNumber ?? 0,
       jobId: project.jobId ?? null,
@@ -565,10 +586,20 @@ export class DramaManager {
     this.assertEditable(project);
     await this.refreshAssets(project);
 
+    const candidates = (project.shots ?? []);
+    if (shotId) {
+      const requested = candidates.find((shot) => shot.id === shotId);
+      if (!requested) throw bad(404, '镜头不存在');
+      // A shot with a returned clip is locked: README promises the prompt only
+      // unlocks after the video is deleted, so the API must refuse as well.
+      if (requested.status === 'done') {
+        throw bad(409, '这一镜已经回传视频，提示词已锁定；先删除视频再重新生成');
+      }
+    }
     const shots = shotId
-      ? (project.shots ?? []).filter((shot) => shot.id === shotId)
-      : (project.shots ?? []);
-    if (!shots.length) throw bad(404, '镜头不存在');
+      ? candidates.filter((shot) => shot.id === shotId)
+      : candidates.filter((shot) => shot.status !== 'done');
+    if (!candidates.length) throw bad(404, '镜头不存在');
 
     const now = Date.now();
     const warnings = [];
@@ -584,7 +615,7 @@ export class DramaManager {
       warnings.push(...built.refs.warnings);
     }
 
-    if ((STAGE_INDEX.get(this.stageOf(project)) ?? 0) < (STAGE_INDEX.get('prompts') ?? 0)) {
+    if (shots.length && (STAGE_INDEX.get(this.stageOf(project)) ?? 0) < (STAGE_INDEX.get('prompts') ?? 0)) {
       project.stage = 'prompts';
     }
     project.updatedAt = now;
@@ -718,7 +749,10 @@ export class DramaManager {
 
     if (project.characters?.length) {
       for (const character of project.characters) {
-        if (!(character.images ?? []).length) return `角色「${character.name}」还没有定妆图`;
+        if (!(character.images ?? []).length) {
+          const label = KIND_LABEL[character.kind] ?? '资产';
+          return `${label}「${character.name}」${character.kind === 'character' ? '还没有定妆图' : '还没有图片'}`;
+        }
       }
     }
     return null;

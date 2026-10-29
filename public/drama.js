@@ -912,6 +912,9 @@ function actionPlan(project) {
       } else if (stage === 'prompts') {
         const blank = project.shots.filter((shot) => !String(shot.promptFinal ?? '').trim());
         if (blank.length) reason = `第 ${blank.map((shot) => shot.index).join('、')} 镜还没有最终提示词`;
+        // 补图只能在资产阶段做，所以这里必须留一条回头路；提示词会按新资产
+        // 重新编号并标「可能过期」，不会悄悄沿用旧编号。
+        buttons.push(ghost('data-action="stage" data-stage="assets"', '← 返回补图'));
         buttons.push(primary('data-action="stage" data-stage="external"', '确认提示词 → 外部生成', blank.length > 0));
       } else if (stage === 'external') {
         buttons.push(ghost('data-action="stage" data-stage="prompts"', '← 返回修改提示词'));
@@ -919,8 +922,12 @@ function actionPlan(project) {
       } else if (stage === 'videos') {
         const pending = project.shots.filter((shot) => shot.status !== 'done').length;
         const noFfmpeg = !state.config?.drama?.ffmpeg;
+        const maxSeconds = state.config?.drama?.maxProjectSeconds ?? 60;
         if (pending) reason = `还有 ${pending} 镜未回传视频`;
         else if (noFfmpeg) reason = '服务器未安装 ffmpeg，无法合成';
+        else if ((project.uploadedDuration ?? 0) > maxSeconds) {
+          reason = `实际片段合计 ${project.uploadedDuration.toFixed(1)} 秒，超过 ${maxSeconds} 秒上限，成片也会这么长`;
+        }
         buttons.push(ghost('data-action="stage" data-stage="prompts"', '← 返回修改提示词'));
         buttons.push(primary('data-action="assemble"', '合成成片', pending > 0 || noFfmpeg));
       }
