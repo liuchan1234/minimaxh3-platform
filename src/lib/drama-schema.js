@@ -376,7 +376,7 @@ export function parseStoryboard(content, options) {
 }
 
 /** Validate an edited shot list (PATCH). Returns a normalized copy or throws. */
-export function normalizeShotEdit(shot, { characters, existing = null, index = 0 } = {}) {
+export function normalizeShotEdit(shot, { characters, subjects = [], existing = null, index = 0 } = {}) {
   const ids = new Set(characters.map((char) => char.id));
   const characterIds = Array.isArray(shot.characterIds)
     ? [...new Set(shot.characterIds.filter((id) => ids.has(id)))]
@@ -384,11 +384,23 @@ export function normalizeShotEdit(shot, { characters, existing = null, index = 0
   const prompt = text(shot.prompt ?? existing?.prompt, DEFAULT_OPTIONS.maxPromptChars);
   if (!prompt) throw httpError(400, `第 ${index + 1} 个镜头缺少画面描述`);
 
+  // Known subjects are the library assets *plus* the plan entries the analysis
+  // invented. Scenes and props usually have no library record yet when the
+  // storyboard is first edited, and dropping their keys here meant the shot
+  // silently lost every reference that had not been uploaded as an image.
   const knownKeys = new Set(
     characters.map((char) => subjectKey(kindOf(char.kind), char.name))
   );
+  for (const subject of Array.isArray(subjects) ? subjects : []) {
+    if (!subject || typeof subject !== 'object') continue;
+    const key = subject.name
+      ? subjectKey(kindOf(subject.kind), subject.name)
+      : String(subject.key ?? '').trim().toLowerCase();
+    if (key) knownKeys.add(key);
+  }
   const subjectKeys = Array.isArray(shot.subjectKeys)
-    ? [...new Set(shot.subjectKeys.map(String).filter((key) => knownKeys.has(key)))]
+    ? [...new Set(shot.subjectKeys.map((key) => String(key).trim().toLowerCase()))]
+      .filter((key) => knownKeys.has(key))
     : existing?.subjectKeys ?? [];
 
   const rawSpeaker = shot.speakerId ?? existing?.speakerId ?? null;

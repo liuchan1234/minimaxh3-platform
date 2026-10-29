@@ -176,6 +176,23 @@ test('normalizeShotEdit 保留说话人、景别和最终提示词', () => {
   assert.deepEqual(edited.subjectKeys, ['character:苏晚', 'character:陆沉']);
 });
 
+test('normalizeShotEdit 不会丢掉还没入库的场景和道具引用', () => {
+  const edited = normalizeShotEdit({
+    prompt: '推门进入走廊',
+    characterIds: ['c1'],
+    subjectKeys: ['character:苏晚', 'scene:急诊走廊', 'prop:病历夹', 'scene:没在清单里']
+  }, {
+    characters,
+    subjects: [
+      { key: 'character:苏晚', kind: 'character', name: '苏晚' },
+      { key: 'scene:急诊走廊', kind: 'scene', name: '急诊走廊' },
+      { key: 'prop:病历夹', kind: 'prop', name: '病历夹' }
+    ],
+    index: 0
+  });
+  assert.deepEqual(edited.subjectKeys, ['character:苏晚', 'scene:急诊走廊', 'prop:病历夹']);
+});
+
 test('normalizeShotEdit 缺 prompt 时拒绝', () => {
   assert.throws(
     () => normalizeShotEdit({ prompt: '' }, { characters, index: 1 }),

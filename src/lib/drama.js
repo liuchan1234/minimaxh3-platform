@@ -158,17 +158,20 @@ export class DramaManager {
   /** Pull the current library records into the project (uploads happen after create). */
   async refreshAssets(project) {
     const ids = new Set(project.characterIds ?? []);
+    const max = this.drama.maxCharacters ?? 12;
     for (const subject of project.assetPlan?.subjects ?? []) {
       if (subject.libraryId) {
         if (this.characters.get(subject.libraryId)) {
-          ids.add(subject.libraryId);
+          // The cap applies to newly discovered bindings only; projects created
+          // before it was enforced keep the assets they already use.
+          if (ids.has(subject.libraryId) || ids.size < max) ids.add(subject.libraryId);
           continue;
         }
         // The library record was deleted: drop the dangling id and try by name.
         subject.libraryId = null;
       }
       const match = this.characters.findByName(subject.name, subject.kind);
-      if (match) {
+      if (match && (ids.has(match.id) || ids.size < max)) {
         subject.libraryId = match.id;
         ids.add(match.id);
       }
@@ -465,6 +468,7 @@ export class DramaManager {
         const existing = incoming.id ? byId.get(incoming.id) : null;
         const normalized = normalizeShotEdit(incoming, {
           characters: project.characters,
+          subjects: project.assetPlan?.subjects ?? [],
           existing,
           index
         });
@@ -539,6 +543,10 @@ export class DramaManager {
       const kind = asset.kind ?? 'character';
       if (kind !== subject.kind) {
         throw bad(400, `「${asset.name}」是${KIND_LABEL[kind] ?? '资产'}，不能映射到${KIND_LABEL[subject.kind]}`);
+      }
+      const max = this.drama.maxCharacters ?? 12;
+      if (!(project.characterIds ?? []).includes(asset.id) && (project.characterIds ?? []).length >= max) {
+        throw bad(400, `最多 ${max} 个资产；先从项目里取消一个再映射`);
       }
       subject.libraryId = asset.id;
       if (!(project.characterIds ?? []).includes(asset.id)) {
