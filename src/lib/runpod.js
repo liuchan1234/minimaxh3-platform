@@ -4,11 +4,14 @@ const DEFAULT_BASE = 'https://rest.runpod.io/v1';
 
 /** Minimal RunPod REST client: pod lookup, start/stop, recreate. */
 export class RunPod {
-  constructor({ apiKey, baseUrl = DEFAULT_BASE, store, payloadPath }) {
+  constructor({ apiKey, baseUrl = DEFAULT_BASE, store, payloadPath, stateFile = 'pod.json' }) {
     this.apiKey = apiKey;
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.store = store;
     this.payloadPath = payloadPath;
+    // Each GPU role keeps its own state file so the video pod and the image pod
+    // never overwrite each other's id or start time.
+    this.stateFile = stateFile;
     this.createPromise = null;
   }
 
@@ -101,8 +104,8 @@ export class RunPod {
 
   async markStarted(podId) {
     if (!this.store) return;
-    const current = await this.store.readJson('pod.json', {});
-    await this.store.writeJson('pod.json', { ...current, podId, startedAt: current.podId === podId ? current.startedAt ?? Date.now() : Date.now(), updatedAt: Date.now() });
+    const current = await this.store.readJson(this.stateFile, {});
+    await this.store.writeJson(this.stateFile, { ...current, podId, startedAt: current.podId === podId ? current.startedAt ?? Date.now() : Date.now(), updatedAt: Date.now() });
   }
 
   /** Host-capacity refusals are recoverable by renting a pod elsewhere. */
@@ -135,7 +138,7 @@ export class RunPod {
 
     const newId = await this.create({ manual });
     console.log(`[runpod] 已租用新 pod ${newId}`);
-    if (this.store) await this.store.writeJson('pod.json', { podId: newId, startedAt: Date.now(), updatedAt: Date.now() });
+    if (this.store) await this.store.writeJson(this.stateFile, { podId: newId, startedAt: Date.now(), updatedAt: Date.now() });
     return newId;
   }
 

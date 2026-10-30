@@ -51,6 +51,28 @@ function makeFakeVideo() {
 
 const fakeVideo = makeFakeVideo();
 
+// Asset-image jobs are recognised by their SaveImage node and get a real PNG,
+// so the character library's magic-byte check accepts the download.
+function makeFakePng() {
+  const out = path.join(os.tmpdir(), `mock-qwen-${process.pid}.png`);
+  const result = spawnSync(FFMPEG_BIN, [
+    '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x2dd4bf:s=64x64', '-frames:v', '1', out
+  ], { stdio: 'ignore' });
+  if (result.status === 0) {
+    const bytes = fs.readFileSync(out);
+    fs.rmSync(out, { force: true });
+    console.log(`[mock] serving a real ${bytes.length}-byte png`);
+    return bytes;
+  }
+  // 1x1 transparent PNG.
+  return Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  );
+}
+
+const fakePng = makeFakePng();
+
 const json = (res, status, body) => {
   const data = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) });
@@ -124,9 +146,13 @@ const server = http.createServer(async (req, res) => {
       return json(res, 400, { error: 'uploaded file not found', node_errors: { refs: missing } });
     }
 
-    const prefix = prompt['364']?.inputs?.filename_prefix ?? 'mock_';
-    const filename = `${prefix}00001.mp4`;
-    submissions.set(promptId, { prompt, filename, readyAt: Date.now() + DELAY_MS });
+    const saveImage = Object.entries(prompt).find(([, node]) => node?.class_type === 'SaveImage');
+    const isImage = Boolean(saveImage);
+    const prefix = isImage
+      ? saveImage[1].inputs?.filename_prefix ?? 'mock'
+      : prompt['364']?.inputs?.filename_prefix ?? 'mock_';
+    const filename = `${prefix}00001${isImage ? '.png' : '.mp4'}`;
+    submissions.set(promptId, { prompt, filename, isImage, readyAt: Date.now() + DELAY_MS });
     console.log(`[mock] prompt ${promptId} accepted, ${loaders.length} media file(s)`);
     setTimeout(() => console.log(`[mock] prompt ${promptId} done -> ${filename}`), DELAY_MS);
     return json(res, 200, { prompt_id: promptId, number: submissions.size, node_errors: {} });
@@ -136,16 +162,24 @@ const server = http.createServer(async (req, res) => {
     const promptId = decodeURIComponent(path.slice('/history/'.length));
     const entry = submissions.get(promptId);
     if (!entry || Date.now() < entry.readyAt) return json(res, 200, {});
+    const outputs = entry.isImage
+      ? { '11': { images: [{ filename: entry.filename, subfolder: '', type: 'output' }] } }
+      : { '364': { gifs: [{ filename: entry.filename, subfolder: '', type: 'output', format: 'video/h264-mp4' }] } };
     return json(res, 200, {
       [promptId]: {
         prompt: [0, promptId, entry.prompt, {}, []],
         status: { status_str: 'success', completed: true, messages: [] },
-        outputs: { '364': { gifs: [{ filename: entry.filename, subfolder: '', type: 'output', format: 'video/h264-mp4' }] } }
+        outputs
       }
     });
   }
 
   if (path === '/view') {
+    const file = url.searchParams.get('filename') ?? '';
+    if (/\.png$/i.test(file)) {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': fakePng.length });
+      return res.end(fakePng);
+    }
     res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': fakeVideo.length });
     return res.end(fakeVideo);
   }

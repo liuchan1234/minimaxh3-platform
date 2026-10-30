@@ -551,8 +551,10 @@ export class DramaManager {
   }
 
   /** Bind a plan subject to an existing library asset (确认映射). */
-  async mapAsset(project, subjectKey, libraryId) {
-    this.assertEditable(project);
+  async mapAsset(project, subjectKey, libraryId, { internal = false } = {}) {
+    // Asset-image generation binds library records while a project is already
+    // queued for the auto runner, which the normal edit guard would reject.
+    if (!internal) this.assertEditable(project);
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
     if (!subject) throw bad(404, '资产清单里没有这一项');
 
@@ -566,7 +568,7 @@ export class DramaManager {
         throw bad(400, `「${asset.name}」是${KIND_LABEL[kind] ?? '资产'}，不能映射到${KIND_LABEL[subject.kind]}`);
       }
       const max = this.drama.maxCharacters ?? 12;
-      if (!(project.characterIds ?? []).includes(asset.id) && (project.characterIds ?? []).length >= max) {
+      if (!internal && !(project.characterIds ?? []).includes(asset.id) && (project.characterIds ?? []).length >= max) {
         throw bad(400, `最多 ${max} 个资产；先从项目里取消一个再映射`);
       }
       subject.libraryId = asset.id;
@@ -730,7 +732,12 @@ export class DramaManager {
     return project;
   }
 
-  validate(project) {
+  /**
+   * @param {object} [options]
+   * @param {boolean} [options.allowMissingImages] auto mode fills the asset plan
+   *   with the image pod before filming, so the pre-flight check does not apply.
+   */
+  validate(project, { allowMissingImages = false } = {}) {
     if (!EDITABLE.has(project.status)) return '当前状态不能开始生成';
     const shots = project.shots ?? [];
     if (!shots.length) return '还没有分镜';
@@ -747,7 +754,7 @@ export class DramaManager {
       }
     }
 
-    if (project.characters?.length) {
+    if (project.characters?.length && !allowMissingImages) {
       for (const character of project.characters) {
         if (!(character.images ?? []).length) {
           const label = KIND_LABEL[character.kind] ?? '资产';
@@ -758,14 +765,14 @@ export class DramaManager {
     return null;
   }
 
-  async start(project, jobs) {
+  async start(project, jobs, options = {}) {
     if (project.mode === 'manual') {
       throw bad(400, MANUAL_START_ERROR);
     }
     // Refresh first: a draft created before its images were uploaded should
     // pick them up now rather than fail validation against a stale snapshot.
     await this.refreshAssets(project);
-    const error = this.validate(project);
+    const error = this.validate(project, options);
     if (error) throw bad(400, error);
     const allDone = (project.shots ?? []).every((shot) => shot.status === 'done');
     if (!allDone) {

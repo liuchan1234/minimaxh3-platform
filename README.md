@@ -40,7 +40,7 @@
 1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`）。
 2. 粘贴故事原文、勾选本集资产、填写目标总时长和画幅 →「生成分镜」。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。生成后直接进入项目工作区。
 3. **① 分镜**：逐镜改画面描述 / 时长 / 景别 / 机位 / 台词 / 说话人 / 环境声 / 种子，可增删排序；总时长超上限标红。镜头默认收起，点「展开」编辑，避免一屏堆满输入框。
-4. **② 资产**：给每个资产补图，或点「从我的资产选择」把 R2 素材库里的图复制进项目资产库；缺图时主按钮禁用并列出缺哪几个，也可「跳过缺失」。上传会自动在资产库建记录并建立映射。
+4. **② 资产**：给每个资产补图，或点「从我的资产选择」把 R2 素材库里的图复制进项目资产库；缺图时主按钮禁用并列出缺哪几个，也可「跳过缺失」。上传会自动在资产库建记录并建立映射。配了生图 GPU 的话，每项还有「AI 生图 / AI 重生」，一次「AI 补齐缺图」会把清单里缺的部分排进队列（详见[生图 GPU](#生图-gpuqwen-image-资产图片)）。
 5. **③ 提示词**：点「生成全部提示词」或单镜「重新生成」。平台按 `<Subject N>` / `<Picture N>` 组装六段式 H3 提示词，编号与本镜参考图来自同一次解析，不会错位。提示词作为记录保存，可直接手改。分镜改过、或本镜参考图增删过（编号会变），都会标「可能过期」，但不拦下一步。发现少图可以点「← 返回补图」退回资产阶段，补完再确认回来。
 6. **④ 外部生成**：逐条「复制」、「复制全部提示词」或导出 `.md`，在外部用对应参考图生成视频。平台不导出 ZIP、不上传任务包；提示词只留在项目记录里。「已生成」勾选只是本机核对进度，不写回项目。
 7. **⑤ 回传视频**：把 mp4 拖进对应镜头卡片或点选择，服务端用 ffprobe 校验：必须有音轨、分辨率不能太小、时长接近分镜（±max(1.5 秒, 35%)）、画幅与项目一致；不通过会显示在对应卡片里。可以整镜替换，也可以删除后重新回传。已回传视频的提示词会锁定（服务端同样拦：直接调「生成提示词」接口会返回 409），删除视频即可再改。还有镜头没回传时「合成成片」禁用并显示数量；全部回传后如果实际片段合计超过项目总时长上限，操作栏会提示一句（不拦合成）。
@@ -137,6 +137,65 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 
 外部模式下「启动/停止 GPU」按钮会隐藏，pod 得自己在 RunPod 控制台或 `h3-pod-pack` 里开关。
 
+## 生图 GPU（Qwen-Image 资产图片）
+
+第二个 GPU pod 只负责画资产图：角色六视图板、场景图、道具图。和视频 pod 分开的好处是——画一张图是十几秒，生成一镜是六七分钟，混在一台卡上只会互相排队；而且两边可以单独开关，画完图就能把生图 pod 停掉。
+
+配置后，**② 资产** 阶段每一项多出「AI 生图 / AI 重生」，阶段标题右侧多出「AI 补齐 N 项缺图」和生图 GPU 的启停按钮。生成结果直接写进资产库并绑定到清单项，浏览器刷新、服务重启都不会丢。自动模式下如果还有缺图，开始生成时会先把缺的图画完再开拍（画不出来就报错停下，不会带着空参考图硬生成）。
+
+### 模型文件
+
+两个 pod 共用同一个网络卷，ComfyUI 也只装一份，所以模型只需要下载一次。默认工作流用的是 **Qwen-Image-2512**（Apache-2.0，可商用）：
+
+| 放到 | 文件 |
+|---|---|
+| `models/diffusion_models/` | `qwen_image_2512_fp8_e4m3fn.safetensors` |
+| `models/text_encoders/` | `qwen_2.5_vl_7b_fp8_scaled.safetensors` |
+| `models/vae/` | `qwen_image_vae.safetensors` |
+| `models/loras/` | `Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors` |
+
+RunPod 的 pod 没有 exec 接口，所以下载本身就是一个小 CPU pod 的启动脚本：它把四个文件写进 `/runpod-volume/models/…`，把进度写进 `ui-comfy-image/dl.log`，再把那个目录用 HTTP 暴露出来让人在外面读。本地脚本负责租 pod、跟日志、下完把 pod 删掉：
+
+```bash
+node scripts/download-qwen-models.mjs          # 先建 pod，再等下载，完成即删除
+node scripts/download-qwen-models.mjs --keep   # 留着 pod 自己看日志
+node scripts/download-qwen-models.mjs --pod <id>  # 接已经存在的下载 pod
+```
+
+合计约 31 GB，EU-RO-1 上一般 10–40 分钟，CPU pod 费用几美分。这个账号上的 pod 会被别的自动化删掉，所以脚本会重新建 pod 接着下——半截文件留在 `ui-comfy-image/dl-cache/`，`hf_hub_download` 断点续传，不会从头再来。
+
+对应请求体是 `workflows/qwen-image-download-pod.json`，可读版启动脚本是 `workflows/qwen-image-models.sh`（改了脚本要重新生成 JSON 的 `dockerStartCmd[2]`）。已经有 shell 的机器上也可以手动 `hf download`，把文件按上表放进 `$V/models/` 对应目录即可。
+
+生图 pod 启动时会逐个打印 `MODEL OK <大小> <路径>`，缺文件则打印 `MODEL MISSING`，不会等到生图时才看到一个 ComfyUI 的 “value not in list”。
+
+fp8 的 20B 主模型约 20 GB。2026-10-29 在 4090（23.5 GiB 可用）上实测：1056×1584 六视图板 124 s（含首次从卷里把 20 GB 权重读进显存），之后 1536×1024 场景 19.5 s、1024×1024 道具 16.2 s，显存占用 21.1 / 23.5 GiB，还剩约 2.4 GiB 余量——**不要再往上加分辨率**，`asset-images.js` 的 2048 上限是给别的模型留的。不加 Lightning LoRA 就是 40 步 / cfg 4，慢十倍左右。文件名字不一致时不用改代码，用 `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` 覆盖。
+
+> **许可**：Qwen-Image / Qwen-Image-2512 是 Apache-2.0。更新的 Qwen-Image 2.1（7B、原生透明、10 图编辑，ComfyUI 0.37 起原生支持）质量更好、更快，但用 **Qwen Research License（仅限非商业）**。要做收费产品就留在 2512，或者另外拿商业授权再换。
+
+### 开一台生图 pod
+
+`workflows/qwen-image-gpu-pod.json` 是创建 pod 用的请求体：4090、EU-RO-1、同一个网络卷，启动命令会把输出目录放到 `/runpod-volume/ui-comfy-image/`，避免和视频 pod 的 `output/` 抢文件名。可读版启动脚本是 `workflows/qwen-image-boot.sh`（JSON 里的 `dockerStartCmd[2]` 就是它）。
+
+启动脚本额外做两件事：
+
+- 先用 **8189** 端口把 `boot.log` 暴露出来。8188 要等 ComfyUI 监听才通，没有这个端口时整个启动过程是黑的；2026-10-29 实测就是靠它才看到 10 分钟里时间花在哪。
+- 检查四个模型文件，逐条打印 `MODEL OK <大小> <路径>` 或 `MODEL MISSING`，不用等到生图时才看到 ComfyUI 的 “value not in list”。
+
+冷启动实测 **~11 分钟**（两次：639 s、657 s），时间几乎全在 ComfyUI 导入核心节点上——代码和 venv 都在网络卷上，几千个 `.py` 从网络文件系统读进来就是这个速度，关掉自定义节点也没变快。所以 `IMAGE_POD_WAKE_TIMEOUT_MS` 默认给了 20 分钟，**画一批图时别中途停 pod**；第一张图还要额外等 20 GB 权重读进显存（124 s），之后每张才 16–20 s。
+
+```bash
+# 让它自己租（没有 IMAGE_POD_ID 时，第一次生图会自动创建）
+IMAGE_POD_ID=
+# 或者指定一台已有 pod
+IMAGE_POD_ID=<pod-id>
+```
+
+只想接一台已经跑着的 ComfyUI，就用 `IMAGE_COMFY_URL=https://<pod-id>-8188.proxy.runpod.net`，此时页面上的生图 GPU 启停按钮不起作用。
+
+### 换成别的工作流
+
+`workflows/qwen-image-2512-api.json` 是普通的 ComfyUI API 格式导出（`/prompt` 收到的那个 JSON）。平台只按 `class_type` 找节点：`UNETLoader`、`LoraLoaderModelOnly`（可选）、`ModelSamplingAuraFlow`、`CLIPLoader`、`VAELoader`、两个 `CLIPTextEncode`（正 / 负）、`EmptySD3LatentImage`、`KSampler`、`VAEDecode`、`SaveImage`。把新工作流导出成 API 格式后，用 `IMAGE_WORKFLOW_PATH` 指过去即可；缺节点会在提交前就报错，不会把半张图算进项目。
+
 ## 环境变量
 
 | 变量 | 必填 | 默认 | 说明 |
@@ -156,6 +215,15 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等 GPU 就绪的超时 |
 | `COMFY_POLL_MS` | 否 | `3000` | 轮询 `/history` 的间隔 |
 | `POD_HOURLY_USD` | 否 | `0.89` | 只用于页面估算，不影响计费 |
+| `IMAGE_POD_ID` | 否 | — | 生图 pod；为空时首次生图自动租一台 |
+| `IMAGE_COMFY_URL` | 否 | — | 外部生图 ComfyUI；设置后禁用生图 pod 管理 |
+| `IMAGE_POD_PAYLOAD_PATH` | 否 | `./workflows/qwen-image-gpu-pod.json` | 创建生图 pod 的请求体 |
+| `IMAGE_WORKFLOW_PATH` | 否 | `./workflows/qwen-image-2512-api.json` | 生图 API 工作流 |
+| `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` | 否 | 工作流里的值 | 模型文件名覆盖；`IMAGE_LORA=` 留空 = 不用 Lightning |
+| `IMAGE_STEPS` / `IMAGE_CFG` | 否 | `4` / `1` | 采样步数与 CFG（不用 Lightning 时约 40 / 4） |
+| `IMAGE_POD_HOURLY_USD` | 否 | `0.89` | 生图 pod 费用估算 |
+| `IMAGE_POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等生图 GPU 就绪超时（冷启动实测约 11 分钟） |
+| `IMAGE_MAX_RUNTIME_MS` | 否 | `600000` | 单张图生成超时 |
 | `R2_ACCOUNT_ID` | 否 | — | Cloudflare 账户 ID（R2 概览页右侧） |
 | `R2_ACCESS_KEY_ID` | 否 | — | R2 API Token 的 Access Key ID |
 | `R2_SECRET_ACCESS_KEY` | 否 | — | R2 API Token 的 Secret（只存服务端） |
@@ -319,6 +387,11 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled） |
 | PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId}` 把资产清单项映射到资产库记录 |
 | POST | `/api/drama/projects/:id/prompts` | `{shotId?}` 按 `<Subject N>` / `<Picture N>` 生成并保存每镜最终提示词；已回传视频的镜头锁定（单镜请求返回 409，批量请求跳过） |
+| GET | `/api/drama/projects/:id/asset-images` | `{enabled, tasks}`：本项目的生图队列（内存态） |
+| POST | `/api/drama/projects/:id/asset-images` | `{subjectKeys?, force?}` 排队生成资产图；不给 `subjectKeys` 就是补齐缺图，返回 202 |
+| POST | `/api/image/tasks/:id/cancel` | 取消排队中 / 生成中的单张图 |
+| GET | `/api/image/pod` | 生图 GPU 状态、运行时长、估算费用 |
+| POST | `/api/image/pod/start` · `/stop` | 启动 / 释放生图 pod（外部模式返回 400） |
 | POST | `/api/drama/projects/:id/confirm` | `{stage, force?}` 手动推进阶段（`assets` / `prompts` / `external` / `videos`）；合成阶段由组装接口自动进入 |
 | POST | `/api/drama/projects/:id/reanalyze` | 用已存原文重新拆镜（仅 draft 且还在分镜阶段） |
 | POST | `/api/drama/projects/:id/start` | 校验并入队 |
@@ -364,9 +437,15 @@ src/lib/drama-schema.js 分镜 JSON 解析、夹取、镜头编辑校验（纯�
 src/lib/drama-refs.js  参考图分配、<Picture N> 提示词组装（纯函数）
 src/lib/llm.js         DeepSeek JSON mode 客户端
 src/lib/ffmpeg.js      ffprobe 探测、concat-copy、归一化重编（spawn、无 shell）
+src/lib/image-workflow.js  按 class_type 改写 Qwen 生图 API 图（纯函数）
+src/lib/image-gen.js   生图 pod 的 Comfy 客户端：唤醒、提交、轮询、取图
+src/lib/asset-images.js 资产图队列 + 提示词模板（六视图 / 场景 / 道具）
 public/              单页前端（lib.js 共用工具，drama.js 短剧页签）
-workflows/           api-base.json（已验证的 26 节点 API 图）、pod 创建 payload
-scripts/             mock-comfy.js、mock-llm.js、smoke.mjs、drama-smoke.mjs
+workflows/           api-base.json（已验证的 26 节点 API 图）、三个 pod 创建 payload、
+                     qwen-image-2512-api.json（生图 API 图）、
+                     qwen-image-{boot,models}.sh（两个 pod 启动脚本的可读版）
+scripts/             mock-comfy.js、mock-llm.js、smoke.mjs、drama-smoke.mjs、
+                     download-qwen-models.mjs（把生图模型下到网络卷）
 test/                node:test 单测
 ```
 

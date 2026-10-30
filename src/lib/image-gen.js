@@ -1,0 +1,171 @@
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { buildImagePrompt, extractImageOutputs } from './image-workflow.js';
+import { RunPod } from './runpod.js';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Asset image generation against its own ComfyUI pod.
+ *
+ * Image generation and video generation are deliberately separated: the H3 pod
+ * rents a 4090 for a 6–7 minute clip, while one Qwen image takes seconds. A
+ * second pod keeps the small, frequent job off the expensive one, and either
+ * pod can be stopped without stopping the other.
+ */
+export class ImageGen {
+  constructor({ runpod, comfyFactory, template, config, store }) {
+    this.runpod = runpod;
+    this.comfyFactory = comfyFactory;
+    this.template = template;
+    this.config = config;
+    this.store = store;
+  }
+
+  get enabled() {
+    return Boolean(this.template && (this.runpod || this.config.comfyUrlOverride));
+  }
+
+  async currentPodId() {
+    const saved = await this.store.readJson(this.config.stateFile ?? 'image-pod.json', {});
+    return saved.podId || this.config.podId || '';
+  }
+
+  /** Comfy client for the image pod, renting/waking it when allowed. */
+  async resolvedComfy() {
+    if (this.config.comfyUrlOverride) {
+      return { comfy: this.comfyFactory(this.config.comfyUrlOverride), podId: null, external: true };
+    }
+    if (!this.runpod) throw new Error('未配置生图 GPU（需要 IMAGE_POD_ID 或 IMAGE_COMFY_URL）');
+    const podId = await this.runpod.ensureRunning(await this.currentPodId());
+    return { comfy: this.comfyFactory(RunPod.urlFor(podId)), podId };
+  }
+
+  async waitReady(comfy, { shouldCancel = () => false } = {}) {
+    const deadline = Date.now() + this.config.wakeTimeoutMs;
+    let announced = false;
+    while (Date.now() < deadline) {
+      if (shouldCancel()) throw Object.assign(new Error('已取消'), { canceled: true });
+      if (await comfy.isReady()) return;
+      if (!announced) {
+        console.log(`[image] 等待生图 ComfyUI 就绪：${comfy.baseUrl}`);
+        announced = true;
+      }
+      await sleep(4000);
+    }
+    throw new Error('等待生图 GPU 启动超时，请检查生图 pod 日志');
+  }
+
+  /**
+   * Generate one image and hand back a temp file path. The caller owns the file
+   * (CharacterLibrary.addImageFromPath renames it into place).
+   */
+  async generate({
+    prompt,
+    negative = '',
+    width,
+    height,
+    seed,
+    steps,
+    cfg,
+    prefix = 'qwen/asset',
+    shouldCancel = () => false
+  } = {}) {
+    const built = buildImagePrompt(this.template, {
+      prompt,
+      negative,
+      width,
+      height,
+      seed,
+      steps,
+      cfg,
+      prefix,
+      unetName: this.config.unetName || undefined,
+      clipName: this.config.clipName || undefined,
+      vaeName: this.config.vaeName || undefined,
+      loraName: this.config.loraName === undefined ? undefined : this.config.loraName,
+      loraStrength: this.config.loraStrength
+    });
+
+    const { comfy, podId } = await this.resolvedComfy();
+    await this.waitReady(comfy, { shouldCancel });
+
+    const promptId = await comfy.submit(built.prompt, 'h3-platform-image');
+    const deadline = Date.now() + this.config.runtimeMs;
+    let output = null;
+    while (Date.now() < deadline) {
+      if (shouldCancel()) throw Object.assign(new Error('已取消'), { canceled: true });
+      const history = await comfy.history(promptId);
+      const entry = history?.[promptId];
+      if (entry) {
+        if (entry.status?.status_str === 'error') {
+          const messages = (entry.status?.messages ?? [])
+            .filter((message) => message[0] === 'execution_error')
+            .map((message) => message[1]?.exception_message)
+            .filter(Boolean);
+          throw new Error(messages[0] ?? 'ComfyUI 生图失败');
+        }
+        const images = extractImageOutputs(entry);
+        if (images.length) {
+          output = images[0];
+          break;
+        }
+        if (entry.status?.status_str === 'success') throw new Error('生图完成但没有图片输出');
+      }
+      await sleep(this.config.pollMs);
+    }
+    if (!output) throw new Error('生图超时，请检查生图 pod 队列');
+
+    const res = await comfy.download(output);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    const temp = this.store.path('characters', '.tmp', `${crypto.randomUUID()}.png`);
+    await fsp.mkdir(path.dirname(temp), { recursive: true });
+    await fsp.writeFile(temp, buffer);
+
+    return { file: temp, bytes: buffer.length, params: built.params, promptId, podId };
+  }
+
+  async status() {
+    if (this.config.comfyUrlOverride) {
+      let ready = false;
+      try {
+        ready = await this.comfyFactory(this.config.comfyUrlOverride).isReady();
+      } catch {}
+      return { mode: 'external', status: ready ? 'running' : 'unreachable', podId: null, url: this.config.comfyUrlOverride };
+    }
+    if (!this.runpod) return { mode: 'none', status: 'unconfigured', podId: null, url: null };
+
+    const podId = await this.currentPodId();
+    if (!podId) return { mode: 'managed', status: 'absent', podId: null, url: null };
+    const pod = await this.runpod.getPod(podId);
+    if (!pod) return { mode: 'managed', status: 'deleted', podId, url: null };
+
+    const saved = await this.store.readJson(this.config.stateFile ?? 'image-pod.json', {});
+    const startedAt = saved.podId === podId ? saved.startedAt ?? null : null;
+    let status = 'stopped';
+    if (pod.desiredStatus === 'RUNNING') {
+      status = (await this.reachable(podId)) ? 'running' : 'starting';
+    }
+    const runningHours = status === 'running' && startedAt ? (Date.now() - startedAt) / 3_600_000 : 0;
+    return {
+      mode: 'managed',
+      status,
+      podId,
+      url: RunPod.urlFor(podId),
+      startedAt,
+      runningHours: Number(runningHours.toFixed(2)),
+      estimatedUsd: Number((runningHours * this.config.hourlyUsd).toFixed(2)),
+      hourlyUsd: this.config.hourlyUsd
+    };
+  }
+
+  async reachable(podId, timeoutMs = 3000) {
+    try {
+      const res = await fetch(`${RunPod.urlFor(podId)}/system_stats`, { signal: AbortSignal.timeout(timeoutMs) });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+}

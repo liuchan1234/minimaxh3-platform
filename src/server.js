@@ -16,6 +16,7 @@ import {
   signSession,
   verifySession
 } from './auth.js';
+import { AssetImageRunner } from './lib/asset-images.js';
 import { Assets } from './lib/assets.js';
 import { CharacterLibrary, SCENE_VIEWS, SIX_VIEWS } from './lib/characters.js';
 import { Comfy, comfyUrlFor } from './lib/comfy.js';
@@ -23,6 +24,7 @@ import { DramaRunner } from './lib/drama-runner.js';
 import { DramaManager, MANUAL_START_ERROR, STAGES } from './lib/drama.js';
 import { normalizeStoryboard, parseStoryboard } from './lib/drama-schema.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
+import { ImageGen } from './lib/image-gen.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
 import { EXTENSIONS, decodeUploadName, looksLike, safeName } from './lib/media.js';
@@ -70,6 +72,26 @@ const config = {
     model: env.DEEPSEEK_MODEL ?? 'deepseek-chat',
     timeoutMs: Number(env.DEEPSEEK_TIMEOUT_MS ?? 90_000)
   },
+  // Asset image generation runs on its own pod: one Qwen image takes seconds,
+  // while an H3 clip takes minutes, so sharing a GPU would stall both.
+  image: {
+    podId: env.IMAGE_POD_ID ?? '',
+    payloadPath: path.resolve(env.IMAGE_POD_PAYLOAD_PATH ?? path.join(root, 'workflows', 'qwen-image-gpu-pod.json')),
+    workflowPath: path.resolve(env.IMAGE_WORKFLOW_PATH ?? path.join(root, 'workflows', 'qwen-image-2512-api.json')),
+    comfyUrlOverride: env.IMAGE_COMFY_URL ? env.IMAGE_COMFY_URL.replace(/\/+$/, '') : '',
+    stateFile: 'image-pod.json',
+    hourlyUsd: Number(env.IMAGE_POD_HOURLY_USD ?? 0.89),
+    pollMs: Number(env.IMAGE_POLL_MS ?? 3000),
+    wakeTimeoutMs: Number(env.IMAGE_POD_WAKE_TIMEOUT_MS ?? 20 * 60 * 1000),
+    runtimeMs: Number(env.IMAGE_MAX_RUNTIME_MS ?? 10 * 60 * 1000),
+    steps: env.IMAGE_STEPS ? Number(env.IMAGE_STEPS) : undefined,
+    cfg: env.IMAGE_CFG ? Number(env.IMAGE_CFG) : undefined,
+    unetName: env.IMAGE_UNET ?? '',
+    clipName: env.IMAGE_CLIP ?? '',
+    vaeName: env.IMAGE_VAE ?? '',
+    loraName: env.IMAGE_LORA === undefined ? undefined : env.IMAGE_LORA,
+    loraStrength: env.IMAGE_LORA_STRENGTH ? Number(env.IMAGE_LORA_STRENGTH) : 1
+  },
   ffmpeg: {
     bin: env.FFMPEG_BIN ?? 'ffmpeg',
     probeBin: env.FFPROBE_BIN ?? 'ffprobe',
@@ -108,7 +130,19 @@ if (!config.apiKey && !config.comfyUrlOverride) {
 const store = new Store(config.dataDir);
 const template = JSON.parse(await fsp.readFile(config.templatePath, 'utf8'));
 
+// Asset images are optional: a missing or unreadable graph disables 生图 without
+// taking the video workbench down with it.
+let imageTemplate = null;
+try {
+  imageTemplate = JSON.parse(await fsp.readFile(config.image.workflowPath, 'utf8'));
+} catch (err) {
+  console.error(`[config] 生图工作流读取失败：${config.image.workflowPath}（${err.message}），生图已禁用`);
+}
+
 const runpod = config.apiKey ? new RunPod({ apiKey: config.apiKey, store, payloadPath: config.payloadPath }) : null;
+const imageRunpod = config.apiKey
+  ? new RunPod({ apiKey: config.apiKey, store, payloadPath: config.image.payloadPath, stateFile: config.image.stateFile })
+  : null;
 
 const r2 = r2Configured ? new R2(config.r2) : null;
 const assets = new Assets({ store, r2, maxBytes: config.maxUploadBytes });
@@ -121,7 +155,23 @@ const characters = new CharacterLibrary({
 });
 const drama = new DramaManager({ store, characters, config });
 const ffmpeg = new Ffmpeg(config.ffmpeg);
-const dramaRunner = new DramaRunner({ drama, characters, ffmpeg, config });
+
+const imageGen = new ImageGen({
+  runpod: imageRunpod,
+  comfyFactory: (url) => new Comfy(url),
+  template: imageTemplate,
+  config: config.image,
+  store
+});
+const assetImages = new AssetImageRunner({
+  drama,
+  characters,
+  imageGen,
+  store,
+  config: config.image
+});
+
+const dramaRunner = new DramaRunner({ drama, characters, ffmpeg, config, assetImages });
 const llm = new DeepSeekClient(config.deepseek);
 
 const jobs = new JobManager({
@@ -346,6 +396,7 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
       characterImagesPerShot: config.drama.characterImagesPerShot,
+      imageGen: assetImages.enabled,
       stages: STAGES,
       sheetViews: SIX_VIEWS,
       sceneViews: SCENE_VIEWS
@@ -690,6 +741,48 @@ app.post('/api/pod/stop', requireAuth, async (req, res) => {
     // Release the pod instead of leaving it bound to a host that may never free up.
     await runpod.terminate(podId);
     await store.writeJson('pod.json', { podId: '', stoppedAt: Date.now(), updatedAt: Date.now() });
+    res.json({ ok: true, podId, released: true });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------- image pod
+
+app.get('/api/image/pod', requireAuth, async (req, res) => {
+  try {
+    res.json(await imageGen.status());
+  } catch (err) {
+    res.status(502).json({ error: `查询生图 pod 失败：${err.message}` });
+  }
+});
+
+app.post('/api/image/pod/start', requireAuth, async (req, res) => {
+  if (config.image.comfyUrlOverride) return res.status(400).json({ error: '外部模式不支持启动 pod' });
+  if (!imageRunpod) return res.status(400).json({ error: '未配置 RUNPOD_API_KEY' });
+  try {
+    const podId = await imageRunpod.ensureRunning(await imageGen.currentPodId(), { manual: true });
+    const saved = await store.readJson(config.image.stateFile, {});
+    if (saved.podId !== podId) {
+      await store.writeJson(config.image.stateFile, { podId, startedAt: Date.now(), updatedAt: Date.now() });
+    }
+    res.json({ ok: true, podId });
+  } catch (err) {
+    if (RunPod.isCapacityError(err)) {
+      return res.status(503).json({ error: '当前数据中心没有空闲的 4090 可租，稍后再点一次启动（本次未产生 GPU 费用）' });
+    }
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.post('/api/image/pod/stop', requireAuth, async (req, res) => {
+  if (config.image.comfyUrlOverride) return res.status(400).json({ error: '外部模式不支持停止 pod' });
+  if (!imageRunpod) return res.status(400).json({ error: '未配置 RUNPOD_API_KEY' });
+  try {
+    const podId = await imageGen.currentPodId();
+    if (!podId) return res.status(400).json({ error: '还没有生图 pod' });
+    await imageRunpod.terminate(podId);
+    await store.writeJson(config.image.stateFile, { podId: '', stoppedAt: Date.now(), updatedAt: Date.now() });
     res.json({ ok: true, podId, released: true });
   } catch (err) {
     res.status(502).json({ error: err.message });
@@ -1110,6 +1203,38 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
   }
 });
 
+// Asset images: queue Qwen generations for missing plan subjects. The task list
+// is in-memory, but a finished image is persisted into the character library,
+// so a restart only loses the progress display, never the picture.
+app.get('/api/drama/projects/:id/asset-images', requireAuth, (req, res) => {
+  const project = projectOr404(req, res);
+  if (!project) return;
+  res.json({ enabled: assetImages.enabled, tasks: assetImages.list(project.id) });
+});
+
+app.post('/api/drama/projects/:id/asset-images', requireAuth, (req, res, next) => {
+  const project = projectOr404(req, res);
+  if (!project) return;
+  if (!assetImages.enabled) {
+    return res.status(503).json({
+      error: '生图未启用：需要 RUNPOD_API_KEY（或 IMAGE_COMFY_URL），且启动日志里不能有「生图工作流读取失败」'
+    });
+  }
+  try {
+    const tasks = assetImages.start(project, {
+      subjectKeys: Array.isArray(req.body?.subjectKeys) ? req.body.subjectKeys.map(String) : null,
+      force: Boolean(req.body?.force)
+    });
+    res.status(202).json({ enabled: true, tasks });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/image/tasks/:id/cancel', requireAuth, (req, res) => {
+  res.json({ ok: assetImages.cancel(req.params.id) });
+});
+
 app.post('/api/drama/projects/:id/prompts', requireAuth, async (req, res, next) => {
   try {
     const project = projectOr404(req, res);
@@ -1214,7 +1339,7 @@ app.post('/api/drama/projects/:id/start', requireAuth, async (req, res, next) =>
     if (!ffmpegAvailable) {
       return res.status(503).json({ error: '服务器未安装 ffmpeg，无法合成短剧' });
     }
-    const job = await drama.start(project, jobs);
+    const job = await drama.start(project, jobs, { allowMissingImages: assetImages.enabled });
     res.status(202).json({ project: drama.publicView(project), jobId: job.id });
   } catch (err) {
     next(err);
@@ -1231,7 +1356,7 @@ app.post('/api/drama/projects/:id/resume', requireAuth, async (req, res, next) =
     if (!ffmpegAvailable) {
       return res.status(503).json({ error: '服务器未安装 ffmpeg，无法合成短剧' });
     }
-    const job = await drama.start(project, jobs);
+    const job = await drama.start(project, jobs, { allowMissingImages: assetImages.enabled });
     res.status(202).json({ project: drama.publicView(project), jobId: job.id });
   } catch (err) {
     next(err);

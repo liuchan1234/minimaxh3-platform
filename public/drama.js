@@ -63,7 +63,12 @@ const state = {
   pickSelected: null,
   pickAssets: [],
   pickLoading: false,
-  pickError: ''
+  pickError: '',
+  // Qwen asset-image tasks for the open project (server-side queue mirror).
+  imageTasks: [],
+  imageSig: '',
+  imagePod: null,
+  imagePodAt: 0
 };
 
 const newId = () => (globalThis.crypto?.randomUUID
@@ -231,6 +236,18 @@ export async function refreshDrama() {
       closeWorkspace({ skipConfirm: true });
       return;
     }
+    // Image tasks are cheap to poll and drive their own progress strip; fetch
+    // them even while the project detail waits for an idle editor.
+    if (state.config?.drama?.imageGen) {
+      const tasks = await api(`/api/drama/projects/${state.currentId}/asset-images`).catch(() => null);
+      if (tasks) setImageTasks(tasks.tasks ?? []);
+      // The image pod costs money while it runs, so its state belongs on the
+      // asset screen; 30s is enough for a pod that takes minutes to boot.
+      if (state.current && viewedStage(state.current) === 'assets') {
+        await refreshImagePod();
+      }
+    }
+
     // Never replace inputs under the user's cursor.
     if (state.dirty || state.editing || state.busy.size) return;
     const active = ACTIVE.has(summary.status);
@@ -255,6 +272,8 @@ function openWorkspace(project) {
   state.expandedShots.clear();
   state.externalChecked.clear();
   state.videoErrors.clear();
+  state.imageTasks = [];
+  state.imageSig = '';
   state.detailError = '';
   state.pendingDetail = null;
   state.panelSig = '';
@@ -284,6 +303,8 @@ function closeWorkspace({ skipConfirm = false } = {}) {
   state.expandedShots.clear();
   state.externalChecked.clear();
   state.videoErrors.clear();
+  state.imageTasks = [];
+  state.imageSig = '';
   $('drama-detail').classList.add('hidden');
   $('drama-list-view').classList.remove('hidden');
   renderProjects();
@@ -600,6 +621,102 @@ function applyDetail(project, { force = false } = {}) {
   renderDetail({ force: true });
 }
 
+// ------------------------------------------------------- asset image tasks
+
+const imageTaskSig = (tasks) => tasks
+  .map((task) => `${task.id}:${task.status}:${task.progress}`)
+  .join('|');
+
+function setImageTasks(tasks) {
+  const sig = imageTaskSig(tasks);
+  state.imageTasks = tasks;
+  if (sig === state.imageSig) return;
+  state.imageSig = sig;
+  if (!state.current || state.screen !== 'project') return;
+  if (state.dirty || state.editing || state.busy.size) return;
+  const viewed = state.current.mode === 'manual' ? viewedStage(state.current) : 'auto';
+  if (viewed !== 'assets') return;
+  state.panelSig = '';
+  renderStage(state.current, { force: true });
+}
+
+/** Newest task for one plan subject, if the queue has touched it. */
+function imageTaskFor(key) {
+  let found = null;
+  for (const task of state.imageTasks) {
+    if (task.subjectKey === key) found = task;
+  }
+  return found;
+}
+
+const IMAGE_STATUS = {
+  queued: '排队中',
+  running: '生成中',
+  done: '已出图',
+  failed: '失败',
+  canceled: '已取消'
+};
+
+async function startAssetImages(subjectKeys = null) {
+  if (!state.current) return;
+  try {
+    const res = await api(`/api/drama/projects/${state.current.id}/asset-images`, {
+      method: 'POST',
+      body: subjectKeys ? { subjectKeys } : {}
+    });
+    state.imageTasks = res.tasks ?? [];
+    state.imageSig = imageTaskSig(state.imageTasks);
+    renderStage(state.current, { force: true });
+    toast(`已排队 ${res.tasks?.length ?? 0} 张图；生图 GPU 启动后开始，完成后自动进资产库`, { timeout: 5000 });
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function refreshImagePod({ force = false } = {}) {
+  if (!state.config?.drama?.imageGen) return;
+  if (!force && Date.now() - state.imagePodAt < 30_000) return;
+  const before = state.imagePod?.status ?? null;
+  try {
+    state.imagePod = await api('/api/image/pod');
+  } catch {
+    state.imagePod = { status: 'unreachable' };
+  }
+  state.imagePodAt = Date.now();
+  if (before === state.imagePod.status) return;
+  if (!state.current || viewedStage(state.current) !== 'assets') return;
+  if (state.dirty || state.editing || state.busy.size) return;
+  state.panelSig = '';
+  renderStage(state.current, { force: true });
+}
+
+function imagePodLabel() {
+  const pod = state.imagePod;
+  if (!pod) return '状态未知';
+  if (pod.status === 'running') {
+    const price = Number(pod.hourlyUsd) > 0 ? ` · $${Number(pod.hourlyUsd).toFixed(2)}/小时` : '';
+    return `运行中${price}`;
+  }
+  if (pod.status === 'starting') return '启动中';
+  if (pod.status === 'stopped' || pod.status === 'absent' || pod.status === 'deleted') return '已停止';
+  if (pod.status === 'unreachable') return '连不上';
+  return '未配置';
+}
+
+async function controlImagePod(verb) {
+  const pending = state.imageTasks.filter((task) => ['queued', 'running'].includes(task.status)).length;
+  if (verb === 'stop' && pending && !confirm(`还有 ${pending} 张图没生成完，停止 GPU 会中断它们，继续？`)) return;
+  try {
+    await api(`/api/image/pod/${verb}`, { method: 'POST' });
+    toast(verb === 'start' ? '正在启动生图 GPU，第一次要等模型和 ComfyUI 起来' : '已释放生图 GPU');
+  } catch (err) {
+    showError(err.message);
+  }
+  await refreshImagePod({ force: true });
+  state.panelSig = '';
+  if (state.current) renderStage(state.current, { force: true });
+}
+
 async function reloadDetail() {
   if (!state.currentId) return;
   const project = await api(`/api/drama/projects/${state.currentId}`);
@@ -742,7 +859,19 @@ function renderAssetsStage(project, readOnly) {
   const hint = missing.length
     ? `还有 ${missing.length} 个资产缺图。补图后才能在镜头里绑定并生成提示词。`
     : '资产图片齐了。确认后进入逐镜提示词阶段。';
-  showPanel('detail-assets', stageHeading('资产', hint) + assetPlanBlock(project, { readOnly }));
+  const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
+  const podRunning = ['running', 'starting'].includes(state.imagePod?.status);
+  const podControl = canGen
+    ? `<span class="muted tiny">生图 GPU：${escapeHtml(imagePodLabel())}</span>
+       <button class="btn ghost sm" type="button" data-action="${podRunning ? 'image-pod-stop' : 'image-pod-start'}">${podRunning ? '停止' : '启动'}</button>`
+    : '';
+  const extra = [
+    canGen && missing.length
+      ? `<button class="btn ghost sm" type="button" data-action="gen-assets-missing">AI 补齐 ${missing.length} 项缺图</button>`
+      : '',
+    podControl
+  ].join('');
+  showPanel('detail-assets', stageHeading('资产', hint, extra) + assetPlanBlock(project, { readOnly }));
 }
 
 function renderPromptsStage(project, readOnly) {
@@ -1030,8 +1159,12 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
       ${missing.length > 6 ? '…' : ''}。补图后本镜提示词才能引用它们。</p>`
     : '';
 
+  const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
+
   const rows = plan.subjects.map((subject) => {
     const kind = subject.kind ?? 'character';
+    const task = imageTaskFor(subject.key);
+    const taskRunning = Boolean(task) && ['queued', 'running'].includes(task.status);
     const views = planViews(subject);
     const viewText = views.length
       ? ` · ${views.map((view) => VIEW_LABEL[view] ?? view).join(' / ')}`
@@ -1064,6 +1197,14 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
     const libraryState = subject.inLibrary
       ? '<span class="muted tiny">已在资产库</span>'
       : '<span class="muted tiny">上传 / 选择后自动加入资产库</span>';
+    const gen = canGen
+      ? `<button class="ghost small" type="button" data-action="gen-asset" data-key="${escapeHtml(subject.key)}"${taskRunning ? ' disabled' : ''}>${subject.hasImage ? 'AI 重生' : 'AI 生图'}</button>`
+      : '';
+    const genState = taskRunning
+      ? `<span class="muted tiny">${IMAGE_STATUS[task.status] ?? task.status}</span>`
+      : task?.status === 'failed'
+        ? `<span class="prompt-stale" title="${escapeHtml(task.error ?? '')}">生图失败</span>`
+        : '';
     const prompt = subject.imagePrompt
       ? `<details class="plan-prompt">
           <summary>绘图提示词</summary>
@@ -1081,17 +1222,27 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
           ${subject.missing ? '<span class="prompt-stale">缺图</span>' : ''}
         </div>
         <div class="plan-thumbs">${thumbs || '<span class="muted tiny">还没有图片</span>'}</div>
-        <div class="plan-actions">${upload}${viewPicker}${pick}${libraryState}</div>
+        <div class="plan-actions">${upload}${viewPicker}${pick}${gen}${genState}${libraryState}</div>
         ${prompt}
       </div>
     `;
   }).join('');
+
+  const activeTask = state.imageTasks.find((task) => task.projectId === project.id && task.status === 'running')
+    ?? state.imageTasks.find((task) => task.projectId === project.id && task.status === 'queued');
+  const pending = state.imageTasks.filter((task) => (
+    task.projectId === project.id && ['queued', 'running'].includes(task.status)
+  )).length;
+  const taskStrip = activeTask
+    ? `<p class="plan-tasks"><span class="spinner" aria-hidden="true"></span>生图队列 ${pending} 张，正在处理「${escapeHtml(activeTask.name)}」。完成后自动进资产库并刷新。</p>`
+    : '';
 
   return `
     <div class="plan-head">
       <b>资产清单</b>
       <span class="muted tiny">${plan.summary.withImage}/${plan.summary.total} 项有图${plan.summary.missing ? ` · 缺 ${plan.summary.missing}` : ''}</span>
     </div>
+    ${taskStrip}
     ${warning}
     ${rows}
   `;
@@ -1895,6 +2046,10 @@ function bind() {
     }
     if (action === 'export-prompts') return exportPrompts(state.current);
     if (action === 'reanalyze') return reanalyzeProject();
+    if (action === 'gen-asset') return startAssetImages([button.dataset.key]);
+    if (action === 'gen-assets-missing') return startAssetImages(null);
+    if (action === 'image-pod-start') return controlImagePod('start');
+    if (action === 'image-pod-stop') return controlImagePod('stop');
     if (action === 'stage') return confirmStage(button.dataset.stage, button.dataset.force === '1');
     if (action === 'gen-prompts') return generatePrompts();
     if (action === 'start') return startProject();

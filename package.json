@@ -14,6 +14,7 @@
     "mock-llm": "node scripts/mock-llm.js",
     "smoke": "node scripts/smoke.mjs",
     "smoke:drama": "node scripts/drama-smoke.mjs",
+    "models": "node scripts/download-qwen-models.mjs",
     "test": "node --test"
   },
   "dependencies": {

@@ -7,12 +7,14 @@ import { characterUploadName, composeShotPrompt, resolveShotReferences } from '.
  * the shared single-shot code path, persist after every shot, then concatenate.
  */
 export class DramaRunner {
-  constructor({ drama, characters, ffmpeg, config }) {
+  constructor({ drama, characters, ffmpeg, config, assetImages = null }) {
     this.drama = drama;
     this.characters = characters;
     this.ffmpeg = ffmpeg;
     this.config = config;
     this.dramaConfig = config.drama ?? {};
+    // Optional: the Qwen image pod that fills the asset plan before filming.
+    this.assetImages = assetImages;
   }
 
   async run(job, jobManager) {
@@ -28,6 +30,25 @@ export class DramaRunner {
     if (!ffmpegReady) {
       await this.failProject(project, job, jobManager, '服务器未安装 ffmpeg，无法合成短剧');
       return;
+    }
+
+    if (this.assetImages?.enabled) {
+      const missing = this.drama.assetPlanView(project).missing;
+      if (missing.length) {
+        console.log(`[drama] 先补 ${missing.length} 个资产图片：${missing.map((s) => s.name).join('、')}`);
+        await jobManager.touch(job, { status: 'waking' });
+        const tasks = await this.assetImages.fillMissing(project, {
+          onProgress: ({ done, total }) => {
+            job.progress = { completed: Math.min(done, project.shots?.length ?? 0), total: project.shots?.length ?? 0 };
+          }
+        });
+        const failed = tasks.find((task) => task.status !== 'done');
+        if (failed) {
+          await this.failProject(project, job, jobManager, `资产「${failed.name}」生图失败：${failed.error ?? '未知错误'}`);
+          return;
+        }
+        await this.drama.refreshAssets(project);
+      }
     }
 
     const pending = (project.shots ?? []).filter((shot) => shot.status !== 'done');
