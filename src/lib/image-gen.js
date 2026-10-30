@@ -21,6 +21,16 @@ export class ImageGen {
     this.template = template;
     this.config = config;
     this.store = store;
+    // Idle bookkeeping for the auto-stop watcher. Not persisted: the pod's own
+    // startedAt in the state file is the baseline after a restart.
+    this.lastUsedAt = 0;
+    this.idleTimer = null;
+    this.stopping = false;
+  }
+
+  /** Mark the image pod as in use, resetting the idle clock. */
+  touch() {
+    this.lastUsedAt = Date.now();
   }
 
   get enabled() {
@@ -72,58 +82,121 @@ export class ImageGen {
     prefix = 'qwen/asset',
     shouldCancel = () => false
   } = {}) {
-    const built = buildImagePrompt(this.template, {
-      prompt,
-      negative,
-      width,
-      height,
-      seed,
-      steps,
-      cfg,
-      prefix,
-      unetName: this.config.unetName || undefined,
-      clipName: this.config.clipName || undefined,
-      vaeName: this.config.vaeName || undefined,
-      loraName: this.config.loraName === undefined ? undefined : this.config.loraName,
-      loraStrength: this.config.loraStrength
-    });
+    this.touch();
+    try {
+      const built = buildImagePrompt(this.template, {
+        prompt,
+        negative,
+        width,
+        height,
+        seed,
+        steps,
+        cfg,
+        prefix,
+        unetName: this.config.unetName || undefined,
+        clipName: this.config.clipName || undefined,
+        vaeName: this.config.vaeName || undefined,
+        loraName: this.config.loraName === undefined ? undefined : this.config.loraName,
+        loraStrength: this.config.loraStrength
+      });
 
-    const { comfy, podId } = await this.resolvedComfy();
-    await this.waitReady(comfy, { shouldCancel });
+      const { comfy, podId } = await this.resolvedComfy();
+      await this.waitReady(comfy, { shouldCancel });
 
-    const promptId = await comfy.submit(built.prompt, 'h3-platform-image');
-    const deadline = Date.now() + this.config.runtimeMs;
-    let output = null;
-    while (Date.now() < deadline) {
-      if (shouldCancel()) throw Object.assign(new Error('已取消'), { canceled: true });
-      const history = await comfy.history(promptId);
-      const entry = history?.[promptId];
-      if (entry) {
-        if (entry.status?.status_str === 'error') {
-          const messages = (entry.status?.messages ?? [])
-            .filter((message) => message[0] === 'execution_error')
-            .map((message) => message[1]?.exception_message)
-            .filter(Boolean);
-          throw new Error(messages[0] ?? 'ComfyUI 生图失败');
+      const promptId = await comfy.submit(built.prompt, 'h3-platform-image');
+      const deadline = Date.now() + this.config.runtimeMs;
+      let output = null;
+      while (Date.now() < deadline) {
+        if (shouldCancel()) throw Object.assign(new Error('已取消'), { canceled: true });
+        const history = await comfy.history(promptId);
+        const entry = history?.[promptId];
+        if (entry) {
+          if (entry.status?.status_str === 'error') {
+            const messages = (entry.status?.messages ?? [])
+              .filter((message) => message[0] === 'execution_error')
+              .map((message) => message[1]?.exception_message)
+              .filter(Boolean);
+            throw new Error(messages[0] ?? 'ComfyUI 生图失败');
+          }
+          const images = extractImageOutputs(entry);
+          if (images.length) {
+            output = images[0];
+            break;
+          }
+          if (entry.status?.status_str === 'success') throw new Error('生图完成但没有图片输出');
         }
-        const images = extractImageOutputs(entry);
-        if (images.length) {
-          output = images[0];
-          break;
-        }
-        if (entry.status?.status_str === 'success') throw new Error('生图完成但没有图片输出');
+        await sleep(this.config.pollMs);
       }
-      await sleep(this.config.pollMs);
+      if (!output) throw new Error('生图超时，请检查生图 pod 队列');
+
+      const res = await comfy.download(output);
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const temp = this.store.path('characters', '.tmp', `${crypto.randomUUID()}.png`);
+      await fsp.mkdir(path.dirname(temp), { recursive: true });
+      await fsp.writeFile(temp, buffer);
+
+      return { file: temp, bytes: buffer.length, params: built.params, promptId, podId };
+    } finally {
+      // Start the idle clock when the GPU is free again, not when it got busy.
+      this.touch();
     }
-    if (!output) throw new Error('生图超时，请检查生图 pod 队列');
+  }
 
-    const res = await comfy.download(output);
-    const buffer = Buffer.from(await res.arrayBuffer());
-    const temp = this.store.path('characters', '.tmp', `${crypto.randomUUID()}.png`);
-    await fsp.mkdir(path.dirname(temp), { recursive: true });
-    await fsp.writeFile(temp, buffer);
+  /**
+   * Stop the managed image pod after `idleStopMs` without work. Image pods bill
+   * by the minute and asset batches arrive in bursts, so an idle one is pure
+   * burn. Never touches an external ComfyUI and never stops mid-queue.
+   */
+  async stopIfIdle({ isBusy = () => false } = {}) {
+    const idleMs = Number(this.config.idleStopMs ?? 0);
+    if (!(idleMs > 0) || !this.runpod || this.config.comfyUrlOverride || this.stopping) return null;
+    if (isBusy()) return null;
 
-    return { file: temp, bytes: buffer.length, params: built.params, promptId, podId };
+    const podId = await this.currentPodId();
+    if (!podId) return null;
+
+    const state = await this.store.readJson(this.config.stateFile ?? 'image-pod.json', {});
+    const startedAt = state.podId === podId ? Number(state.startedAt) || 0 : 0;
+    const since = Math.max(Number(this.lastUsedAt) || 0, startedAt);
+    if (!since || Date.now() - since < idleMs) return null;
+
+    const current = await this.status();
+    if (!['running', 'starting'].includes(current.status)) return null;
+    // Re-check: an image task may have been queued while status() was in flight.
+    if (isBusy()) return null;
+
+    this.stopping = true;
+    try {
+      await this.runpod.terminate(podId);
+      await this.store.writeJson(this.config.stateFile ?? 'image-pod.json', {
+        podId: '',
+        stoppedAt: Date.now(),
+        autoStoppedAt: Date.now(),
+        updatedAt: Date.now()
+      });
+      this.lastUsedAt = 0;
+      console.log(
+        `[image] 生图 GPU 空闲 ${Math.round((Date.now() - since) / 60000)} 分钟，已自动停机释放 ${podId}`
+      );
+      return podId;
+    } catch (err) {
+      console.error(`[image] 自动停机失败：${err.message}`);
+      return null;
+    } finally {
+      this.stopping = false;
+    }
+  }
+
+  /** Poll stopIfIdle once a minute. No-op when IMAGE_IDLE_STOP_MINUTES is 0. */
+  startIdleWatcher({ isBusy = () => false, intervalMs = 60_000 } = {}) {
+    if (!(Number(this.config.idleStopMs ?? 0) > 0)) return null;
+    if (this.idleTimer) return this.idleTimer;
+    const every = Math.max(15_000, Number(intervalMs) || 60_000);
+    this.idleTimer = setInterval(() => {
+      this.stopIfIdle({ isBusy }).catch((err) => console.error(`[image] 空闲检查失败：${err.message}`));
+    }, every);
+    if (typeof this.idleTimer.unref === 'function') this.idleTimer.unref();
+    return this.idleTimer;
   }
 
   async status() {
@@ -156,7 +229,10 @@ export class ImageGen {
       startedAt,
       runningHours: Number(runningHours.toFixed(2)),
       estimatedUsd: Number((runningHours * this.config.hourlyUsd).toFixed(2)),
-      hourlyUsd: this.config.hourlyUsd
+      hourlyUsd: this.config.hourlyUsd,
+      idleStopMinutes: Number(this.config.idleStopMs ?? 0) > 0
+        ? Math.round(Number(this.config.idleStopMs) / 60_000)
+        : 0
     };
   }
 

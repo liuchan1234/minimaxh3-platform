@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { characterUploadName, composeShotPrompt, resolveShotReferences } from './drama-refs.js';
+import { characterUploadName, composeShotPrompt, resolveShotReferences, sceneKeys } from './drama-refs.js';
 
 /**
  * Executes one drama Job: wake the pod once, generate each unfinished shot with
@@ -137,12 +137,55 @@ export class DramaRunner {
     console.log(`[drama] 完成 ${project.id}，${project.shots.length} 镜`);
   }
 
+  /**
+   * The previous shot's finished clip, usable as ref_video_0 so the model keeps
+   * faces, costume, lighting and blocking across the cut. Only within the same
+   * scene: after a location change the old frame would leak into the new set.
+   * Every check failing just means "no reference video", never a failed shot.
+   */
+  async continuityClip(jobManager, comfy, project, shot, uploadCache) {
+    if (!this.dramaConfig.chainShotRefs) return null;
+
+    const previous = (project.shots ?? [])
+      .filter((candidate) => candidate.index < shot.index)
+      .sort((a, b) => b.index - a.index)[0];
+    if (!previous || previous.status !== 'done' || !previous.result) return null;
+
+    const scenes = sceneKeys(project, shot);
+    if (!scenes.size) return null;
+    const shared = [...sceneKeys(project, previous)].some((key) => scenes.has(key));
+    if (!shared) return null;
+
+    const file = this.drama.clipPath(project.id, previous.id);
+    const exists = await fsp.access(file).then(() => true).catch(() => false);
+    if (!exists) return null;
+
+    const cacheKey = `clip:${previous.id}`;
+    let uploaded = uploadCache.get(cacheKey);
+    if (!uploaded) {
+      const name = `drama_${String(project.id).replace(/-/g, '').slice(0, 8)}_${String(previous.id)
+        .replace(/-/g, '')
+        .slice(0, 8)}_prev.mp4`;
+      uploaded = await jobManager.uploadEntry(comfy, { filePath: file }, name);
+      uploadCache.set(cacheKey, uploaded);
+    }
+    console.log(`[drama] ${project.id} 第 ${shot.index} 镜承接第 ${previous.index} 镜参考视频`);
+    return uploaded;
+  }
+
   /** Returns true on success, false when the whole project stopped. */
   async runShot(job, jobManager, comfy, project, shot, uploadCache, deadline) {
     const refs = resolveShotReferences(project, shot, {
       perCharacter: this.dramaConfig.characterImagesPerShot ?? 2,
       maxImages: 9
     });
+
+    let video = null;
+    try {
+      video = await this.continuityClip(jobManager, comfy, project, shot, uploadCache);
+    } catch (err) {
+      console.warn(`[drama] 第 ${shot.index} 镜参考视频上传失败，改为无参考生成：${err.message}`);
+    }
 
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -180,7 +223,7 @@ export class DramaRunner {
           images.push(uploaded);
         }
 
-        const prompt = composeShotPrompt(project, shot, refs);
+        const prompt = composeShotPrompt(project, shot, refs, { continuity: Boolean(video) });
         const shotDeadline = Math.min(
           deadline,
           Date.now() + (this.dramaConfig.shotMaxRuntimeMs ?? 20 * 60 * 1000)
@@ -191,6 +234,7 @@ export class DramaRunner {
           jobId: `${project.id.slice(0, 8)}-${shot.id.slice(0, 8)}`,
           prompt,
           images,
+          video,
           params: { ...project.params, duration: shot.duration, seed: shot.seed },
           deadline: shotDeadline,
           shouldCancel: () => job.cancelRequested,

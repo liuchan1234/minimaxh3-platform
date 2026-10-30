@@ -17,6 +17,7 @@ const config = {
     maxCharacters: 6,
     characterImagesPerShot: 2,
     concatMode: 'auto',
+    chainShotRefs: true,
     shotMaxRuntimeMs: 1_200_000,
     projectMaxRuntimeMs: 10_800_000
   }
@@ -145,6 +146,49 @@ test('角色定妆图只上传一次并作为参考图传入', async () => {
   assert.equal(calls.generates.length, 2);
   assert.equal(calls.generates[0].images.length, 1);
   assert.equal(calls.generates[1].images.length, 1);
+  await cleanup();
+});
+
+test('同场景相邻镜头把上一镜成片作为 ref_video_0', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup();
+  const board = storyboard(2);
+  board.shots = board.shots.map((item) => ({ ...item, subjectKeys: ['scene:客厅-夜'] }));
+  board.assetPlan = { subjects: [{ key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(calls.generates[0].video, null);
+  assert.equal(
+    calls.generates[1].video,
+    `drama_${project.id.replace(/-/g, '').slice(0, 8)}_${project.shots[0].id.replace(/-/g, '').slice(0, 8)}_prev.mp4`
+  );
+  assert.equal(calls.uploads.length, 1);
+  assert.equal(calls.uploads[0].entry.filePath, drama.clipPath(project.id, project.shots[0].id));
+  assert.doesNotMatch(calls.generates[0].prompt, /ref_video_0/);
+  assert.match(calls.generates[1].prompt, /ref_video_0/);
+  assert.equal(project.status, 'done');
+  await cleanup();
+});
+
+test('换场景时不承接上一镜', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup();
+  const board = storyboard(2);
+  board.shots[0].subjectKeys = ['scene:客厅-夜'];
+  board.shots[1].subjectKeys = ['scene:天台-雨夜'];
+  board.assetPlan = {
+    subjects: [
+      { key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' },
+      { key: 'scene:天台-雨夜', kind: 'scene', name: '天台-雨夜' }
+    ]
+  };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  const job = makeJob(project);
+  await runner.run(job, jobManager);
+
+  assert.equal(calls.generates[1].video, null);
+  assert.equal(calls.uploads.length, 0);
+  assert.doesNotMatch(calls.generates[1].prompt, /ref_video_0/);
   await cleanup();
 });
 

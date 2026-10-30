@@ -66,7 +66,10 @@ const config = {
     shotMaxRuntimeMs: Number(env.DRAMA_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000),
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
     characterImagesPerShot: Number(env.CHARACTER_IMAGES_PER_SHOT ?? 2),
-    concatMode: env.DRAMA_FFMPEG_CONCAT_MODE ?? 'auto'
+    concatMode: env.DRAMA_FFMPEG_CONCAT_MODE ?? 'auto',
+    // Feed the previous shot's clip back as ref_video_0 when both shots are in
+    // the same scene, so poses, light and blocking carry over the cut.
+    chainShotRefs: (env.DRAMA_CHAIN_SHOT_REFS ?? '1') !== '0'
   },
   deepseek: {
     apiKey: env.DEEPSEEK_API_KEY ?? '',
@@ -86,6 +89,8 @@ const config = {
     pollMs: Number(env.IMAGE_POLL_MS ?? 3000),
     wakeTimeoutMs: Number(env.IMAGE_POD_WAKE_TIMEOUT_MS ?? 20 * 60 * 1000),
     runtimeMs: Number(env.IMAGE_MAX_RUNTIME_MS ?? 10 * 60 * 1000),
+    // Free the image GPU when nothing has used it for a while; 0 disables.
+    idleStopMs: Math.max(0, Number(env.IMAGE_IDLE_STOP_MINUTES ?? 15)) * 60 * 1000,
     steps: env.IMAGE_STEPS ? Number(env.IMAGE_STEPS) : undefined,
     cfg: env.IMAGE_CFG ? Number(env.IMAGE_CFG) : undefined,
     unetName: env.IMAGE_UNET ?? '',
@@ -173,6 +178,12 @@ const assetImages = new AssetImageRunner({
   store,
   archive: dramaArchive,
   config: config.image
+});
+
+// Asset batches arrive in bursts: release the image GPU once the queue has been
+// empty for IMAGE_IDLE_STOP_MINUTES (default 15, 0 disables).
+imageGen.startIdleWatcher({
+  isBusy: () => Boolean(assetImages.active) || assetImages.tasks.some((task) => task.status === 'queued')
 });
 
 const dramaRunner = new DramaRunner({ drama, characters, ffmpeg, config, assetImages, archive: dramaArchive });
@@ -400,6 +411,7 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
       characterImagesPerShot: config.drama.characterImagesPerShot,
+      chainShotRefs: config.drama.chainShotRefs,
       imageGen: assetImages.enabled,
       styles: styleOptions(),
       stages: STAGES,
@@ -767,6 +779,9 @@ app.post('/api/image/pod/start', requireAuth, async (req, res) => {
   if (!imageRunpod) return res.status(400).json({ error: '未配置 RUNPOD_API_KEY' });
   try {
     const podId = await imageRunpod.ensureRunning(await imageGen.currentPodId(), { manual: true });
+    // A manual start also resets the idle clock, so the pod is not reaped the
+    // moment it comes up if it sat idle before.
+    imageGen.touch();
     const saved = await store.readJson(config.image.stateFile, {});
     if (saved.podId !== podId) {
       await store.writeJson(config.image.stateFile, { podId, startedAt: Date.now(), updatedAt: Date.now() });
@@ -787,6 +802,7 @@ app.post('/api/image/pod/stop', requireAuth, async (req, res) => {
     const podId = await imageGen.currentPodId();
     if (!podId) return res.status(400).json({ error: '还没有生图 pod' });
     await imageRunpod.terminate(podId);
+    imageGen.lastUsedAt = 0;
     await store.writeJson(config.image.stateFile, { podId: '', stoppedAt: Date.now(), updatedAt: Date.now() });
     res.json({ ok: true, podId, released: true });
   } catch (err) {

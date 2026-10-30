@@ -47,7 +47,7 @@
 6. **④ 外部生成**：逐条「复制」、「复制全部提示词」或导出 `.md`，在外部用对应参考图生成视频。平台不导出 ZIP、不上传任务包；提示词只留在项目记录里。「已生成」勾选只是本机核对进度，不写回项目。
 7. **⑤ 回传视频**：把 mp4 拖进对应镜头卡片或点选择，服务端用 ffprobe 校验：必须有音轨、分辨率不能太小、时长接近分镜（±max(1.5 秒, 35%)）、画幅与项目一致；不通过会显示在对应卡片里。可以整镜替换，也可以删除后重新回传。已回传视频的提示词会锁定（服务端同样拦：直接调「生成提示词」接口会返回 409），删除视频即可再改。还有镜头没回传时「合成成片」禁用并显示数量；全部回传后如果实际片段合计超过项目总时长上限，操作栏会提示一句（不拦合成）。
 8. **⑥ 合成成片**：所有镜头都完成后点「合成成片」。优先 `-c copy` 直接拼接，参数不一致（尺寸、帧率、像素格式、音频采样率 / 声道）时自动逐镜归一化（24fps h264/aac 48kHz 立体声）再拼；成片可在线播放或下载。已合成项目可点「重新编辑视频」回到回传阶段，成片记录会清空，镜头视频保留。
-9. 自动模式仍保留：新建时选「自动逐镜生成 + 拼接」，确认后可点「开始生成」，整集进单并发队列，完成后 ffmpeg 拼接。
+9. 自动模式仍保留：新建时选「自动逐镜生成 + 拼接」，确认后可点「开始生成」，整集进单并发队列，完成后 ffmpeg 拼接。同场景的相邻两镜会自动把上一镜成片作为 `ref_video_0` 传下去（提示词里同步加一句承接说明），人物外观、服装、光线和走位跨剪切保持一致；换场景时不带，避免旧布景串进新镜。`DRAMA_CHAIN_SHOT_REFS=0` 可关闭。
 
 进入工作区后只有当前阶段能编辑：点阶段条回看旧阶段时输入框只读，底部只提供「回到当前阶段」；改完内容切换阶段会先自动保存。轮询刷新不会覆盖正在编辑的输入框或已展开的镜头。
 
@@ -194,6 +194,8 @@ IMAGE_POD_ID=<pod-id>
 
 只想接一台已经跑着的 ComfyUI，就用 `IMAGE_COMFY_URL=https://<pod-id>-8188.proxy.runpod.net`，此时页面上的生图 GPU 启停按钮不起作用。
 
+生图 GPU 会自己省钱：队列空满、且连续 `IMAGE_IDLE_STOP_MINUTES`（默认 15 分钟）没有任何生图任务时，服务端直接删 pod 释放 GPU，状态写回 `image-pod.json`（`autoStoppedAt`）。有排队或正在跑的任务时绝不提前停；想手动控制就把它设成 `0`。注意停机后下一次生图要重新经历那 ~11 分钟冷启动。
+
 ### 换成别的工作流
 
 `workflows/qwen-image-2512-api.json` 是普通的 ComfyUI API 格式导出（`/prompt` 收到的那个 JSON）。平台只按 `class_type` 找节点：`UNETLoader`、`LoraLoaderModelOnly`（可选）、`ModelSamplingAuraFlow`、`CLIPLoader`、`VAELoader`、两个 `CLIPTextEncode`（正 / 负）、`EmptySD3LatentImage`、`KSampler`、`VAEDecode`、`SaveImage`。把新工作流导出成 API 格式后，用 `IMAGE_WORKFLOW_PATH` 指过去即可；缺节点会在提交前就报错，不会把半张图算进项目。
@@ -226,6 +228,7 @@ IMAGE_POD_ID=<pod-id>
 | `IMAGE_POD_HOURLY_USD` | 否 | `0.89` | 生图 pod 费用估算 |
 | `IMAGE_POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等生图 GPU 就绪超时（冷启动实测约 11 分钟） |
 | `IMAGE_MAX_RUNTIME_MS` | 否 | `600000` | 单张图生成超时 |
+| `IMAGE_IDLE_STOP_MINUTES` | 否 | `15` | 生图 GPU 空闲多少分钟后自动停机（`0` = 不停） |
 | `R2_ACCOUNT_ID` | 否 | — | Cloudflare 账户 ID（R2 概览页右侧） |
 | `R2_ACCESS_KEY_ID` | 否 | — | R2 API Token 的 Access Key ID |
 | `R2_SECRET_ACCESS_KEY` | 否 | — | R2 API Token 的 Secret（只存服务端） |
@@ -247,6 +250,7 @@ IMAGE_POD_ID=<pod-id>
 | `FFPROBE_BIN` | 否 | `ffprobe` | 二进制路径 |
 | `CHARACTER_IMAGES_MAX` | 否 | `6` | 每个资产最多图片；六视图角色板算一张 |
 | `CHARACTER_IMAGES_PER_SHOT` | 否 | `2` | 每镜每角色最多参考图 |
+| `DRAMA_CHAIN_SHOT_REFS` | 否 | `1` | 同场景相邻镜把上一镜成片作为 `ref_video_0`；设 `0` 关闭 |
 | `MAX_STORY_CHARS` | 否 | `12000` | 故事原文长度上限 |
 
 四个 R2 变量缺任何一个都会退回本地卷存储，素材库面板自动隐藏。

@@ -5,6 +5,7 @@ import {
   characterUploadName,
   composeShotPrompt,
   resolveShotReferences,
+  sceneKeys,
   shotSubjects
 } from '../src/lib/drama-refs.js';
 
@@ -157,6 +158,34 @@ test('场景作为独立资产参与编号', () => {
   const prompt = composeShotPrompt(withScene, sceneShot, refs);
   assert.match(prompt, /<Subject 2> is the scene 急诊走廊 from <Picture 2>/);
   assert.match(prompt, /wide establishing/);
+});
+
+test('continuity 打开时在画面描述后追加承接参考视频的说明', () => {
+  const refs = resolveShotReferences(project, shot());
+  const plain = composeShotPrompt(project, shot(), refs);
+  const chained = composeShotPrompt(project, shot(), refs, { continuity: true });
+  assert.doesNotMatch(plain, /ref_video_0/);
+  assert.match(chained, /ref_video_0/);
+  // Still a valid six-section prompt, and the note sits inside detailed_description.
+  const detail = chained.slice(chained.indexOf('detailed_description:'), chained.indexOf('overall_soundscape:'));
+  assert.match(detail, /走廊对峙/);
+  assert.match(detail, /ref_video_0/);
+  assert.match(chained, /overall_soundscape:/);
+});
+
+test('sceneKeys 只收集场景资产', () => {
+  const mixed = {
+    ...project,
+    characters: [
+      ...project.characters,
+      { id: 'scene1', name: '急诊走廊', kind: 'scene', images: [{ id: 'x', storedName: 'x.png' }] }
+    ]
+  };
+  const keys = sceneKeys(mixed, shot({
+    characterIds: ['a'],
+    subjectKeys: ['character:苏晚', 'scene:急诊走廊']
+  }));
+  assert.deepEqual([...keys], ['scene:急诊走廊']);
 });
 
 test('说话人按 speakerId 标注，不再永远用第一个角色', () => {

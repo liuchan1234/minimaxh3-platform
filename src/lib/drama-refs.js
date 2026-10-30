@@ -177,6 +177,15 @@ export function resolveShotReferences(project, shot, options = {}) {
   };
 }
 
+/** Scene subject keys a shot uses; two shots sharing one of them are同场景. */
+export function sceneKeys(project, shot) {
+  return new Set(
+    shotSubjects(project, shot)
+      .filter((subject) => subject.kind === 'scene')
+      .map((subject) => subject.key)
+  );
+}
+
 /** `S1`, `S2` ... in the order the subjects appear in the image list. */
 function subjectLabels(subjects) {
   return new Map(subjects.map((subject, index) => [subject.key, `S${index + 1}`]));
@@ -242,7 +251,7 @@ function retentionSentence(subject, label) {
  * subject_definitions / summary / retention_analysis / detailed_description /
  * overall_soundscape / non_diegetic_music.
  */
-export function composeShotPrompt(project, shot, refs) {
+export function composeShotPrompt(project, shot, refs, { continuity = false } = {}) {
   const subjects = refs.subjects ?? refs.characters ?? [];
   const labels = subjectLabels(subjects);
 
@@ -278,6 +287,9 @@ export function composeShotPrompt(project, shot, refs) {
     lines.push('detailed_description:');
     lines.push('[Shot 1]');
     lines.push(description);
+    if (continuity) {
+      lines.push('本镜紧跟上一镜，参考视频 ref_video_0 是上一镜的成片：保持人物外观、服装、光线方向和空间陈设一致，动作从上一镜结尾的姿态自然延续；不要复刻参考视频里的构图和运镜。');
+    }
     if (shot.dialogue) {
       const speaker = subjects.find((subject) => subject.id && subject.id === shot.speakerId)
         ?? subjects.find((subject) => subject.kind === 'character')
