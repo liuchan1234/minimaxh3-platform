@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { projectStyle } from './styles.js';
 
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
 
@@ -75,6 +76,25 @@ export function buildSubjectPrompt(subject, { style = '' } = {}) {
   ].filter(Boolean).join('\n');
 }
 
+/**
+ * Wait for a best-effort archive at most `timeoutMs`, then move on. The promise
+ * itself keeps running (with its own catch), so a slow bucket costs latency, not
+ * correctness: the object still lands and the image record still gets its key.
+ */
+export async function archiveWithTimeout(promise, timeoutMs = 15_000) {
+  if (!promise) return null;
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(1000, Number(timeoutMs) || 15_000));
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  try {
+    return await Promise.race([Promise.resolve(promise).catch(() => null), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const toInt = (value, fallback) => {
   const n = Number(value);
   return Number.isFinite(n) ? Math.round(n) : fallback;
@@ -87,11 +107,13 @@ const toInt = (value, fallback) => {
  * refresh (or a server restart between tasks) never loses a finished image.
  */
 export class AssetImageRunner {
-  constructor({ drama, characters, imageGen, store, config = {} }) {
+  constructor({ drama, characters, imageGen, store, archive = null, config = {} }) {
     this.drama = drama;
     this.characters = characters;
     this.imageGen = imageGen;
     this.store = store;
+    // Optional R2 archiver; when present every finished image is copied there.
+    this.archive = archive;
     this.config = config;
     this.tasks = [];
     this.active = null;
@@ -237,13 +259,16 @@ export class AssetImageRunner {
       const asset = await this.ensureAsset(project, subject, task);
       task.libraryId = asset.id;
 
-      const prompt = buildSubjectPrompt(subject, { style: project.style });
+      const style = projectStyle(project);
+      const prompt = buildSubjectPrompt(subject, { style: style.text });
       task.prompt = prompt;
+      task.negative = style.negative;
       const size = DEFAULT_SIZES[subject.kind === 'character' ? 'sheet' : subject.kind] ?? DEFAULT_SIZES.scene;
       task.progress = 25;
 
       const result = await this.imageGen.generate({
         prompt,
+        negative: style.negative,
         width: toInt(subject.width, size.width),
         height: toInt(subject.height, size.height),
         seed: subject.seed ?? undefined,
@@ -258,6 +283,13 @@ export class AssetImageRunner {
         view: subject.kind === 'character' ? 'sheet' : 'main'
       });
       task.imageId = image.id;
+      // Best-effort: archiving must neither fail the task nor stall the queue on
+      // a slow bucket, so it gets its own deadline and keeps running after it.
+      const archived = await archiveWithTimeout(
+        this.archive?.assetImage({ subject, asset, image }),
+        this.config.archiveTimeoutMs
+      );
+      if (archived?.key) task.r2Key = archived.key;
       await this.drama.refreshAssets(project);
       task.progress = 100;
       Object.assign(task, { status: 'done', finishedAt: Date.now() });

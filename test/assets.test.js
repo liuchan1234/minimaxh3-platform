@@ -260,3 +260,32 @@ test('the result folder setting survives a restart', async () => {
   assert.equal(second.resultFolder, '项目/第一集');
   assert.equal(second.items[0].folder, '项目/第一集');
 });
+
+test('归档用显式 key，重复归档覆盖同一条目', async () => {
+  const { assets, r2 } = await setup();
+  const key = 'assets/image/角色库/characters/aaaa.png';
+  const first = await assets.archive({ key, kind: 'image', name: '苏晚.png', buffer: PNG, folder: '角色库/characters' });
+  const items = await assets.list({ folder: '角色库', limit: 10 });
+  assert.equal(items.total, 1);
+  assert.equal(items.assets[0].name, '苏晚.png');
+  assert.equal(items.assets[0].folder, '角色库/characters');
+
+  const second = await assets.archive({ key, kind: 'image', name: '苏晚.png', buffer: PNG, folder: '角色库/characters' });
+  assert.equal(second.id, first.id);
+  const after = await assets.list({ folder: '角色库', limit: 10 });
+  assert.equal(after.total, 1);
+  assert.ok(r2.objects.has(key));
+});
+
+test('归档校验内容类型', async () => {
+  await assert.rejects(
+    () => setup().then(({ assets }) => assets.archive({
+      key: 'assets/video/x/y.mp4',
+      kind: 'video',
+      name: 'y.mp4',
+      buffer: PNG,
+      folder: 'x'
+    })),
+    /内容与类型不符/
+  );
+});

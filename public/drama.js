@@ -332,11 +332,66 @@ function applyConfig() {
     : '先配置 DEEPSEEK_API_KEY';
 
   $('char-file-hint').textContent = imageHint();
+  populateStyles();
 }
 
 function imageHint() {
   const max = state.config?.drama?.characterImagesMax ?? 6;
   return `每个资产最多 ${max} 张；角色建议 1 张六视图板`;
+}
+
+// ------------------------------------------------------------------ style presets
+
+function styleList() {
+  const list = state.config?.drama?.styles;
+  return Array.isArray(list) && list.length ? list : [{ id: '', label: '智能（由分镜决定）' }];
+}
+
+function fillStyleSelect(select) {
+  if (!select) return;
+  const list = styleList();
+  const current = select.value;
+  select.innerHTML = list
+    .map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.label)}</option>`)
+    .join('');
+  if (list.some((item) => item.id === current)) select.value = current;
+}
+
+function populateStyles() {
+  fillStyleSelect($('drama-style'));
+  fillStyleSelect($('detail-style'));
+  renderStyleHint();
+}
+
+function renderStyleHint() {
+  const list = styleList();
+  const create = $('drama-style');
+  if (create) create.title = list.find((item) => item.id === create.value)?.hint ?? '';
+  const hint = $('detail-style-hint');
+  if (hint) hint.textContent = list.find((item) => item.id === $('detail-style').value)?.hint ?? '';
+}
+
+async function saveStyle() {
+  const project = state.current;
+  if (!project || !editable(project)) return;
+  const stylePreset = $('detail-style').value;
+  const styleExtra = $('detail-style-extra').value.trim();
+  if (stylePreset === (project.stylePreset ?? '') && styleExtra === (project.styleExtra ?? '')) {
+    renderStyleHint();
+    return;
+  }
+  try {
+    const updated = await api(`/api/drama/projects/${project.id}`, {
+      method: 'PATCH',
+      body: { stylePreset, styleExtra }
+    });
+    applyProject(updated);
+    renderStyleHint();
+    toast('画面风格已更新；已生成的资产图需要重新生成才会换成新风格');
+    await reloadProjectsOnly();
+  } catch (err) {
+    showDetailError(err.message);
+  }
 }
 
 function populateAspects() {
@@ -777,6 +832,16 @@ function renderWorkspaceHeader(project) {
     : statusLabel(project.status);
   $('detail-error').textContent = state.detailError || project.error || '';
   $('detail-meta').textContent = metaLine(project);
+
+  const styleSelect = $('detail-style');
+  if (!styleSelect.options.length) populateStyles();
+  if (document.activeElement !== styleSelect) styleSelect.value = project.stylePreset ?? '';
+  const styleExtra = $('detail-style-extra');
+  if (document.activeElement !== styleExtra) styleExtra.value = project.styleExtra ?? '';
+  const canStyle = editable(project);
+  styleSelect.disabled = !canStyle;
+  styleExtra.disabled = !canStyle;
+  renderStyleHint();
 }
 
 function hidePanels() {
@@ -1771,6 +1836,8 @@ async function createProject() {
         characterIds: [...state.selected],
         mode: $('drama-mode').value,
         targetSeconds: Number($('drama-target').value) || 0,
+        stylePreset: $('drama-style').value,
+        styleExtra: $('drama-style-extra').value.trim(),
         params: {
           aspect_ratio: $('drama-aspect').value,
           megapixels: Number($('drama-megapixels').value),
@@ -1997,6 +2064,13 @@ function bind() {
   });
 
   $('drama-create').addEventListener('click', createProject);
+
+  $('detail-style').addEventListener('change', () => saveStyle());
+  $('detail-style-extra').addEventListener('change', () => saveStyle());
+  $('detail-style-extra').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') saveStyle();
+  });
+  $('drama-style').addEventListener('change', () => renderStyleHint());
 
   $('drama-projects').addEventListener('click', (event) => {
     if (event.target.closest('[data-focus-story]')) {

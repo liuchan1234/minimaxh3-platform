@@ -103,18 +103,19 @@ export class DeepSeekClient {
   }
 }
 
-const SYSTEM_PROMPT = (maxShots, maxSeconds, targetSeconds) => `你是中文竖屏短剧分镜师，同时负责列出这一集需要的全部视觉资产。只输出一个 JSON 对象，不要 Markdown、不要解释。
-分镜要求：
+const SYSTEM_PROMPT = (maxShots, maxSeconds, targetSeconds, styleText = '') => `你是中文竖屏短剧分镜师，同时负责列出这一集需要的全部视觉资产。只输出一个 JSON 对象，不要 Markdown、不要解释。
+${styleText ? `画面风格已固定为「${styleText}」。JSON 的 style 字段原样使用这句；所有画面描述和资产 imagePrompt 都必须贴合这个风格，不要写与该风格冲突的质感（例如 3D 风格不要写毛孔、真人风格不要写赛璐璐）。\n` : ''}分镜要求：
 - 镜头数量由剧情信息量决定，不要为了凑数拆镜，也不要漏掉关键动作；通常 4–10 镜，最多 ${maxShots} 镜。
 - duration 是 2 到 15 的整数；所有镜头时长之和不超过 ${maxSeconds} 秒${targetSeconds > 0 ? `，尽量接近 ${targetSeconds} 秒` : ''}。
 - 每镜必须写清 framing（景别：远景/全景/中景/近景/特写）、angle（机位：平视/俯拍/仰拍/过肩/侧面等）、人物位置、动作、光线和表情。
 - 只能使用用户给出的角色名，不要新增角色；每镜 characters 只列本镜真正出现的人。
 - speaker 是本镜说台词的角色名，必须在本镜 characters 里；没有台词就留空。
 - dialogue 是中文台词，可以留空；sound 是环境声/音效，可以留空。单镜台词不超过 40 个字。
-- scene 是本镜所在场景名；props 是本镜会出现的关键道具名数组。
+- scene 是本镜所在场景名，格式固定为「地点-时段」，例如「客厅-夜」。同一个地点、同一时段在全片必须使用完全相同的名字（一个字都不能变），共用同一张场景图；只有地点或时段变化时才换名字。
+- props 是本镜会出现的关键道具名数组；同名道具全片复用同一个名字。
 资产要求（assets 数组）：
 - 每个角色一项 kind="character"：用一张 2×3 六视图定妆板（头正面/头侧面/头背面/全身正面/全身侧面/全身背面），不要拆成六张图。
-- 每个场景一项 kind="scene"：单独的场景图，views 写需要哪些视角，例如 wide_establishing / reverse_wide / medium / detail。
+- 每个场景一项 kind="scene"：单独的场景图，views 写需要哪些视角，例如 wide_establishing / reverse_wide / medium / detail。同一个场景只列一项，名字与 shots 里的 scene 完全一致。
 - 每个关键道具一项 kind="prop"：一张道具图即可。
 - imagePrompt 是给绘图模型的中文提示词，写清外形、服装、材质、光线、背景和构图；角色板要强调同一人物、六视图、纯色背景。
 - 只能列出剧情真正需要的资产，不要堆砌。
@@ -131,7 +132,8 @@ export function buildStoryboardMessages({
   maxShots = 10,
   maxSeconds = 60,
   targetSeconds = 0,
-  aspectRatio = ''
+  aspectRatio = '',
+  style = ''
 } = {}) {
   const roles = characters.map((character) => ({
     name: character.name,
@@ -141,7 +143,7 @@ export function buildStoryboardMessages({
     images: (character.images ?? []).length
   }));
 
-  const system = SYSTEM_PROMPT(maxShots, maxSeconds, targetSeconds);
+  const system = SYSTEM_PROMPT(maxShots, maxSeconds, targetSeconds, String(style ?? '').trim());
   const user = [
     `已选资产（分镜只能使用这些角色名；kind 为 scene/prop 的资产可以直接在分镜里引用）：\n${JSON.stringify(roles, null, 2)}`,
     aspectRatio ? `画幅：${aspectRatio}` : '',

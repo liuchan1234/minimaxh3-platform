@@ -424,3 +424,33 @@ test('删除项目会清理镜头目录', async () => {
   await assert.rejects(() => fsp.stat(drama.clipDir(project.id)), /ENOENT/);
   await cleanup();
 });
+
+test('选了风格预设后覆盖分镜风格，切回智能恢复分镜原样', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    stylePreset: 'donghua3d',
+    styleExtra: '冷色调'
+  });
+  assert.equal(project.stylePreset, 'donghua3d');
+  assert.match(project.style, /中国3D动画/);
+  assert.match(project.style, /冷色调$/);
+  assert.equal(project.styleAuto, '冷色');
+
+  await drama.update(project, { stylePreset: '', styleExtra: '' });
+  assert.equal(project.stylePreset, '');
+  assert.equal(project.style, '冷色');
+
+  await drama.update(project, { stylePreset: 'real' });
+  assert.match(project.style, /真人实拍/);
+
+  // 直接改文本视为自定义，预设被清掉，之后的资产图不会被预设覆盖
+  await drama.update(project, { style: '赛博朋克霓虹' });
+  assert.equal(project.stylePreset, '');
+  assert.equal(project.style, '赛博朋克霓虹');
+  const view = drama.publicView(project);
+  assert.equal(view.style, '赛博朋克霓虹');
+  assert.equal(view.stylePreset, '');
+  await cleanup();
+});

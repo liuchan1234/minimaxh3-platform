@@ -823,6 +823,11 @@ textarea { resize: vertical; line-height: 1.6; font-family: var(--mono); font-si
   box-shadow: var(--shadow-1);
 }
 .workspace-top { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+/* 风格选择：工作台头部一行小控件，改了就 PATCH，不参与未保存状态 */
+.style-row { margin-top: var(--sp-2); gap: var(--sp-3); }
+.style-row .field { flex-direction: row; align-items: center; gap: var(--sp-2); }
+.style-row select { min-width: 170px; }
+.style-row input { flex: 1; min-width: 160px; }
 .workspace-titlebar { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
 .workspace-titlebar h1 {
   margin: 0;

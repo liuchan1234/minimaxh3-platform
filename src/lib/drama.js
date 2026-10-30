@@ -4,6 +4,8 @@ import path from 'node:path';
 import { ASPECT_FALLBACK, normalizeParams } from './workflow.js';
 import { normalizeShotEdit } from './drama-schema.js';
 import { buildShotPrompt, resolveShotReferences } from './drama-refs.js';
+import { resolveStyle } from './styles.js';
+import { archiveFolderFor } from './drama-archive.js';
 
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
 const EDITABLE = new Set(['draft', 'paused', 'failed', 'canceled']);
@@ -319,6 +321,8 @@ export class DramaManager {
       story: project.story,
       synopsis: project.synopsis,
       style: project.style,
+      stylePreset: project.stylePreset ?? '',
+      styleExtra: project.styleExtra ?? '',
       status: project.status,
       mode: project.mode === 'auto' ? 'auto' : 'manual',
       stage: this.stageOf(project),
@@ -359,7 +363,16 @@ export class DramaManager {
     };
   }
 
-  async create({ story, characterIds = [], params = {}, storyboard, mode = 'auto', targetSeconds = 0 } = {}) {
+  async create({
+    story,
+    characterIds = [],
+    params = {},
+    storyboard,
+    mode = 'auto',
+    targetSeconds = 0,
+    stylePreset = '',
+    styleExtra = ''
+  } = {}) {
     const text = String(story ?? '').trim();
     const maxStory = this.config.maxStoryChars ?? 12_000;
     if (!text) throw bad(400, '故事文本不能为空');
@@ -374,6 +387,9 @@ export class DramaManager {
     }
 
     const snapshot = this.characters.snapshot(ids);
+    // A chosen preset wins over whatever the storyboard model wrote: the whole
+    // episode (assets, shots, video) has to render in one look.
+    const style = resolveStyle(stylePreset, styleExtra);
     const now = Date.now();
     const shots = (storyboard?.shots ?? []).map((shot, index) => ({
       id: crypto.randomUUID(),
@@ -407,7 +423,11 @@ export class DramaManager {
       title: storyboard?.title || text.slice(0, 60) || '未命名短剧',
       story: text,
       synopsis: storyboard?.synopsis ?? '',
-      style: storyboard?.style ?? '',
+      style: style.text || String(storyboard?.style ?? '').slice(0, 1000),
+      // Kept so switching back to "智能" restores what the storyboard wrote.
+      styleAuto: String(storyboard?.style ?? '').slice(0, 1000),
+      stylePreset: style.presetId,
+      styleExtra: style.extra,
       status: 'draft',
       mode: mode === 'auto' ? 'auto' : 'manual',
       stage: 'storyboard',
@@ -431,6 +451,9 @@ export class DramaManager {
       startedAt: null,
       finishedAt: null
     };
+    // Folder in the R2 library for this project's clips and final film. Stored
+    // now so a later rename does not split the archive in two.
+    archiveFolderFor(project);
     project.estimate = this.estimate(project);
 
     this.projects.push(project);
@@ -453,7 +476,23 @@ export class DramaManager {
       project.title = title;
     }
     if (patch.synopsis !== undefined) project.synopsis = String(patch.synopsis).trim().slice(0, 1000);
-    if (patch.style !== undefined) project.style = String(patch.style).trim().slice(0, 1000);
+    if (patch.stylePreset !== undefined || patch.styleExtra !== undefined) {
+      const style = resolveStyle(
+        patch.stylePreset !== undefined ? patch.stylePreset : project.stylePreset,
+        patch.styleExtra !== undefined ? patch.styleExtra : project.styleExtra
+      );
+      project.stylePreset = style.presetId;
+      project.styleExtra = style.extra;
+      // Empty preset text means "back to auto": restore what the storyboard wrote.
+      project.style = style.text || project.styleAuto || '';
+    }
+    if (patch.style !== undefined) {
+      // Editing the text itself is a custom style: drop the preset so the next
+      // asset render cannot silently overwrite the user's wording.
+      project.style = String(patch.style).trim().slice(0, 1000);
+      project.stylePreset = '';
+      project.styleExtra = '';
+    }
     if (patch.params !== undefined) project.params = normalizeProjectParams({ ...project.params, ...patch.params });
 
     if (patch.characterIds !== undefined) {

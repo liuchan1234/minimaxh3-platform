@@ -455,6 +455,66 @@ export class Assets {
   }
 
   /**
+   * Archive a file this server produced itself (drama asset image, shot clip,
+   * final film) under an explicit key. Unlike `upload`, the key is chosen by the
+   * caller from the source record, and the index id is derived from it, so a
+   * retry overwrites the same object and the same entry instead of duplicating.
+   */
+  async archive({ key, kind, name, buffer, folder: rawFolder }) {
+    if (!this.enabled) return null;
+    const objectKey = String(key ?? '').trim();
+    if (!objectKey) throw Object.assign(new Error('归档 key 不能为空'), { status: 400 });
+    if (!KINDS.has(kind)) throw Object.assign(new Error('素材类型不正确'), { status: 400 });
+
+    const ext = path.extname(objectKey).toLowerCase();
+    if (!EXTENSIONS[kind].has(ext)) {
+      throw Object.assign(new Error(`不支持的文件类型：${ext || '未知'}`), { status: 400 });
+    }
+    if (!buffer?.length) throw Object.assign(new Error('没有内容可以归档'), { status: 400 });
+    if (buffer.length > this.maxBytes) {
+      throw Object.assign(new Error('文件超过大小上限'), { status: 413 });
+    }
+    if (!looksLike(kind, buffer.subarray(0, 16))) {
+      throw Object.assign(new Error('文件内容与类型不符'), { status: 400 });
+    }
+
+    const folder = normalizeFolder(rawFolder);
+    await this.r2.put(objectKey, buffer, MIME[ext]);
+
+    const id = crypto.createHash('sha1').update(objectKey).digest('hex').slice(0, 32);
+    const existing = this.items.find((item) => item.id === id);
+    const item = existing ?? {
+      id,
+      kind,
+      name: safeName(name || path.basename(objectKey)),
+      size: buffer.length,
+      contentType: MIME[ext],
+      key: objectKey,
+      folder,
+      source: 'drama',
+      createdAt: Date.now()
+    };
+    Object.assign(item, {
+      kind,
+      name: safeName(name || path.basename(objectKey)),
+      size: buffer.length,
+      key: objectKey,
+      folder
+    });
+    if (!existing) this.items.unshift(item);
+    this.registerChain(folder);
+    await this.persist();
+    return this.publicView(item);
+  }
+
+  /** Remove an archived object by its explicit key (no-op when not indexed). */
+  async removeByKey(key) {
+    const item = this.items.find((entry) => entry.key === String(key ?? ''));
+    if (!item) return null;
+    return this.remove(item.id);
+  }
+
+  /**
    * Persist a finished clip in R2 and surface it in the library. `folder`
    * defaults to the configured result folder; pass it explicitly to override
    * (an empty string means the results root).

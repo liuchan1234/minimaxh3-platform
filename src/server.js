@@ -23,6 +23,7 @@ import { Comfy, comfyUrlFor } from './lib/comfy.js';
 import { DramaRunner } from './lib/drama-runner.js';
 import { DramaManager, MANUAL_START_ERROR, STAGES } from './lib/drama.js';
 import { normalizeStoryboard, parseStoryboard } from './lib/drama-schema.js';
+import { DramaArchive } from './lib/drama-archive.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGen } from './lib/image-gen.js';
 import { JobManager } from './lib/jobs.js';
@@ -31,6 +32,7 @@ import { EXTENSIONS, decodeUploadName, looksLike, safeName } from './lib/media.j
 import { R2 } from './lib/r2.js';
 import { RunPod } from './lib/runpod.js';
 import { Store } from './lib/store.js';
+import { resolveStyle, styleOptions } from './lib/styles.js';
 import { ASPECT_FALLBACK, LIMITS } from './lib/workflow.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -163,15 +165,17 @@ const imageGen = new ImageGen({
   config: config.image,
   store
 });
+const dramaArchive = new DramaArchive({ assets, characters, drama });
 const assetImages = new AssetImageRunner({
   drama,
   characters,
   imageGen,
   store,
+  archive: dramaArchive,
   config: config.image
 });
 
-const dramaRunner = new DramaRunner({ drama, characters, ffmpeg, config, assetImages });
+const dramaRunner = new DramaRunner({ drama, characters, ffmpeg, config, assetImages, archive: dramaArchive });
 const llm = new DeepSeekClient(config.deepseek);
 
 const jobs = new JobManager({
@@ -397,6 +401,7 @@ app.get('/api/config', requireAuth, (req, res) => {
       characterImagesMax: config.characterImagesMax,
       characterImagesPerShot: config.drama.characterImagesPerShot,
       imageGen: assetImages.enabled,
+      styles: styleOptions(),
       stages: STAGES,
       sheetViews: SIX_VIEWS,
       sceneViews: SCENE_VIEWS
@@ -953,16 +958,18 @@ app.post('/api/characters/:id/images', requireAuth, (req, res, next) => {
     let added = 0;
     if (files.length) {
       for (const file of files) {
-        await characters.addImageFromPath(
+        const image = await characters.addImageFromPath(
           req.params.id,
           file.path,
           decodeUploadName(file.originalname),
           imageOptions
         );
+        await dramaArchive.assetImage({ asset: character, image });
         added += 1;
       }
     } else if (req.body?.uploadId) {
-      await characters.addImageFromUpload(req.params.id, req.body.uploadId, imageOptions);
+      const image = await characters.addImageFromUpload(req.params.id, req.body.uploadId, imageOptions);
+      await dramaArchive.assetImage({ asset: character, image });
       added = 1;
     } else if (req.body?.assetId) {
       await characters.addImageFromAsset(req.params.id, req.body.assetId, assets, imageOptions);
@@ -1005,7 +1012,7 @@ app.get('/api/characters/:id/images/:file', requireAuth, (req, res) => {
 
 // ---------------------------------------------------------------- drama
 
-async function analyzeStory({ story, characterIds, params, targetSeconds = 0 }) {
+async function analyzeStory({ story, characterIds, params, targetSeconds = 0, style = '' }) {
   if (!llm.enabled) {
     throw Object.assign(new Error('服务端未配置 DEEPSEEK_API_KEY，不能自动拆镜'), { status: 503 });
   }
@@ -1026,7 +1033,8 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0 }) 
     maxShots: options.maxShots,
     maxSeconds: options.maxProjectSeconds,
     targetSeconds: target,
-    aspectRatio: params?.aspect_ratio ?? ''
+    aspectRatio: params?.aspect_ratio ?? '',
+    style
   });
 
   let raw = null;
@@ -1087,6 +1095,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
       if (!characters.get(id)) throw Object.assign(new Error('选中的资产不存在，请刷新资产库'), { status: 400 });
     }
 
+    const style = resolveStyle(body.stylePreset, body.styleExtra);
     let storyboard = body.storyboard;
     if (storyboard) {
       storyboard = normalizeStoryboard(storyboard, {
@@ -1103,7 +1112,8 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
         story,
         characterIds,
         params: body.params ?? {},
-        targetSeconds
+        targetSeconds,
+        style: style.text
       });
     }
 
@@ -1113,7 +1123,9 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
       params: body.params ?? {},
       storyboard,
       mode,
-      targetSeconds
+      targetSeconds,
+      stylePreset: body.stylePreset,
+      styleExtra: body.styleExtra
     });
     await drama.refreshAssets(project);
     res.status(201).json(drama.publicView(project));
@@ -1158,16 +1170,21 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
     const limit = llmLimiter(req.ip);
     if (!limit.ok) return res.status(429).json({ error: '拆镜太频繁，请稍后再试' });
 
+    const pickedStyle = resolveStyle(project.stylePreset, project.styleExtra);
     const storyboard = await analyzeStory({
       story: project.story,
       characterIds: project.characterIds ?? [],
       params: project.params,
-      targetSeconds: project.targetSeconds ?? 0
+      targetSeconds: project.targetSeconds ?? 0,
+      style: pickedStyle.text
     });
+    project.styleAuto = String(storyboard.style ?? '').slice(0, 1000);
     await drama.update(project, {
       title: storyboard.title,
       synopsis: storyboard.synopsis,
-      style: storyboard.style,
+      // A locked preset must survive re-analysis; only an "auto" project takes
+      // the style the model just wrote.
+      ...(pickedStyle.text ? {} : { style: storyboard.style }),
       shots: storyboard.shots.map((shot) => ({
         prompt: shot.prompt,
         duration: shot.duration,
@@ -1308,6 +1325,8 @@ app.post('/api/drama/projects/:id/shots/:sid/video', requireAuth, (req, res, nex
       size: file.size,
       originalName: safeName(file.originalname)
     });
+    // Best-effort archive; a bucket failure must not reject a valid upload.
+    await dramaArchive.shotClip(project, shot, target);
     res.json(drama.publicView(project));
   } catch (err) {
     next(err);
@@ -1323,6 +1342,7 @@ app.delete('/api/drama/projects/:id/shots/:sid/video', requireAuth, async (req, 
     const shot = shotOr404(project, req, res);
     if (!shot) return;
     await drama.clearShotVideo(project, shot);
+    await dramaArchive.removeShotClip(project, shot);
     res.json(drama.publicView(project));
   } catch (err) {
     next(err);
@@ -1440,18 +1460,35 @@ app.get('/api/drama/projects/:id/shots/:sid/download', requireAuth, (req, res) =
   );
 });
 
-app.get('/api/drama/projects/:id/final/stream', requireAuth, (req, res) => {
+app.get('/api/drama/projects/:id/final/stream', requireAuth, async (req, res) => {
   const project = projectOr404(req, res);
   if (!project) return;
   if (!project.result) return res.status(404).json({ error: '还没有成片' });
+  if (project.result.r2Key && assets.enabled) {
+    try {
+      const url = await r2.presignGet(project.result.r2Key, { expires: 3600 });
+      return res.redirect(302, url);
+    } catch (err) {
+      console.error('[drama] 成片签名链接失败，回退本地文件', err.message);
+    }
+  }
   sendVideo(res, drama.finalPath(project.id));
 });
 
-app.get('/api/drama/projects/:id/final/download', requireAuth, (req, res) => {
+app.get('/api/drama/projects/:id/final/download', requireAuth, async (req, res) => {
   const project = projectOr404(req, res);
   if (!project) return;
   if (!project.result) return res.status(404).json({ error: '还没有成片' });
-  sendVideo(res, drama.finalPath(project.id), `drama-${project.id.slice(0, 8)}.mp4`);
+  const filename = `drama-${project.id.slice(0, 8)}.mp4`;
+  if (project.result.r2Key && assets.enabled) {
+    try {
+      const url = await r2.presignGet(project.result.r2Key, { filename, attachment: true });
+      return res.redirect(302, url);
+    } catch (err) {
+      console.error('[drama] 成片签名下载失败，回退本地文件', err.message);
+    }
+  }
+  sendVideo(res, drama.finalPath(project.id), filename);
 });
 
 // ---------------------------------------------------------------- static

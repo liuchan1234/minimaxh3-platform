@@ -7,7 +7,7 @@ import { characterUploadName, composeShotPrompt, resolveShotReferences } from '.
  * the shared single-shot code path, persist after every shot, then concatenate.
  */
 export class DramaRunner {
-  constructor({ drama, characters, ffmpeg, config, assetImages = null }) {
+  constructor({ drama, characters, ffmpeg, config, assetImages = null, archive = null }) {
     this.drama = drama;
     this.characters = characters;
     this.ffmpeg = ffmpeg;
@@ -15,6 +15,8 @@ export class DramaRunner {
     this.dramaConfig = config.drama ?? {};
     // Optional: the Qwen image pod that fills the asset plan before filming.
     this.assetImages = assetImages;
+    // Optional: R2 archiver for finished clips and the final film (best-effort).
+    this.archive = archive;
   }
 
   async run(job, jobManager) {
@@ -251,6 +253,8 @@ export class DramaRunner {
     const tmp = `${file}.tmp`;
     await fsp.writeFile(tmp, buffer);
     await fsp.rename(tmp, file);
+    // Best-effort durability: a failed archive never fails the shot.
+    await this.archive?.shotClip(project, shot, file);
     return file;
   }
 
@@ -300,6 +304,8 @@ export class DramaRunner {
         height: probe.height,
         hasAudio: probe.hasAudio
       };
+      const archived = await this.archive?.final(project, out);
+      if (archived?.key) project.result.r2Key = archived.key;
       await this.drama.setStatus(project, 'done', {
         finishedAt: Date.now(),
         error: null,
