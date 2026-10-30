@@ -38,6 +38,13 @@ import { ASPECT_FALLBACK, LIMITS } from './lib/workflow.js';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const env = process.env;
 
+/** DRAMA_CHAIN_MODE wins; the older DRAMA_CHAIN_SHOT_REFS=0 still means off. */
+function resolveChainMode(source) {
+  if ((source.DRAMA_CHAIN_SHOT_REFS ?? '1') === '0') return 'off';
+  const mode = String(source.DRAMA_CHAIN_MODE ?? 'auto').trim().toLowerCase();
+  return ['auto', 'frame', 'video', 'off'].includes(mode) ? mode : 'auto';
+}
+
 const config = {
   port: Number(env.PORT ?? 3000),
   dataDir: path.resolve(env.DATA_DIR ?? path.join(root, 'data')),
@@ -67,9 +74,11 @@ const config = {
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
     characterImagesPerShot: Number(env.CHARACTER_IMAGES_PER_SHOT ?? 2),
     concatMode: env.DRAMA_FFMPEG_CONCAT_MODE ?? 'auto',
-    // Feed the previous shot's clip back as ref_video_0 when both shots are in
-    // the same scene, so poses, light and blocking carry over the cut.
-    chainShotRefs: (env.DRAMA_CHAIN_SHOT_REFS ?? '1') !== '0',
+    // How a shot picks up the previous one inside the same scene:
+    //   auto  — same framing/angle opens on the previous last frame (frame),
+    //           otherwise feed the clip as ref_video_0 (video).
+    //   frame / video — pin one behaviour. off — no cross-shot reference.
+    chainMode: resolveChainMode(env),
     // Crop the six-view sheet down to the view a shot's framing needs.
     cropSheet: (env.DRAMA_CROP_SHEET ?? '1') !== '0'
   },
@@ -413,7 +422,7 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
       characterImagesPerShot: config.drama.characterImagesPerShot,
-      chainShotRefs: config.drama.chainShotRefs,
+      chainMode: config.drama.chainMode,
       imageGen: assetImages.enabled,
       styles: styleOptions(),
       stages: STAGES,

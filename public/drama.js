@@ -1432,6 +1432,16 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
   return '';
 }
 
+/** How a finished clip picked up the shot before it, plus the measured match. */
+function anchorBadge(shot) {
+  const anchor = shot?.result?.anchor;
+  if (!anchor) return '';
+  if (anchor.mode !== 'frame') return '<span class="muted tiny">承接上一镜视频</span>';
+  const similarity = Number(anchor.similarity);
+  if (!Number.isFinite(similarity)) return '<span class="muted tiny">末帧开画</span>';
+  return `<span class="muted tiny">首帧对齐 ${Math.round(similarity * 100)}%</span>`;
+}
+
 function shotCard(project, shot, stage, { readOnly = false } = {}) {
   const stageEditable = editable(project) && !readOnly;
   const locked = shot.status === 'done';
@@ -1447,7 +1457,8 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
     shot.error ? '<span class="prompt-stale">有错误</span>' : '',
     stage === 'videos' && shot.result
       ? `<span class="muted tiny">${formatDuration(shot.result.duration)} · ${shot.result.width}×${shot.result.height}</span>`
-      : ''
+      : '',
+    stage === 'videos' ? anchorBadge(shot) : ''
   ].join('');
   const tools = stage === 'storyboard' && stageEditable && !locked
     ? `<span class="shot-tools">

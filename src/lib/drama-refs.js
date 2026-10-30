@@ -290,18 +290,26 @@ function retentionSentence(subject, label) {
  * Compose the final H3 prompt for one shot in the user's six-section format:
  * subject_definitions / summary / retention_analysis / detailed_description /
  * overall_soundscape / non_diegetic_music.
+ *
+ * `continuity` adds the ref_video_0 note; `anchorPicture` names the extra
+ * picture that carries the previous shot's last frame and pins this shot's
+ * opening frame to it. The two are never used together.
  */
-export function composeShotPrompt(project, shot, refs, { continuity = false } = {}) {
+export function composeShotPrompt(project, shot, refs, { continuity = false, anchorPicture = 0 } = {}) {
   const subjects = refs.subjects ?? refs.characters ?? [];
   const labels = subjectLabels(subjects);
+  const anchor = Number(anchorPicture) > 0 ? Number(anchorPicture) : null;
 
   const build = (description) => {
     const lines = [];
 
-    if (subjects.length) {
+    if (subjects.length || anchor) {
       lines.push('subject_definitions:');
       for (const subject of subjects) {
         lines.push(subjectSentence(subject, labels.get(subject.key)));
+      }
+      if (anchor) {
+        lines.push(`<Picture ${anchor}> is the last frame of the previous shot in the same scene. It fixes this shot's opening frame: framing, camera angle, character positions, lighting direction and set dressing must all match it at frame one.`);
       }
       lines.push('');
     }
@@ -316,10 +324,13 @@ export function composeShotPrompt(project, shot, refs, { continuity = false } = 
     lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${style}。`);
     lines.push('');
 
-    if (subjects.length) {
+    if (subjects.length || anchor) {
       lines.push('retention_analysis:');
       for (const subject of subjects) {
         lines.push(retentionSentence(subject, labels.get(subject.key)));
+      }
+      if (anchor) {
+        lines.push(`<Picture ${anchor}> (appears in [Shot 1]): opening_frame_only - match it exactly on the first frame, then let the action move on; never loop, freeze or copy its composition for the whole clip.`);
       }
       lines.push('');
     }
@@ -327,6 +338,9 @@ export function composeShotPrompt(project, shot, refs, { continuity = false } = 
     lines.push('detailed_description:');
     lines.push('[Shot 1]');
     lines.push(description);
+    if (anchor) {
+      lines.push(`本镜第一个画面必须与 <Picture ${anchor}>（上一镜末帧）对齐：机位、人物位置、光线方向和空间陈设一致，动作从这里自然展开；不要在整段里重复这一帧的构图。`);
+    }
     if (continuity) {
       lines.push('本镜紧跟上一镜，参考视频 ref_video_0 是上一镜的成片：保持人物外观、服装、光线方向和空间陈设一致，动作从上一镜结尾的姿态自然延续；不要复刻参考视频里的构图和运镜。');
     }

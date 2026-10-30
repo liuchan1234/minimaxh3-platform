@@ -17,7 +17,7 @@ const config = {
     maxCharacters: 6,
     characterImagesPerShot: 2,
     concatMode: 'auto',
-    chainShotRefs: true,
+    chainMode: 'video',
     shotMaxRuntimeMs: 1_200_000,
     projectMaxRuntimeMs: 10_800_000
   }
@@ -42,13 +42,14 @@ const storyboard = (count = 2) => ({
   }))
 });
 
-async function setup({ generateClip, assemble } = {}) {
+async function setup({ generateClip, assemble, dramaConfig } = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-runner-'));
   const store = new Store(dir);
   await store.init();
   const characters = new CharacterLibrary({ store });
   await characters.init();
-  const drama = new DramaManager({ store, characters, config });
+  const cfg = dramaConfig ? { ...config, drama: { ...config.drama, ...dramaConfig } } : config;
+  const drama = new DramaManager({ store, characters, config: cfg });
   await drama.init();
 
   const calls = { uploads: [], generates: [], touches: [] };
@@ -85,9 +86,12 @@ async function setup({ generateClip, assemble } = {}) {
       await fsp.writeFile(outPath, Buffer.concat([Buffer.from('ftyp'), Buffer.alloc(16)]));
       return { duration: clips.length * 4, width: 720, height: 1280, hasAudio: true };
     },
-    // Cropping is the only raw ffmpeg call the runner makes: copy the input to
-    // the requested output so the upload path and name can be asserted.
+    // Raw ffmpeg use: cropping and frame extraction just copy the input so the
+    // upload path and name can be asserted; SSIM reports a fixed score.
     run: async (bin, args) => {
+      if (args.includes('-lavfi')) {
+        return { stdout: '', stderr: 'SSIM Y:0.93 U:0.95 V:0.94 All:0.912345 (10.57)' };
+      }
       const input = args[args.indexOf('-i') + 1];
       await fsp.mkdir(path.dirname(args.at(-1)), { recursive: true });
       await fsp.copyFile(input, args.at(-1));
@@ -95,7 +99,7 @@ async function setup({ generateClip, assemble } = {}) {
     }
   };
 
-  const runner = new DramaRunner({ drama, characters, ffmpeg, config });
+  const runner = new DramaRunner({ drama, characters, ffmpeg, config: cfg });
   return {
     dir, store, characters, drama, runner, calls, jobManager, ffmpeg,
     cleanup: () => fsp.rm(dir, { recursive: true, force: true })
@@ -204,6 +208,66 @@ test('同场景相邻镜头把上一镜成片作为 ref_video_0', async () => {
   assert.doesNotMatch(calls.generates[0].prompt, /ref_video_0/);
   assert.match(calls.generates[1].prompt, /ref_video_0/);
   assert.equal(project.status, 'done');
+  await cleanup();
+});
+
+test('同场景同景别：auto 模式用上一镜末帧作参考图开画', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'auto' } });
+  const board = storyboard(2);
+  board.shots = board.shots.map((item) => ({
+    ...item,
+    subjectKeys: ['scene:客厅-夜'],
+    framing: '全景',
+    angle: '正面'
+  }));
+  board.assetPlan = { subjects: [{ key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  // Frame mode reserves an image slot for the anchor instead of ref_video_0.
+  assert.equal(calls.generates[1].video, null);
+  assert.equal(calls.generates[1].images.length, 1);
+  assert.match(calls.uploads[0].name, /_last\.png$/);
+  assert.equal(calls.uploads[0].entry.filePath, drama.store.path('drama', 'frames', `${project.shots[0].id}-last.png`));
+  assert.match(calls.generates[1].prompt, /<Picture 1> is the last frame of the previous shot/);
+  assert.match(calls.generates[1].prompt, /第一个画面必须与 <Picture 1>/);
+  assert.doesNotMatch(calls.generates[1].prompt, /ref_video_0/);
+  assert.equal(project.shots[1].result.anchor.mode, 'frame');
+  assert.equal(project.shots[1].result.anchor.similarity, 0.912345);
+  assert.equal(project.status, 'done');
+  await cleanup();
+});
+
+test('同场景换景别：auto 模式改用参考视频而不是末帧', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'auto' } });
+  const board = storyboard(2);
+  board.shots = board.shots.map((item, index) => ({
+    ...item,
+    subjectKeys: ['scene:客厅-夜'],
+    framing: index === 0 ? '全景' : '特写'
+  }));
+  board.assetPlan = { subjects: [{ key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.match(calls.generates[1].video, /_prev\.mp4$/);
+  assert.doesNotMatch(calls.generates[1].prompt, /last frame of the previous shot/);
+  assert.equal(project.shots[1].result.anchor.mode, 'video');
+  await cleanup();
+});
+
+test('chainMode=off 时相邻镜头互不参考', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'off' } });
+  const board = storyboard(2);
+  board.shots = board.shots.map((item) => ({ ...item, subjectKeys: ['scene:客厅-夜'], framing: '全景' }));
+  board.assetPlan = { subjects: [{ key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(calls.uploads.length, 0);
+  assert.equal(calls.generates[1].video, null);
+  assert.equal(calls.generates[1].images.length, 0);
+  assert.equal(project.shots[1].result.anchor, null);
   await cleanup();
 });
 

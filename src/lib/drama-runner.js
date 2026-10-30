@@ -1,6 +1,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { characterUploadName, composeShotPrompt, resolveShotReferences, sceneKeys } from './drama-refs.js';
+import { firstFrameArgs, isContinuation, lastFrameArgs, parseSsim, ssimArgs } from './frame-anchor.js';
 
 /**
  * Executes one drama Job: wake the pod once, generate each unfinished shot with
@@ -138,28 +139,88 @@ export class DramaRunner {
   }
 
   /**
+   * Decide how this shot picks up the previous one:
+   *   frame — same scene, same framing/angle: open on the previous last frame.
+   *   video — same scene, different framing: pass the clip for identity/motion,
+   *           the model re-frames the shot itself.
+   *   null  — different scene or no finished previous shot: no linkage at all.
+   * DRAMA_CHAIN_MODE=frame|video pins one behaviour, off disables it.
+   */
+  async planChain(project, shot) {
+    const configured = String(this.dramaConfig.chainMode ?? 'auto').toLowerCase();
+    const mode = ['off', 'frame', 'video'].includes(configured) ? configured : 'auto';
+    if (mode === 'off') return { mode: null, previous: null };
+
+    const previous = (project.shots ?? [])
+      .filter((candidate) => candidate.index < shot.index)
+      .sort((a, b) => b.index - a.index)[0];
+    if (!previous || previous.status !== 'done' || !previous.result) return { mode: null, previous: null };
+
+    const scenes = sceneKeys(project, shot);
+    if (!scenes.size) return { mode: null, previous: null };
+    const shared = [...sceneKeys(project, previous)].some((key) => scenes.has(key));
+    if (!shared) return { mode: null, previous: null };
+
+    const clip = this.drama.clipPath(project.id, previous.id);
+    const exists = await fsp.access(clip).then(() => true).catch(() => false);
+    if (!exists) return { mode: null, previous: null };
+
+    if (mode === 'frame' || mode === 'video') return { mode, previous };
+    return { mode: isContinuation(previous, shot) ? 'frame' : 'video', previous };
+  }
+
+  /**
+   * Cut the previous clip's last frame and upload it as this shot's opening
+   * reference. Cached on disk by previous shot id; re-extracted when the clip
+   * is newer, which covers a regenerated shot.
+   */
+  async prepareFrameAnchor(jobManager, comfy, project, previous, uploadCache) {
+    const clip = this.drama.clipPath(project.id, previous.id);
+    const file = this.drama.store.path('drama', 'frames', `${previous.id}-last.png`);
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    const [clipStat, frameStat] = await Promise.all([
+      fsp.stat(clip),
+      fsp.stat(file).catch(() => null)
+    ]);
+    if (!frameStat || frameStat.mtimeMs < clipStat.mtimeMs) {
+      await this.ffmpeg.run(this.ffmpeg.bin ?? 'ffmpeg', lastFrameArgs(clip, file), {
+        timeoutMs: 30_000
+      });
+    }
+
+    const cacheKey = `frame:${previous.id}`;
+    let name = uploadCache.get(cacheKey);
+    if (!name) {
+      const project8 = String(project.id).replace(/-/g, '').slice(0, 8) || 'project';
+      const shot8 = String(previous.id).replace(/-/g, '').slice(0, 8) || 'shot';
+      name = await jobManager.uploadEntry(comfy, { filePath: file }, `drama_${project8}_${shot8}_last.png`);
+      uploadCache.set(cacheKey, name);
+    }
+    console.log(`[drama] ${project.id} 下一镜用第 ${previous.index} 镜末帧开画`);
+    return { file, name };
+  }
+
+  /** SSIM between the anchor and the generated clip's first frame (best effort). */
+  async measureAnchor(project, shot, anchor, video) {
+    if (!anchor) return video ? { mode: 'video' } : null;
+    const first = this.drama.store.path('drama', 'frames', `${shot.id}-first.png`);
+    await fsp.mkdir(path.dirname(first), { recursive: true });
+    const bin = this.ffmpeg.bin ?? 'ffmpeg';
+    await this.ffmpeg.run(bin, firstFrameArgs(this.drama.clipPath(project.id, shot.id), first), {
+      timeoutMs: 30_000
+    });
+    const { stderr } = await this.ffmpeg.run(bin, ssimArgs(anchor.file, first), { timeoutMs: 30_000 });
+    return { mode: 'frame', similarity: parseSsim(stderr) };
+  }
+
+  /**
    * The previous shot's finished clip, usable as ref_video_0 so the model keeps
    * faces, costume, lighting and blocking across the cut. Only within the same
    * scene: after a location change the old frame would leak into the new set.
    * Every check failing just means "no reference video", never a failed shot.
    */
-  async continuityClip(jobManager, comfy, project, shot, uploadCache) {
-    if (!this.dramaConfig.chainShotRefs) return null;
-
-    const previous = (project.shots ?? [])
-      .filter((candidate) => candidate.index < shot.index)
-      .sort((a, b) => b.index - a.index)[0];
-    if (!previous || previous.status !== 'done' || !previous.result) return null;
-
-    const scenes = sceneKeys(project, shot);
-    if (!scenes.size) return null;
-    const shared = [...sceneKeys(project, previous)].some((key) => scenes.has(key));
-    if (!shared) return null;
-
+  async continuityClip(jobManager, comfy, project, shot, previous, uploadCache) {
     const file = this.drama.clipPath(project.id, previous.id);
-    const exists = await fsp.access(file).then(() => true).catch(() => false);
-    if (!exists) return null;
-
     const cacheKey = `clip:${previous.id}`;
     let uploaded = uploadCache.get(cacheKey);
     if (!uploaded) {
@@ -175,19 +236,51 @@ export class DramaRunner {
 
   /** Returns true on success, false when the whole project stopped. */
   async runShot(job, jobManager, comfy, project, shot, uploadCache, deadline) {
+    let chain = { mode: null, previous: null };
+    try {
+      chain = await this.planChain(project, shot);
+    } catch (err) {
+      console.warn(`[drama] 第 ${shot.index} 镜衔接规划失败，按独立镜头生成：${err.message}`);
+    }
+
     const refs = resolveShotReferences(project, shot, {
       perCharacter: this.dramaConfig.characterImagesPerShot ?? 2,
-      maxImages: 9,
+      // The frame anchor occupies one reference slot, so it gets 8 subjects.
+      maxImages: chain.mode === 'frame' ? 8 : 9,
       // A six-view sheet is one picture; crop the cell this shot needs so the
       // model is not asked to pick a view out of six on its own.
       cropSheet: this.dramaConfig.cropSheet !== false
     });
 
     let video = null;
-    try {
-      video = await this.continuityClip(jobManager, comfy, project, shot, uploadCache);
-    } catch (err) {
-      console.warn(`[drama] 第 ${shot.index} 镜参考视频上传失败，改为无参考生成：${err.message}`);
+    let anchor = null;
+    if (chain.mode === 'video') {
+      try {
+        video = await this.continuityClip(jobManager, comfy, project, shot, chain.previous, uploadCache);
+      } catch (err) {
+        console.warn(`[drama] 第 ${shot.index} 镜参考视频上传失败，改为无参考生成：${err.message}`);
+      }
+    } else if (chain.mode === 'frame') {
+      try {
+        anchor = await this.prepareFrameAnchor(jobManager, comfy, project, chain.previous, uploadCache);
+        anchor.picture = refs.images.length + 1;
+        refs.images.push({
+          kind: 'frame',
+          id: `frame:${chain.previous.id}`,
+          uploadedName: anchor.name,
+          file: anchor.file,
+          subjectName: '上一镜末帧'
+        });
+      } catch (err) {
+        // Losing the anchor falls back to the clip, so the cut still holds together.
+        anchor = null;
+        console.warn(`[drama] 第 ${shot.index} 镜末帧参考失败，改用参考视频：${err.message}`);
+        try {
+          video = await this.continuityClip(jobManager, comfy, project, shot, chain.previous, uploadCache);
+        } catch (inner) {
+          console.warn(`[drama] 第 ${shot.index} 镜参考视频也失败，改为无参考生成：${inner.message}`);
+        }
+      }
     }
 
     let lastError = null;
@@ -210,6 +303,11 @@ export class DramaRunner {
 
         const images = [];
         for (const image of refs.images) {
+          // The frame anchor was already cut and uploaded before the loop.
+          if (image.uploadedName) {
+            images.push(image.uploadedName);
+            continue;
+          }
           // One sheet can be cropped to different views for different shots, so
           // the cache key and the ComfyUI filename both carry the view.
           const cacheKey = image.cropView ? `${image.id}:${image.cropView}` : image.id;
@@ -235,7 +333,10 @@ export class DramaRunner {
           images.push(uploaded);
         }
 
-        const prompt = composeShotPrompt(project, shot, refs, { continuity: Boolean(video) });
+        const prompt = composeShotPrompt(project, shot, refs, {
+          continuity: Boolean(video),
+          anchorPicture: anchor?.picture ?? 0
+        });
         const shotDeadline = Math.min(
           deadline,
           Date.now() + (this.dramaConfig.shotMaxRuntimeMs ?? 20 * 60 * 1000)
@@ -266,13 +367,24 @@ export class DramaRunner {
         }
         if (probe && !probe.hasAudio) throw new Error('镜头没有音轨');
 
+        let anchorInfo = null;
+        if (anchor || video) {
+          try {
+            anchorInfo = await this.measureAnchor(project, shot, anchor, video);
+          } catch (err) {
+            console.warn(`[drama] 首帧比对失败 ${shot.id}: ${err.message}`);
+            anchorInfo = anchor ? { mode: 'frame', similarity: null } : { mode: 'video' };
+          }
+        }
+
         shot.result = {
           storedName: path.relative(this.drama.store.dir, file).split(path.sep).join('/'),
           size: result.buffer.length,
           duration: probe?.duration ?? shot.duration,
           width: probe?.width ?? null,
           height: probe?.height ?? null,
-          hasAudio: probe?.hasAudio ?? null
+          hasAudio: probe?.hasAudio ?? null,
+          anchor: anchorInfo
         };
         shot.status = 'done';
         shot.error = null;
