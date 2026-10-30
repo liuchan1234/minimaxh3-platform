@@ -81,7 +81,7 @@ test('没有指定角色时用第一个角色兜底并记 warning', () => {
   assert.equal(result.warnings.some((w) => w.includes('没有指定角色')), true);
 });
 
-test('duration 默认夹到 2–12 秒，可按配置放宽', () => {
+test('duration 夹到 2–12 秒，上限可被配置调低', () => {
   const result = normalizeStoryboard({
     shots: [
       shot({ duration: 99 }),
@@ -92,12 +92,12 @@ test('duration 默认夹到 2–12 秒，可按配置放宽', () => {
   assert.equal(result.shots[0].duration, 12);
   assert.equal(result.shots[1].duration, 2);
 
-  const widened = normalizeStoryboard({ shots: [shot({ duration: 99 })] }, {
+  const lowered = normalizeStoryboard({ shots: [shot({ duration: 99 })] }, {
     characters,
     maxProjectSeconds: 60,
-    maxShotSeconds: 15
+    maxShotSeconds: 8
   });
-  assert.equal(widened.shots[0].duration, 15);
+  assert.equal(lowered.shots[0].duration, 8);
 });
 
 test('总时长超限自动压缩', () => {

@@ -22,7 +22,7 @@
 | 恢复 | pod 不在或原机器没空卡时，删除旧 pod 按 payload 新租一台（后台自动重建每小时最多 2 次，手动启动不受限） |
 | 短剧 | 故事原文 → DeepSeek 拆镜 + 资产清单 → 补图 / 选图 → 每镜最终提示词（可手改、可复制）→ 外部生成 → 逐镜回传 mp4 → ffmpeg 拼接成片；另有自动逐镜生成 + 拼接的兼容模式 |
 
-分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–15 秒，步数夹在 4–40。
+分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–12 秒（12 秒是 H3 节点的硬上限），步数夹在 4–40。
 
 ## 界面
 
@@ -252,7 +252,7 @@ IMAGE_POD_ID=<pod-id>
 | `FFPROBE_BIN` | 否 | `ffprobe` | 二进制路径 |
 | `CHARACTER_IMAGES_MAX` | 否 | `6` | 每个资产最多图片；六视图角色板算一张 |
 | `CHARACTER_IMAGES_PER_SHOT` | 否 | `2` | 每镜每角色最多参考图 |
-| `DRAMA_MAX_SHOT_SECONDS` | 否 | `12` | 单镜时长上限（H3 节点实际可出的长度；确认节点支持更长再调，最大 15） |
+| `DRAMA_MAX_SHOT_SECONDS` | 否 | `12` | 单镜时长上限；12 秒是 H3 节点硬上限，这个值只能往下调（例如 `8`） |
 | `DRAMA_CHAIN_MODE` | 否 | `auto` | 同场景相邻镜的衔接方式：`auto`（分镜标 `continuous` 用上一镜末帧，标 `cut` 用 `ref_video_0`）、`frame`、`video`、`off` |
 | `DRAMA_CHAIN_SHOT_REFS` | 否 | `1` | 旧开关，设 `0` 等同于 `DRAMA_CHAIN_MODE=off` |
 | `DRAMA_CROP_SHEET` | 否 | `1` | 自动生成时按景别把六视图角色板裁成单视图；设 `0` 传整张 |

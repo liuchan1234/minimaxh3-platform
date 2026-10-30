@@ -10,7 +10,8 @@ export const LIMITS = {
   images: 9,
   audios: 3,
   videos: 1,
-  duration: [2, 15],
+  // 12s is the hard cap of this H3 checkpoint; longer requests truncate or fail.
+  duration: [2, 12],
   steps: [4, 40],
   megapixels: [0.2, 1.0],
   loraStrength: [0, 2],
@@ -201,7 +202,7 @@ export function validatePrompt(graph) {
   if (graph['252']?.inputs?.multiple !== 32) return 'multiple 必须是 32';
 
   const duration = Number(graph['259']?.inputs?.value);
-  if (!(duration >= LIMITS.duration[0] && duration <= LIMITS.duration[1])) return '时长超出 2–15 秒';
+  if (!(duration >= LIMITS.duration[0] && duration <= LIMITS.duration[1])) return '时长超出 2–12 秒';
 
   return null;
 }

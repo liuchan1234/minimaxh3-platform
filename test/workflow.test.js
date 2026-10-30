@@ -91,8 +91,9 @@ test('megapixels 1.5 被压到 1.0', () => {
   assert.equal(prompt['252'].inputs.multiple, 32);
 });
 
-test('时长越界被夹到 2–15 秒', () => {
-  assert.equal(buildPrompt(template, job({ params: { duration: 99 } })).prompt['259'].inputs.value, 15);
+test('时长越界被夹到 2–12 秒', () => {
+  assert.equal(buildPrompt(template, job({ params: { duration: 99 } })).prompt['259'].inputs.value, 12);
+  assert.equal(buildPrompt(template, job({ params: { duration: 15 } })).prompt['259'].inputs.value, 12);
   assert.equal(buildPrompt(template, job({ params: { duration: 0 } })).prompt['259'].inputs.value, 2);
   assert.equal(buildPrompt(template, job({ params: { duration: 7 } })).prompt['259'].inputs.value, 7);
 });

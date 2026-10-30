@@ -76,8 +76,11 @@ const config = {
   drama: {
     maxShots: Number(env.DRAMA_MAX_SHOTS ?? 10),
     maxProjectSeconds: Number(env.DRAMA_MAX_PROJECT_SECONDS ?? 60),
-    // The H3 node tops out around 12s per clip; raise only if the node allows it.
-    maxShotSeconds: Number(env.DRAMA_MAX_SHOT_SECONDS ?? 12),
+    // 12s is this H3 checkpoint's hard cap; the env var can only lower it.
+    maxShotSeconds: Math.min(
+      LIMITS.duration[1],
+      Math.max(LIMITS.duration[0], Number(env.DRAMA_MAX_SHOT_SECONDS ?? LIMITS.duration[1]) || LIMITS.duration[1])
+    ),
     maxCharacters: Number(env.DRAMA_MAX_CHARACTERS ?? 12),
     shotMaxRuntimeMs: Number(env.DRAMA_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000),
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
