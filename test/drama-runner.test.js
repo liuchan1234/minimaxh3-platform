@@ -6,6 +6,8 @@ import test from 'node:test';
 import { CharacterLibrary } from '../src/lib/characters.js';
 import { DramaRunner } from '../src/lib/drama-runner.js';
 import { DramaManager } from '../src/lib/drama.js';
+import { resolveShotReferences } from '../src/lib/drama-refs.js';
+import { directionSignature } from '../src/lib/prompt-director.js';
 import { Store } from '../src/lib/store.js';
 
 const config = {
@@ -43,14 +45,14 @@ const storyboard = (count = 2) => ({
   }))
 });
 
-async function setup({ generateClip, assemble, dramaConfig } = {}) {
+async function setup({ generateClip, assemble, dramaConfig, promptDirector = null } = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-runner-'));
   const store = new Store(dir);
   await store.init();
   const characters = new CharacterLibrary({ store });
   await characters.init();
   const cfg = dramaConfig ? { ...config, drama: { ...config.drama, ...dramaConfig } } : config;
-  const drama = new DramaManager({ store, characters, config: cfg });
+  const drama = new DramaManager({ store, characters, config: cfg, promptDirector });
   await drama.init();
 
   const calls = { uploads: [], generates: [], touches: [] };
@@ -100,7 +102,7 @@ async function setup({ generateClip, assemble, dramaConfig } = {}) {
     }
   };
 
-  const runner = new DramaRunner({ drama, characters, ffmpeg, config: cfg });
+  const runner = new DramaRunner({ drama, characters, ffmpeg, config: cfg, promptDirector });
   return {
     dir, store, characters, drama, runner, calls, jobManager, ffmpeg,
     cleanup: () => fsp.rm(dir, { recursive: true, force: true })
@@ -555,5 +557,136 @@ test('合成失败时项目 failed 但保留镜头文件', async () => {
   assert.equal(project.result, null);
   assert.equal(job.status, 'failed');
   assert.ok((await fsp.stat(drama.clipPath(project.id, project.shots[0].id))).size > 0);
+  await cleanup();
+});
+
+const directionFor = (duration) => ({
+  summary: 'A tense beat.',
+  tone: 'Cold.',
+  subjects: [],
+  beats: [{
+    start: 0,
+    end: duration,
+    camera: 'medium shot, eye level',
+    action: 'she waits without moving',
+    performance: 'still and controlled',
+    subjects: []
+  }],
+  dialogue_beats: [],
+  soundscape: 'rain',
+  music: 'N/A'
+});
+
+const runnerRefs = (project, shot) => resolveShotReferences(project, shot, {
+  perCharacter: 2,
+  maxImages: 9,
+  maxAudios: 3,
+  cropSheet: true
+});
+
+test('导演签名一致的已存导演稿直接复用，不再调用导演', async () => {
+  const director = { enabled: true, calls: 0, async direct() { this.calls += 1; return directionFor(4); } };
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ promptDirector: director });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+  const scene = project.shots[0];
+  scene.direction = directionFor(scene.duration);
+  scene.directionSig = directionSignature(project, scene, runnerRefs(project, scene));
+  await drama.persist();
+
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(director.calls, 0);
+  assert.match(calls.generates[0].prompt, /\[Shot 1\] At 00:00\.000/);
+  assert.equal(project.status, 'done');
+  await cleanup();
+});
+
+test('分镜变了以后重新请导演写 beat', async () => {
+  const director = { enabled: true, calls: 0, async direct() { this.calls += 1; return directionFor(4); } };
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ promptDirector: director });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+  project.shots[0].direction = { stale: true };
+  project.shots[0].directionSig = 'old-signature';
+  await drama.persist();
+
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(director.calls, 1);
+  assert.equal(project.shots[0].directionSig === 'old-signature', false);
+  assert.match(calls.generates[0].prompt, /\[Shot 1\] At 00:00\.000/);
+  await cleanup();
+});
+
+test('导演失败只回退模板，镜头照常生成', async () => {
+  const director = { enabled: true, async direct() { throw new Error('DeepSeek 500'); } };
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ promptDirector: director });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(project.status, 'done');
+  assert.equal(project.shots[0].direction, null);
+  assert.doesNotMatch(calls.generates[0].prompt, /At 00:00\.000/);
+  assert.match(calls.generates[0].prompt, /^summary:/);
+  assert.match(calls.generates[0].prompt, /\[Shot 1\]\n第1镜/);
+  await cleanup();
+});
+
+test('自动模式开机前自动采用最新定妆图', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const character = await voiceCharacter(characters, '苏晚');
+  const board = storyboard(1);
+  board.shots[0] = { ...board.shots[0], characterIds: [character.id], dialogueLines: [] };
+  board.assetPlan = {
+    subjects: [{
+      key: 'character:苏晚', kind: 'character', name: '苏晚',
+      libraryId: character.id, approvedImageId: null, usedInShots: [1]
+    }]
+  };
+  const project = await drama.create({
+    story: '故事',
+    mode: 'auto',
+    characterIds: [character.id],
+    storyboard: board
+  });
+
+  await runner.run(makeJob(project), jobManager);
+
+  const latest = characters.get(character.id).images.at(-1).id;
+  assert.equal(project.assetPlan.subjects[0].approvedImageId, latest);
+  assert.match(calls.generates[0].prompt, /<Picture 1>/);
+  assert.doesNotMatch(calls.generates[0].prompt, /<Picture 2>/);
+  await cleanup();
+});
+
+test('一镜多句台词：每个说话人的音频各上传一次并按顺序传入', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const su = await voiceCharacter(characters, '苏晚');
+  const lu = await voiceCharacter(characters, '陆沉');
+  const board = storyboard(1);
+  board.shots[0] = {
+    ...board.shots[0],
+    characterIds: [su.id, lu.id],
+    dialogueLines: [
+      { speakerId: su.id, speakerName: '苏晚', text: '第一句。', delivery: '低声' },
+      { speakerId: lu.id, speakerName: '陆沉', text: '第二句。', delivery: '' }
+    ]
+  };
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [su.id, lu.id],
+    storyboard: board
+  });
+
+  await runner.run(makeJob(project), jobManager);
+
+  const audioUploads = calls.uploads.filter((upload) => upload.name.endsWith('.mp3'));
+  assert.equal(audioUploads.length, 2);
+  assert.equal(new Set(audioUploads.map((upload) => upload.name)).size, 2);
+  assert.equal(calls.generates[0].audios.length, 2);
+  assert.match(calls.generates[0].prompt, /<Audio 1>/);
+  assert.match(calls.generates[0].prompt, /<Audio 2>/);
+  assert.match(calls.generates[0].prompt, /第一句。/);
+  assert.match(calls.generates[0].prompt, /第二句。/);
   await cleanup();
 });

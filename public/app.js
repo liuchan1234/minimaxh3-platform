@@ -323,6 +323,8 @@ function renderImagePod() {
   if (!section) return;
   const enabled = Boolean(state.config?.drama?.imageGen);
   section.classList.toggle('hidden', !enabled);
+  const actions = $('image-pod-actions');
+  actions?.classList.toggle('hidden', !enabled);
   if (!enabled) return;
 
   const pod = state.imagePod;
@@ -334,6 +336,9 @@ function renderImagePod() {
 
   const running = pod?.status === 'running';
   const starting = pod?.status === 'starting';
+  // The video/生图 group sits in the popover header; only a managed pod has
+  // Start/Stop at all, so hide the whole group rather than an empty label.
+  actions?.classList.toggle('hidden', !enabled || pod?.mode !== 'managed');
   start.classList.toggle('hidden', pod?.mode !== 'managed');
   stop.classList.toggle('hidden', pod?.mode !== 'managed');
   // Re-sync every render: a failed start/stop must not leave buttons stuck.
@@ -1385,6 +1390,87 @@ $('generate').addEventListener('click', async () => {
   } finally {
     setBusy(false);
   }
+});
+
+// ------------------------------------------------------- drama handoff
+
+/**
+ * Fill the single-shot workbench from a storyboard shot (④ 外部生成 → 载入单镜
+ * 工作台). Everything is downloaded before the current workbench is touched, so
+ * a failed download never destroys work the user already had. Generation is
+ * left to the user: this never clicks 开始生成.
+ */
+async function prefillSingleShot(detail) {
+  if (!detail?.prompt) return toast('这一镜还没有提示词，先在提示词阶段生成', { type: 'error' });
+  if (state.uploading) return toast('素材还在上传，等上传完成后再载入', { type: 'error' });
+  const hasWork = Boolean($('prompt').value.trim() || state.images.length || state.audios.length || state.video);
+  if (hasWork && !confirm('单镜工作台已有提示词或素材，载入会覆盖它们。继续？')) return;
+
+  // Download everything first: any failure aborts before the workbench is cleared.
+  let images = [];
+  let audios = [];
+  try {
+    const download = async (item, kind) => {
+      const response = await fetch(item.url, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error(`${item.name ?? kind}（${response.status}）`);
+      const blob = await response.blob();
+      return new File([blob], item.name ?? `${kind}-${Date.now()}`, {
+        type: item.mime || blob.type || 'application/octet-stream'
+      });
+    };
+    images = await Promise.all((detail.images ?? []).map((item) => download(item, 'image')));
+    audios = await Promise.all((detail.audios ?? []).map((item) => download(item, 'audio')));
+  } catch (err) {
+    return toast(`素材下载失败，工作台未改动：${err.message}`, { type: 'error' });
+  }
+
+  state.images = [];
+  state.audios = [];
+  state.video = null;
+  renderMedia();
+
+  $('prompt').value = detail.prompt;
+  updateCount();
+  applyPrefillParams(detail.params);
+
+  // Upload order is Figure/Audio order: keep the prefill sequence intact.
+  if (images.length) await uploadFiles(images, 'image');
+  if (audios.length) await uploadFiles(audios, 'audio');
+
+  showView('single');
+  const index = detail.shot?.index ? `第 ${detail.shot.index} 镜` : '这一镜';
+  const warn = detail.warnings?.length ? `；注意：${detail.warnings.join('；')}` : '';
+  toast(`已载入${index}：${images.length} 图 / ${audios.length} 音频，确认后点开始生成${warn}`, { timeout: 8000 });
+}
+
+/** Write prefill params into the single-shot controls without submitting. */
+function applyPrefillParams(params = {}) {
+  const setValue = (id, value) => {
+    const el = $(id);
+    if (!el || value === undefined || value === null || value === '') return;
+    const text = String(value);
+    if (el.tagName === 'SELECT' && ![...el.options].some((option) => option.value === text)) {
+      el.add(new Option(text, text));
+    }
+    el.value = text;
+  };
+  setValue('aspect', params.aspect_ratio);
+  setValue('megapixels', params.megapixels);
+  setValue('duration', params.duration);
+  setValue('steps', params.steps);
+  setValue('seed', params.seed);
+  setValue('sampler', params.sampler);
+  setValue('scheduler', params.scheduler);
+  setValue('lora1', params.lora1);
+  setValue('lora2', params.lora2);
+  setValue('tau', params.tau);
+  $('mp-value').textContent = Number($('megapixels').value).toFixed(2);
+  updateParamsSummary();
+}
+
+window.addEventListener('h3:prefill', (event) => {
+  // The drama module dispatches this after fetching the read-only prefill.
+  prefillSingleShot(event.detail).catch((err) => toast(err.message, { type: 'error' }));
 });
 
 // ------------------------------------------------------------------ boot

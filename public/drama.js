@@ -97,14 +97,15 @@ const detailSig = (project) => [
   project.updatedAt,
   project.error ?? '',
   project.result?.size ?? 0,
-  (project.assetPlan?.subjects ?? []).map((subject) => `${subject.key}:${subject.libraryId}:${subject.imageCount}:${subject.audioCount ?? 0}:${(subject.audios ?? []).map((audio) => audio.id).join('+')}`).join(','),
+  (project.assetPlan?.subjects ?? []).map((subject) => `${subject.key}:${subject.libraryId}:${subject.imageCount}:${subject.audioCount ?? 0}:${(subject.audios ?? []).map((audio) => audio.id).join('+')}:${subject.approvedImageId ?? ''}:${subject.approved ? 1 : 0}:${subject.used ? 1 : 0}`).join(','),
   project.shots.map((shot) => [
     shot.id,
     shot.status,
     shot.attempts,
     shot.promptUpdatedAt ?? 0,
     (shot.promptFinal ?? '').length,
-    shot.error ?? ''
+    shot.error ?? '',
+    (shot.dialogueLines ?? []).map((line) => `${line.speakerId ?? ''}>${line.text ?? ''}>${line.delivery ?? ''}`).join('~')
   ].join(':')).join(',')
 ].join('|');
 
@@ -934,12 +935,19 @@ function renderStoryboardStage(project, readOnly) {
 
 function renderAssetsStage(project, readOnly) {
   const missing = project.assetPlan?.missing ?? [];
+  const unapproved = project.assetPlan?.unapproved ?? [];
+  const missingCharacters = missing.filter((subject) => subject.kind === 'character');
   const hint = missing.length
     ? `还有 ${missing.length} 个资产缺图。补图后才能在镜头里绑定并生成提示词。`
-    : '资产图片齐了。确认后进入逐镜提示词阶段。';
+    : unapproved.length
+      ? `还有 ${unapproved.length} 个角色没有采用定妆图。点缩略图下的「采用」，每镜只引用采用的那一张。`
+      : '资产图片齐了。确认后进入逐镜提示词阶段。';
   const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
   const extra = [
-    canGen && missing.length
+    canGen && missingCharacters.length
+      ? `<button class="btn ghost sm" type="button" data-action="gen-assets-characters">AI 生成角色定妆图（${missingCharacters.length}）</button>`
+      : '',
+    canGen && missing.length > missingCharacters.length
       ? `<button class="btn ghost sm" type="button" data-action="gen-assets-missing">AI 补齐 ${missing.length} 项缺图</button>`
       : '',
     canGen
@@ -1106,12 +1114,19 @@ function actionPlan(project) {
         buttons.push(primary('data-action="stage" data-stage="assets"', '确认分镜 → 资产', !project.shots.length));
       } else if (stage === 'assets') {
         const missing = project.assetPlan?.missing ?? [];
+        const unapproved = project.assetPlan?.unapproved ?? [];
         if (missing.length) {
           reason = `还有 ${missing.length} 个资产缺图：${missing.slice(0, 4).map((subject) => subject.name).join('、')}${missing.length > 4 ? '…' : ''}`;
+        } else if (unapproved.length) {
+          reason = `还有 ${unapproved.length} 个角色没有采用定妆图：${unapproved.slice(0, 4).map((subject) => subject.name).join('、')}${unapproved.length > 4 ? '…' : ''}。点图下的「采用」`;
         }
-        buttons.push(primary('data-action="stage" data-stage="prompts"', '确认资产 → 提示词', missing.length > 0));
-        if (missing.length) {
-          buttons.push(ghost('data-action="stage" data-stage="prompts" data-force="1"', '跳过缺失'));
+        buttons.push(primary(
+          'data-action="stage" data-stage="prompts"',
+          '确认资产 → 提示词',
+          missing.length > 0 || unapproved.length > 0
+        ));
+        if (missing.length || unapproved.length) {
+          buttons.push(ghost('data-action="stage" data-stage="prompts" data-force="1"', '跳过缺失 / 未采用'));
         }
       } else if (stage === 'prompts') {
         const blank = project.shots.filter((shot) => !String(shot.promptFinal ?? '').trim());
@@ -1228,11 +1243,19 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
     return '<p class="muted tiny">还没有资产清单。重新拆镜后会自动生成。</p>';
   }
   const missing = plan.missing ?? [];
-  const warning = missing.length
-    ? `<p class="plan-warning">还有 ${missing.length} 个资产没有图片：${missing
-      .slice(0, 6).map((subject) => `${KIND_LABEL[subject.kind] ?? '资产'}「${subject.name}」`).join('、')}
-      ${missing.length > 6 ? '…' : ''}。补图后本镜提示词才能引用它们。</p>`
-    : '';
+  const unapproved = plan.unapproved ?? [];
+  const warning = [
+    missing.length
+      ? `<p class="plan-warning">还有 ${missing.length} 个资产没有图片：${missing
+        .slice(0, 6).map((subject) => `${KIND_LABEL[subject.kind] ?? '资产'}「${subject.name}」`).join('、')}
+        ${missing.length > 6 ? '…' : ''}。补图后本镜提示词才能引用它们。</p>`
+      : '',
+    unapproved.length
+      ? `<p class="plan-warning">还有 ${unapproved.length} 个角色没有采用定妆图：${unapproved
+        .slice(0, 6).map((subject) => `「${subject.name}」`).join('、')}
+        ${unapproved.length > 6 ? '…' : ''}。每个用到的角色采用一张，镜头只引用这一张。</p>`
+      : ''
+  ].join('');
 
   const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
 
@@ -1247,14 +1270,26 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
     const requirement = kind === 'character'
       ? (subject.sheet ? '六视图角色板（一张图，2×3）' : '角色参考图')
       : kind === 'scene' ? '场景图（可按视角分张上传）' : '道具图';
-    const thumbs = subject.images.map((image) => `
-      <span class="plan-thumb-item">
+    const approvalRequired = Boolean(subject.approvalRequired);
+    const approvedId = subject.approvedImageId ?? '';
+    const thumbs = subject.images.map((image) => {
+      const approved = approvalRequired && approvedId === image.id;
+      const adopt = approvalRequired && !readOnly
+        ? `<button class="thumb-approve${approved ? ' is-approved' : ''}" type="button" data-approve-image="${escapeHtml(subject.key)}" data-image-id="${escapeHtml(image.id)}"${approved ? ' disabled' : ''}>${approved ? '✓ 已采用' : '采用'}</button>`
+        : approved
+          ? '<span class="thumb-approve is-approved">✓ 已采用</span>'
+          : '';
+      return `
+      <span class="plan-thumb-item${approved ? ' approved' : ''}">
         <span class="thumb" title="${escapeHtml((image.view ? (VIEW_LABEL[image.view] ?? image.view) : '') || image.originalName || '')}">
           <img src="${escapeHtml(image.url)}" alt="${escapeHtml(subject.name)}" loading="lazy">
+          ${approved ? '<span class="thumb-badge">已采用</span>' : ''}
         </span>
         ${image.view ? `<span class="plan-view">${escapeHtml(VIEW_LABEL[image.view] ?? image.view)}</span>` : ''}
+        ${adopt}
       </span>
-    `).join('');
+    `;
+    }).join('');
     const upload = readOnly ? '' : `
       <label class="upload-btn small">＋ 图片
         <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-asset-upload="${escapeHtml(subject.key)}">
@@ -1295,6 +1330,9 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
           <span class="plan-meta">${escapeHtml(requirement)}${escapeHtml(viewText)}</span>
           ${subject.usedInShots.length ? `<span class="plan-shots">用于第 ${subject.usedInShots.join('、')} 镜</span>` : '<span class="plan-shots">未使用</span>'}
           ${subject.missing ? '<span class="prompt-stale">缺图</span>' : ''}
+          ${approvalRequired && subject.used && subject.hasImage && !subject.approved
+            ? '<span class="prompt-stale">待采用</span>'
+            : ''}
           ${subject.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${subject.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
         </div>
         <div class="plan-thumbs">${thumbs || '<span class="muted tiny">还没有图片</span>'}</div>
@@ -1316,7 +1354,7 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
   return `
     <div class="plan-head">
       <b>资产清单</b>
-      <span class="muted tiny">${plan.summary.withImage}/${plan.summary.total} 项有图${plan.summary.missing ? ` · 缺 ${plan.summary.missing}` : ''}</span>
+      <span class="muted tiny">${plan.summary.withImage}/${plan.summary.total} 项有图${plan.summary.missing ? ` · 缺 ${plan.summary.missing}` : ''}${unapproved.length ? ` · 待采用 ${unapproved.length}` : ''}</span>
     </div>
     ${taskStrip}
     ${warning}
@@ -1329,7 +1367,13 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
 function promptBlock(project, shot, locked = false) {
   const canEdit = editable(project) && !locked;
   const ro = canEdit ? '' : ' disabled';
-  const source = shot.promptSource === 'edited' ? '已手改' : shot.promptSource === 'auto' ? '自动生成' : '还没生成';
+  const source = shot.promptSource === 'edited'
+    ? '已手改'
+    : shot.promptSource === 'director'
+      ? '导演稿'
+      : shot.promptSource === 'auto'
+        ? '自动生成'
+        : '还没生成';
   const stale = shot.promptStale ? '<span class="prompt-stale">分镜改过，提示词可能过期</span>' : '';
   return `
     <div class="prompt-final">
@@ -1363,6 +1407,22 @@ async function copyText(text, message = '已复制') {
   }
   flash(message);
   return true;
+}
+
+/**
+ * Hand one shot to the single-shot workbench: prompt, params, reference images
+ * and every speaker's own audio clip are prefilled there, then the user presses
+ * generate. Nothing is started here.
+ */
+async function loadShotIntoWorkbench(shot) {
+  if (!state.current) return;
+  try {
+    const data = await api(`/api/drama/projects/${state.current.id}/shots/${shot.id}/prefill`);
+    window.dispatchEvent(new CustomEvent('h3:prefill', { detail: data }));
+    flash(`已载入第 ${shot.index} 镜到单镜工作台：${data.images?.length ?? 0} 图 / ${data.audios?.length ?? 0} 音频，确认后手动点开始生成`);
+  } catch (err) {
+    showDetailError(err.message);
+  }
 }
 
 function allPromptsText(project) {
@@ -1416,11 +1476,58 @@ function shotSubjectChecks(project, shot, ro) {
   }).join('') || '<span class="muted tiny">还没有可绑定的资产</span>';
 }
 
-function shotSpeakerOptions(project, shot) {
-  return (project.assetPlan?.subjects ?? [])
-    .filter((subject) => subject.kind === 'character' && subject.libraryId && (shot.characterIds ?? []).includes(subject.libraryId))
-    .map((subject) => `<option value="${escapeHtml(subject.libraryId)}" ${shot.speakerId === subject.libraryId ? 'selected' : ''}>${escapeHtml(subject.name)}</option>`)
-    .join('');
+/** Characters bound to this shot: the only legal speakers for its lines. */
+function shotSpeakerSubjects(project, shot) {
+  return (project.assetPlan?.subjects ?? []).filter((subject) => (
+    subject.kind === 'character'
+    && subject.libraryId
+    && (shot.characterIds ?? []).includes(subject.libraryId)
+  ));
+}
+
+/**
+ * Multi-line dialogue editor: up to four lines, each with its own speaker and
+ * optional delivery hint. One H3 generation still plays them in order; each
+ * line is voiced by its own speaker's reference clip, never someone else's.
+ */
+function shotDialogueEditor(project, shot, ro) {
+  const lines = Array.isArray(shot.dialogueLines) ? shot.dialogueLines : [];
+  const speakers = shotSpeakerSubjects(project, shot);
+  const rows = lines.map((line, index) => {
+    const speakerId = line.speakerId ?? '';
+    const known = speakers.some((subject) => subject.libraryId === speakerId);
+    const options = [
+      `<option value=""${speakerId ? '' : ' selected'}>（未指定说话人）</option>`,
+      ...speakers.map((subject) => (
+        `<option value="${escapeHtml(subject.libraryId)}"${speakerId === subject.libraryId ? ' selected' : ''}>${escapeHtml(subject.name)}</option>`
+      )),
+      speakerId && !known
+        ? `<option value="${escapeHtml(speakerId)}" selected>${escapeHtml(line.speakerName || '（说话人不在本镜）')}</option>`
+        : ''
+    ].join('');
+    return `
+      <div class="dialogue-row${speakerId && !known ? ' invalid' : ''}">
+        <select data-dialogue-speaker="${index}" aria-label="第 ${index + 1} 句的说话人"${ro}>${options}</select>
+        <input type="text" maxlength="60" value="${escapeHtml(line.text ?? '')}" placeholder="台词（≤60 字，中文原句）" data-dialogue-text="${index}"${ro}>
+        <input type="text" maxlength="40" value="${escapeHtml(line.delivery ?? '')}" placeholder="表演提示（可选）" data-dialogue-delivery="${index}"${ro}>
+        <button class="btn ghost sm danger" type="button" data-dialogue-remove="${index}"${ro || lines.length <= 1 ? ' disabled' : ''} title="删除这句">×</button>
+      </div>
+      ${speakerId && !known ? '<p class="dialogue-warning">说话人不在本镜：保存时这句会被丢弃，先在本镜资产里勾上该角色或改说话人。</p>' : ''}
+    `;
+  }).join('');
+  const add = lines.length < 4
+    ? `<button class="btn ghost sm" type="button" data-dialogue-add${ro}>＋ 加一句</button>`
+    : '<span class="muted tiny">一镜最多 4 句</span>';
+  return `
+    <div class="dialogue-block">
+      <div class="dialogue-head">
+        <span>台词</span>
+        <span class="muted tiny">${lines.length}/4 句 · 每句挂说话人自己的音色</span>
+      </div>
+      ${rows || '<p class="muted tiny">无台词</p>'}
+      <div class="dialogue-actions">${add}</div>
+    </div>
+  `;
 }
 
 function shotVideoDropzone(project, shot, readOnly) {
@@ -1504,12 +1611,11 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
         <label class="field"><span>运镜</span><select data-field="movement"${ro}>${enumOptions(dramaConfig.movements ?? MOVEMENTS, shot.movement, '（未指定）')}</select></label>
         <label class="field"><span>接上一镜</span><select data-field="transition"${ro}>${transitionOptions(shot.transition)}</select></label>
         <label class="field"><span>表演情绪</span><input type="text" maxlength="40" value="${escapeHtml(shot.mood ?? '')}" data-field="mood"${ro}></label>
-        <label class="field"><span>说话人</span><select data-field="speakerId"${ro}><option value="">（无台词）</option>${shotSpeakerOptions(project, shot)}</select></label>
-        <label class="field"><span>台词</span><input type="text" maxlength="1000" value="${escapeHtml(shot.dialogue)}" data-field="dialogue"${ro}></label>
         <label class="field"><span>环境声</span><input type="text" maxlength="1000" value="${escapeHtml(shot.sound)}" data-field="sound"${ro}></label>
         <label class="field"><span>种子</span><input type="number" min="0" step="1" value="${shot.seed}" data-field="seed"${ro}></label>
       </div>
       <div class="shot-chars"><span class="muted tiny">本镜资产</span>${shotSubjectChecks(project, shot, ro)}</div>
+      ${shotDialogueEditor(project, shot, ro)}
     `;
   }
   if (stage === 'prompts') {
@@ -1521,6 +1627,7 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
         <div class="prompt-final-head">
           <span class="muted tiny">最终提示词${shot.promptStale ? ' · 分镜改过，可能过期' : ''}</span>
           <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
+          <button class="btn ghost sm" type="button" data-load-single title="把提示词、参数、参考图和角色音频载入单镜工作台，不会自动开始生成">载入单镜工作台</button>
         </div>
         <textarea rows="6" readonly>${escapeHtml(shot.promptFinal ?? '')}</textarea>
       </div>
@@ -1603,24 +1710,40 @@ function updateDurationLabel() {
   $('detail-save-hint').textContent = saveHint();
 }
 
+/** `dialogueLines` is canonical; keep the legacy fields in step for old clients. */
+function syncDialogueDerived(shot) {
+  const lines = Array.isArray(shot.dialogueLines) ? shot.dialogueLines : [];
+  shot.dialogue = lines.map((line) => String(line.text ?? '')).filter(Boolean).join('\n');
+  shot.speakerId = lines.find((line) => line.speakerId)?.speakerId ?? null;
+}
+
 function collectShots() {
-  return state.current.shots.map((shot) => ({
-    id: shot.id,
-    prompt: shot.prompt,
-    duration: Number(shot.duration),
-    characterIds: [...shot.characterIds],
-    subjectKeys: [...(shot.subjectKeys ?? [])],
-    speakerId: shot.speakerId ?? null,
-    framing: shot.framing ?? '',
-    angle: shot.angle ?? '',
-    movement: shot.movement ?? '',
-    transition: shot.transition ?? '',
-    mood: shot.mood ?? '',
-    dialogue: shot.dialogue,
-    sound: shot.sound,
-    seed: Number(shot.seed),
-    promptFinal: shot.promptFinal ?? ''
-  }));
+  return state.current.shots.map((shot) => {
+    syncDialogueDerived(shot);
+    return {
+      id: shot.id,
+      prompt: shot.prompt,
+      duration: Number(shot.duration),
+      characterIds: [...shot.characterIds],
+      subjectKeys: [...(shot.subjectKeys ?? [])],
+      speakerId: shot.speakerId ?? null,
+      framing: shot.framing ?? '',
+      angle: shot.angle ?? '',
+      movement: shot.movement ?? '',
+      transition: shot.transition ?? '',
+      mood: shot.mood ?? '',
+      dialogue: shot.dialogue,
+      dialogueLines: (shot.dialogueLines ?? []).map((line) => ({
+        speakerId: line.speakerId ?? null,
+        speakerName: line.speakerName ?? '',
+        text: String(line.text ?? ''),
+        delivery: String(line.delivery ?? '')
+      })),
+      sound: shot.sound,
+      seed: Number(shot.seed),
+      promptFinal: shot.promptFinal ?? ''
+    };
+  });
 }
 
 async function saveProject({ silent = false } = {}) {
@@ -1971,12 +2094,52 @@ async function uploadPlanImage(key, files, view = '') {
     const body = new FormData();
     for (const file of files) body.append('files', file);
     if (view) body.append('view', view);
-    await api(`/api/characters/${asset.id}/images`, { method: 'POST', body });
+    const res = await api(`/api/characters/${asset.id}/images`, { method: 'POST', body });
     await reloadCharacters();
+    await adoptNewImage(subject, res);
     await reloadDetail();
     flash(`已添加 ${files.length} 张图到「${subject.name}」`);
   } catch (err) {
     showDetailError(err.message);
+  }
+}
+
+/** Accept one still as the only image this subject contributes to shots. */
+async function approvePlanImage(key, imageId) {
+  if (!state.current || !imageId) return;
+  if (state.dirty && !(await saveProject({ silent: true }))) return;
+  try {
+    const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
+      method: 'PATCH',
+      body: { subjectKey: key, approvedImageId: imageId }
+    });
+    const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === key);
+    applyProject(project);
+    flash(`已采用「${subject?.name ?? ''}」的这张定妆图`);
+  } catch (err) {
+    showDetailError(err.message);
+  }
+}
+
+/**
+ * A fresh upload from the asset stage is almost always the still the user just
+ * judged; take it automatically. Failures leave the image pending instead of
+ * failing the upload.
+ */
+async function adoptNewImage(subject, res) {
+  if (subject?.kind !== 'character') return;
+  const addedIds = Array.isArray(res?.addedIds) ? res.addedIds : [];
+  const imageId = addedIds.at(-1);
+  if (!imageId || !state.current) return;
+  try {
+    const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
+      method: 'PATCH',
+      body: { subjectKey: subject.key, approvedImageId: imageId }
+    });
+    state.current = project;
+    state.detailSig = detailSig(project);
+  } catch (err) {
+    console.warn('[drama] 自动采用新图失败', err);
   }
 }
 
@@ -2057,12 +2220,13 @@ async function confirmAssetPick() {
   if (state.dirty && !(await saveProject({ silent: true }))) return;
   try {
     const asset = await ensureLibraryAsset(subject);
-    await api(`/api/characters/${asset.id}/images`, {
+    const res = await api(`/api/characters/${asset.id}/images`, {
       method: 'POST',
       body: { assetId: state.pickSelected, view: $('drama-pick-view').value }
     });
     closeAssetPicker();
     await reloadCharacters();
+    await adoptNewImage(subject, res);
     await reloadDetail();
     flash(`已把所选图片加入「${subject.name}」`);
   } catch (err) {
@@ -2191,6 +2355,12 @@ function bind() {
     if (action === 'reanalyze') return reanalyzeProject();
     if (action === 'gen-asset') return startAssetImages([button.dataset.key]);
     if (action === 'gen-assets-missing') return startAssetImages(null);
+    if (action === 'gen-assets-characters') {
+      const keys = (state.current?.assetPlan?.missing ?? [])
+        .filter((subject) => subject.kind === 'character')
+        .map((subject) => subject.key);
+      return startAssetImages(keys);
+    }
     if (action === 'stage') return confirmStage(button.dataset.stage, button.dataset.force === '1');
     if (action === 'gen-prompts') return generatePrompts();
     if (action === 'start') return startProject();
@@ -2284,7 +2454,31 @@ function bind() {
       await copyText(shot.promptFinal, `已复制第 ${shot.index} 镜提示词`);
       return;
     }
+    if (event.target.closest('[data-load-single]')) {
+      await loadShotIntoWorkbench(shot);
+      return;
+    }
     if (!editable(state.current)) return;
+    if (event.target.closest('[data-dialogue-add]')) {
+      const lines = shot.dialogueLines ?? (shot.dialogueLines = []);
+      if (lines.length >= 4) return;
+      lines.push({ speakerId: null, speakerName: '', text: '', delivery: '' });
+      state.dirty = true;
+      renderShotsOnly();
+      renderActionBar(state.current);
+      return;
+    }
+    if (event.target.closest('[data-dialogue-remove]')) {
+      const index = Number(event.target.closest('[data-dialogue-remove]').dataset.dialogueRemove);
+      const lines = shot.dialogueLines ?? [];
+      if (!Number.isInteger(index) || index < 0 || index >= lines.length) return;
+      lines.splice(index, 1);
+      syncDialogueDerived(shot);
+      state.dirty = true;
+      renderShotsOnly();
+      renderActionBar(state.current);
+      return;
+    }
     if (event.target.closest('[data-shot-video-remove]')) {
       await removeShotVideo(id);
       return;
@@ -2322,6 +2516,8 @@ function bind() {
 
   $('detail-assets').addEventListener('click', (event) => {
     if (!state.current) return;
+    const approve = event.target.closest('[data-approve-image]');
+    if (approve) return approvePlanImage(approve.dataset.approveImage, approve.dataset.imageId);
     const pick = event.target.closest('[data-asset-pick]');
     if (pick) return openAssetPicker(pick.dataset.assetPick);
     const copy = event.target.closest('[data-copy-image-prompt]');
@@ -2365,6 +2561,37 @@ function onShotInput(event) {
   const shot = state.current.shots.find((item) => item.id === card.dataset.shotId);
   if (!shot) return;
 
+  // Multi-line dialogue editor. Text/delivery edits update in place so the
+  // caret survives; a speaker change re-renders to refresh validity hints.
+  const { dialogueSpeaker, dialogueText, dialogueDelivery } = event.target.dataset;
+  if (dialogueSpeaker !== undefined) {
+    const line = (shot.dialogueLines ?? [])[Number(dialogueSpeaker)];
+    if (!line) return;
+    const id = event.target.value || null;
+    line.speakerId = id;
+    line.speakerName = shotSpeakerSubjects(state.current, shot)
+      .find((subject) => subject.libraryId === id)?.name ?? '';
+    syncDialogueDerived(shot);
+    state.dirty = true;
+    renderShotsOnly();
+    renderActionBar(state.current);
+    syncDetailChrome(state.current);
+    return;
+  }
+  if (dialogueText !== undefined || dialogueDelivery !== undefined) {
+    const index = Number(dialogueText !== undefined ? dialogueText : dialogueDelivery);
+    const line = (shot.dialogueLines ?? [])[index];
+    if (!line) return;
+    if (dialogueText !== undefined) line.text = event.target.value;
+    else line.delivery = event.target.value;
+    syncDialogueDerived(shot);
+    state.dirty = true;
+    updateDurationLabel();
+    renderActionBar(state.current);
+    syncDetailChrome(state.current);
+    return;
+  }
+
   if (event.target.dataset.field) {
     const field = event.target.dataset.field;
     if (field === 'duration' || field === 'seed') {
@@ -2388,20 +2615,16 @@ function onShotInput(event) {
       if (!event.target.checked) ids.delete(id);
       shot.characterIds = [...ids];
       if (shot.speakerId && !ids.has(shot.speakerId)) shot.speakerId = null;
+      syncDialogueDerived(shot);
 
-      // Keep the speaker dropdown in step without re-rendering the whole shot.
+      // Legal speakers changed: re-render so every dialogue row's dropdown and
+      // its "说话人不在本镜" hint follow the new cast.
       if (key.startsWith('character:')) {
-        const select = card.querySelector('select[data-field="speakerId"]');
-        if (select) {
-          const existing = [...select.options].find((option) => option.value === id);
-          if (event.target.checked && !existing) {
-            const subject = findPlanSubject(key);
-            select.add(new Option(subject?.name ?? key, id));
-          } else if (!event.target.checked && existing) {
-            existing.remove();
-          }
-          select.value = shot.speakerId ?? '';
-        }
+        state.dirty = true;
+        renderShotsOnly();
+        renderActionBar(state.current);
+        syncDetailChrome(state.current);
+        return;
       }
     }
   } else {
@@ -2437,6 +2660,7 @@ function addShot() {
     status: 'pending',
     prompt: '',
     dialogue: '',
+    dialogueLines: [],
     sound: '',
     duration: 6,
     seed: Math.floor(Math.random() * 2 ** 48),

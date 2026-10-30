@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { ASPECT_FALLBACK, normalizeParams } from './workflow.js';
-import { normalizeShotEdit } from './drama-schema.js';
-import { buildShotPrompt, resolveShotReferences } from './drama-refs.js';
+import { normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
+import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
+import { directionSignature } from './prompt-director.js';
 import { resolveStyle } from './styles.js';
 import { archiveFolderFor } from './drama-archive.js';
 
@@ -38,32 +39,70 @@ function normalizeProjectParams(input = {}) {
 
 const randomSeed = () => Math.floor(Math.random() * 2 ** 48);
 
-/** Picture/audio numbering a stored prompt was built from; used to spot drift. */
-const assetSig = (list) => (Array.isArray(list) ? list : [])
-  .map((item) => [
-    `${item.key}:${item.pictureStart}-${item.pictureEnd}`,
-    (item.audioNumbers ?? []).join('+'),
-    (item.audioIds ?? []).join('+')
-  ].join(':'))
-  .join('|');
-
 /** Fields a user can edit; used to decide whether a prompt record is stale. */
 function shotSignature(shot) {
   return JSON.stringify([
     shot.prompt, shot.duration, shot.dialogue, shot.sound,
     shot.framing ?? '', shot.angle ?? '', shot.movement ?? '', shot.mood ?? '',
     shot.speakerId ?? '',
-    shot.characterIds ?? [], shot.subjectKeys ?? [], shot.promptFinal ?? ''
+    shot.characterIds ?? [], shot.subjectKeys ?? [], shot.promptFinal ?? '',
+    Array.isArray(shot.dialogueLines) ? shot.dialogueLines : null
   ]);
+}
+
+/** Run `worker` over `items` with at most `limit` in flight. */
+async function mapLimit(items, limit, worker) {
+  const list = Array.isArray(items) ? items : [];
+  const size = Math.max(1, Number(limit) || 1);
+  const results = new Array(list.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(size, list.length) }, async () => {
+    while (cursor < list.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(list[index], index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+/** Same-name lookup used by approval and auto-approval. */
+function assetForSubject(characters, subject) {
+  if (!subject) return null;
+  if (subject.libraryId) {
+    const bound = characters.get(subject.libraryId);
+    if (bound) return bound;
+  }
+  return characters.findByName(subject.name, subject.kind);
+}
+
+/**
+ * Does any shot actually use this plan subject? The storyboard plan records
+ * `usedInShots`, but plans built by older clients (or by hand) may only carry
+ * the shot-side bindings, so fall back to those rather than treating a used
+ * character as unused and skipping its still.
+ */
+function subjectUsed(project, subject, asset = null) {
+  if ((subject?.usedInShots ?? []).length) return true;
+  const ids = new Set([subject?.libraryId, asset?.id].filter(Boolean));
+  for (const shot of project.shots ?? []) {
+    if ((shot.subjectKeys ?? []).includes(subject.key)) return true;
+    for (const id of ids) {
+      if ((shot.characterIds ?? []).includes(id)) return true;
+    }
+  }
+  return false;
 }
 
 /** Project persistence, state machine, run validation and restart reconciliation. */
 export class DramaManager {
-  constructor({ store, characters, config }) {
+  constructor({ store, characters, config, promptDirector = null }) {
     this.store = store;
     this.characters = characters;
     this.config = config;
     this.drama = config.drama ?? {};
+    this.promptDirector = promptDirector;
     this.projects = [];
   }
 
@@ -176,12 +215,24 @@ export class DramaManager {
   async refreshAssets(project) {
     const ids = new Set(project.characterIds ?? []);
     const max = this.drama.maxCharacters ?? 12;
+    let approvalChanged = false;
+    // An approved still that was deleted (or came from a record the subject
+    // is no longer bound to) must be forgotten, or the shot would keep
+    // referencing a picture that no longer exists.
+    const keepApproval = (subject, asset) => {
+      if (!subject.approvedImageId) return;
+      if ((asset?.images ?? []).some((image) => image.id === subject.approvedImageId)) return;
+      subject.approvedImageId = null;
+      approvalChanged = true;
+    };
     for (const subject of project.assetPlan?.subjects ?? []) {
       if (subject.libraryId) {
-        if (this.characters.get(subject.libraryId)) {
+        const bound = this.characters.get(subject.libraryId);
+        if (bound) {
           // The cap applies to newly discovered bindings only; projects created
           // before it was enforced keep the assets they already use.
           if (ids.has(subject.libraryId) || ids.size < max) ids.add(subject.libraryId);
+          keepApproval(subject, bound);
           continue;
         }
         // The library record was deleted: drop the dangling id and try by name.
@@ -192,6 +243,7 @@ export class DramaManager {
         subject.libraryId = match.id;
         ids.add(match.id);
       }
+      keepApproval(subject, match);
     }
 
     const snapshot = this.characters.snapshot([...ids]);
@@ -202,7 +254,7 @@ export class DramaManager {
         (asset.audios ?? []).map((audio) => audio.id).join(',')
       ].join(':'))
       .join('|');
-    if (signature(snapshot) === signature(project.characters ?? [])) return project;
+    if (!approvalChanged && signature(snapshot) === signature(project.characters ?? [])) return project;
 
     project.characters = snapshot;
     project.characterIds = [...ids].filter((id) => snapshot.some((asset) => asset.id === id));
@@ -232,6 +284,10 @@ export class DramaManager {
         originalName: audio.originalName ?? '',
         url: `/api/characters/${asset.id}/audios/${encodeURIComponent(audio.storedName)}`
       }));
+      const approved = Boolean(
+        subject.approvedImageId && images.some((image) => image.id === subject.approvedImageId)
+      );
+      const used = subjectUsed(project, subject, asset);
       return {
         key: subject.key,
         kind: subject.kind,
@@ -246,25 +302,37 @@ export class DramaManager {
         sheetViews: subject.sheetViews ?? [],
         requiredViews: subject.requiredViews ?? [],
         usedInShots: subject.usedInShots ?? [],
+        used,
         inLibrary: Boolean(asset),
         hasImage: images.length > 0,
         imageCount: images.length,
         hasAudio: audios.length > 0,
         audioCount: audios.length,
-        missing: (subject.usedInShots ?? []).length > 0 && images.length === 0,
+        missing: used && images.length === 0,
+        approvalRequired: Boolean(project.assetApprovalRequired && subject.kind === 'character'),
+        approvedImageId: approved ? subject.approvedImageId : null,
+        approved,
         images,
         audios
       };
     });
 
     const missing = subjects.filter((subject) => subject.missing);
+    // Legacy projects never required approval; only new ones block the gate.
+    const unapproved = project.assetApprovalRequired
+      ? subjects.filter((subject) => subject.approvalRequired && subject.hasImage
+        && !subject.approved && subject.used)
+      : [];
     return {
       subjects,
       missing,
+      unapproved,
       summary: {
         total: subjects.length,
         withImage: subjects.filter((subject) => subject.hasImage).length,
-        missing: missing.length
+        missing: missing.length,
+        approved: subjects.filter((subject) => subject.approved).length,
+        unapproved: unapproved.length
       }
     };
   }
@@ -293,12 +361,25 @@ export class DramaManager {
           }))
       }));
       const speaker = assets.find((asset) => asset.id === shot.speakerId);
+      const storedAssets = Array.isArray(shot.promptAssets) ? shot.promptAssets : [];
+      // Prompt records written before imageIds existed only carry numbering;
+      // comparing them against ids would mark every old project stale.
+      const assetsDrifted = storedAssets.length
+        ? (storedAssets.every((asset) => Array.isArray(asset.imageIds))
+          ? assetSig(storedAssets) !== assetSig(refs.subjects)
+          : assetSig(storedAssets, { imageIds: false }) !== assetSig(refs.subjects, { imageIds: false }))
+        : false;
       return {
         id: shot.id,
         index: shot.index,
         status: shot.status,
         prompt: shot.prompt,
         dialogue: shot.dialogue ?? '',
+        dialogueLines: shotDialogueLines(shot).map((line, lineIndex) => ({
+          ...line,
+          index: lineIndex,
+          speakerName: line.speakerName || assets.find((asset) => asset.id === line.speakerId)?.name || ''
+        })),
         sound: shot.sound ?? '',
         duration: shot.duration,
         seed: shot.seed,
@@ -319,16 +400,15 @@ export class DramaManager {
         promptFinal: shot.promptFinal ?? '',
         promptSource: shot.promptSource ?? null,
         promptUpdatedAt: shot.promptUpdatedAt ?? null,
+        hasDirection: Boolean(shot.direction),
+        directionUpdatedAt: shot.directionUpdatedAt ?? null,
         promptStale: Boolean(
           shot.promptFinal && shot.promptUpdatedAt
           && (
             shot.promptUpdatedAt < (shot.updatedAt ?? 0)
             // Adding or removing a reference image renumbers <Picture N>, so a
             // prompt built before that no longer matches the shot's refs.
-            || (
-              Array.isArray(shot.promptAssets) && shot.promptAssets.length > 0
-              && assetSig(shot.promptAssets) !== assetSig(refs.subjects)
-            )
+            || assetsDrifted
           )
         ),
         promptAssets: shot.promptAssets ?? [],
@@ -359,6 +439,7 @@ export class DramaManager {
       targetSeconds: project.targetSeconds ?? null,
       characterIds: project.characterIds,
       characters: project.characters,
+      assetApprovalRequired: Boolean(project.assetApprovalRequired),
       assetPlan: this.assetPlanView(project),
       shots,
       progress: this.progress(project),
@@ -423,6 +504,13 @@ export class DramaManager {
       status: 'pending',
       prompt: shot.prompt,
       dialogue: shot.dialogue ?? '',
+      // New storyboards carry dialogueLines; a hand-written one that only has
+      // `dialogue` becomes a single line instead of being read as "silent".
+      dialogueLines: Array.isArray(shot.dialogueLines) && shot.dialogueLines.length
+        ? shot.dialogueLines
+        : (String(shot.dialogue ?? '').trim()
+          ? [{ speakerId: shot.speakerId ?? null, speakerName: '', text: shot.dialogue, delivery: '' }]
+          : []),
       sound: shot.sound ?? '',
       duration: shot.duration,
       seed: randomSeed(),
@@ -438,6 +526,9 @@ export class DramaManager {
       promptSource: null,
       promptUpdatedAt: null,
       promptAssets: [],
+      direction: null,
+      directionSig: null,
+      directionUpdatedAt: null,
       attempts: 0,
       comfyPromptId: null,
       startedAt: null,
@@ -466,6 +557,9 @@ export class DramaManager {
       params: normalizeProjectParams(params),
       characterIds: ids,
       characters: snapshot,
+      // New projects must accept one still per used character before prompts.
+      // Projects created before this flag existed keep using every image.
+      assetApprovalRequired: true,
       assetPlan: {
         subjects: Array.isArray(storyboard?.assetPlan?.subjects)
           ? storyboard.assetPlan.subjects
@@ -582,7 +676,10 @@ export class DramaManager {
           promptFinal: '',
           promptSource: null,
           promptUpdatedAt: null,
-          promptAssets: []
+          promptAssets: [],
+          direction: null,
+          directionSig: null,
+          directionUpdatedAt: null
         };
         const before = shotSignature(shot);
         const previousFinal = shot.promptFinal ?? '';
@@ -593,7 +690,14 @@ export class DramaManager {
           result: null
         });
         const now = Date.now();
-        if (shotSignature(shot) !== before) shot.updatedAt = now;
+        if (shotSignature(shot) !== before) {
+          shot.updatedAt = now;
+          // The beat sheet was written for the old text/duration/refs; keeping
+          // it would silently describe a shot the user no longer has.
+          shot.direction = null;
+          shot.directionSig = null;
+          shot.directionUpdatedAt = null;
+        }
         if ((shot.promptFinal ?? '') !== previousFinal) {
           shot.promptSource = shot.promptFinal ? 'edited' : null;
           shot.promptUpdatedAt = shot.promptFinal ? now : null;
@@ -629,6 +733,8 @@ export class DramaManager {
 
     if (libraryId === null || libraryId === '') {
       subject.libraryId = null;
+      // The approved still belonged to the old record; it cannot carry over.
+      subject.approvedImageId = null;
     } else {
       const asset = this.characters.get(libraryId);
       if (!asset) throw bad(400, '资产不存在，请刷新资产库');
@@ -636,6 +742,7 @@ export class DramaManager {
       if (kind !== subject.kind) {
         throw bad(400, `「${asset.name}」是${KIND_LABEL[kind] ?? '资产'}，不能映射到${KIND_LABEL[subject.kind]}`);
       }
+      if (subject.libraryId !== asset.id) subject.approvedImageId = null;
       const max = this.drama.maxCharacters ?? 12;
       if (!internal && !(project.characterIds ?? []).includes(asset.id) && (project.characterIds ?? []).length >= max) {
         throw bad(400, `最多 ${max} 个资产；先从项目里取消一个再映射`);
@@ -652,10 +759,72 @@ export class DramaManager {
     return project;
   }
 
+  /**
+   * Accept one still as the character's look. Only that picture is handed to
+   * H3 for this character, so a later upload cannot silently change the face.
+   */
+  async approveAssetImage(project, subjectKey, imageId, { internal = false } = {}) {
+    if (!internal) this.assertEditable(project);
+    const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
+    if (!subject) throw bad(404, '资产清单里没有这一项');
+    const asset = assetForSubject(this.characters, subject);
+    if (!asset) throw bad(400, '这个资产还没有绑定角色库记录，请先生成或上传图片');
+    if (asset.kind !== subject.kind) {
+      throw bad(400, `「${asset.name}」不是${KIND_LABEL[subject.kind] ?? '该类型资产'}`);
+    }
+    const image = (asset.images ?? []).find((item) => item.id === imageId);
+    if (!image) throw bad(400, '这张图不属于该资产，请刷新后重试');
+
+    subject.libraryId = asset.id;
+    subject.approvedImageId = image.id;
+    if (asset.kind === 'character' && !(project.characterIds ?? []).includes(asset.id)) {
+      const max = this.drama.maxCharacters ?? 12;
+      if ((project.characterIds ?? []).length >= max) {
+        throw bad(400, `最多 ${max} 个资产；先从项目里取消一个再采用`);
+      }
+      project.characterIds = [...(project.characterIds ?? []), asset.id];
+      project.characters = this.characters.snapshot(project.characterIds);
+    }
+    project.updatedAt = Date.now();
+    await this.persist();
+    return project;
+  }
+
+  /**
+   * Auto mode has no human to click 采用: take the newest image for every used
+   * character that still has none. Manual projects keep waiting for the click.
+   */
+  async ensureAutoApprovals(project) {
+    if (project.mode !== 'auto' || !project.assetApprovalRequired) return project;
+    let changed = false;
+    for (const subject of project.assetPlan?.subjects ?? []) {
+      if (subject.kind !== 'character') continue;
+      const asset = assetForSubject(this.characters, subject);
+      if (!subjectUsed(project, subject, asset)) continue;
+      const images = asset?.images ?? [];
+      if (!images.length) continue;
+      if (images.some((image) => image.id === subject.approvedImageId)) continue;
+      subject.libraryId = asset.id;
+      subject.approvedImageId = images[images.length - 1].id;
+      changed = true;
+    }
+    if (!changed) return project;
+    project.updatedAt = Date.now();
+    await this.persist();
+    return project;
+  }
+
   /** Compose and store final prompts for one shot or the whole project. */
-  async generatePrompts(project, { shotId = null } = {}) {
+  async generatePrompts(project, { shotId = null, force = false } = {}) {
     this.assertEditable(project);
     await this.refreshAssets(project);
+    if (!force) {
+      const { unapproved } = this.assetPlanView(project);
+      if (unapproved.length) {
+        const names = unapproved.slice(0, 4).map((subject) => `角色「${subject.name}」`).join('、');
+        throw bad(400, `还有 ${unapproved.length} 个角色没有采用定妆图：${names}。先在资产阶段点「采用」，或强制生成`);
+      }
+    }
 
     const candidates = (project.shots ?? []);
     if (shotId) {
@@ -674,17 +843,44 @@ export class DramaManager {
 
     const now = Date.now();
     const warnings = [];
-    for (const shot of shots) {
-      const built = buildShotPrompt(project, shot, {
+    const directorOn = Boolean(this.promptDirector?.enabled);
+    const prepared = shots.map((shot) => ({
+      shot,
+      refs: resolveShotReferences(project, shot, {
         perCharacter: this.drama.characterImagesPerShot ?? 2,
         maxImages: 9,
         maxAudios: this.audioRefLimit()
+      })
+    }));
+
+    if (directorOn) {
+      await mapLimit(prepared, this.drama.directorConcurrency ?? 2, async ({ shot, refs }) => {
+        try {
+          const direction = await this.promptDirector.direct({ project, shot, refs });
+          shot.direction = direction;
+          shot.directionSig = directionSignature(project, shot, refs);
+          shot.directionUpdatedAt = Date.now();
+        } catch (err) {
+          shot.direction = null;
+          shot.directionSig = null;
+          shot.directionUpdatedAt = null;
+          warnings.push(`第 ${shot.index} 镜导演稿生成失败，已回退模板：${err.message}`);
+        }
+      });
+    }
+
+    for (const { shot, refs } of prepared) {
+      const built = buildShotPrompt(project, shot, {
+        perCharacter: this.drama.characterImagesPerShot ?? 2,
+        maxImages: 9,
+        maxAudios: this.audioRefLimit(),
+        direction: shot.direction ?? null
       });
       shot.promptFinal = built.promptFinal;
-      shot.promptSource = 'auto';
+      shot.promptSource = shot.direction ? 'director' : 'auto';
       shot.promptUpdatedAt = now;
       shot.promptAssets = built.assets;
-      warnings.push(...built.refs.warnings);
+      warnings.push(...built.refs.warnings, ...(shot.direction?.warnings ?? []));
     }
 
     if (shots.length && (STAGE_INDEX.get(this.stageOf(project)) ?? 0) < (STAGE_INDEX.get('prompts') ?? 0)) {
@@ -708,12 +904,19 @@ export class DramaManager {
       throw bad(400, '还没有分镜');
     }
     if (target >= STAGE_INDEX.get('prompts') && !force) {
-      const missing = this.assetPlanView(project).missing;
+      const plan = this.assetPlanView(project);
+      const missing = plan.missing;
       if (missing.length) {
         const names = missing.slice(0, 4)
           .map((subject) => `${KIND_LABEL[subject.kind] ?? '资产'}「${subject.name}」`)
           .join('、');
         throw bad(400, `还有 ${missing.length} 个资产没有图片：${names}。补齐后再确认，或强制继续`);
+      }
+      if (plan.unapproved.length) {
+        const names = plan.unapproved.slice(0, 4)
+          .map((subject) => `角色「${subject.name}」`)
+          .join('、');
+        throw bad(400, `还有 ${plan.unapproved.length} 个角色没有采用定妆图：${names}。先在资产阶段点「采用」，或强制继续`);
       }
     }
     if (target >= STAGE_INDEX.get('external') && !force) {
@@ -845,6 +1048,8 @@ export class DramaManager {
     // Refresh first: a draft created before its images were uploaded should
     // pick them up now rather than fail validation against a stale snapshot.
     await this.refreshAssets(project);
+    // Auto mode has nobody to press 采用, so it accepts the latest still.
+    await this.ensureAutoApprovals(project);
     const error = this.validate(project, options);
     if (error) throw bad(400, error);
     const allDone = (project.shots ?? []).every((shot) => shot.status === 'done');

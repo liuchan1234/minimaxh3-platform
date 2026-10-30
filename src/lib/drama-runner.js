@@ -7,6 +7,7 @@ import {
   resolveShotReferences,
   sceneKeys
 } from './drama-refs.js';
+import { directionSignature } from './prompt-director.js';
 import { firstFrameArgs, isContinuation, lastFrameArgs, parseSsim, ssimArgs } from './frame-anchor.js';
 
 /**
@@ -14,7 +15,7 @@ import { firstFrameArgs, isContinuation, lastFrameArgs, parseSsim, ssimArgs } fr
  * the shared single-shot code path, persist after every shot, then concatenate.
  */
 export class DramaRunner {
-  constructor({ drama, characters, ffmpeg, config, assetImages = null, archive = null }) {
+  constructor({ drama, characters, ffmpeg, config, assetImages = null, archive = null, promptDirector = null }) {
     this.drama = drama;
     this.characters = characters;
     this.ffmpeg = ffmpeg;
@@ -24,6 +25,8 @@ export class DramaRunner {
     this.assetImages = assetImages;
     // Optional: R2 archiver for finished clips and the final film (best-effort).
     this.archive = archive;
+    // Optional: expands each shot into beat-level H3 direction before filming.
+    this.promptDirector = promptDirector;
   }
 
   async run(job, jobManager) {
@@ -33,6 +36,10 @@ export class DramaRunner {
     // Pick up voice clips or images uploaded after the project was queued.
     await this.drama.refreshAssets(project).catch((err) => {
       console.warn(`[drama] 刷新项目资产失败：${err.message}`);
+    });
+    // Auto mode has no human to press 采用 before filming starts.
+    await this.drama.ensureAutoApprovals(project).catch((err) => {
+      console.warn(`[drama] 自动采用定妆图失败：${err.message}`);
     });
 
     if (job.cancelRequested) {
@@ -62,6 +69,8 @@ export class DramaRunner {
           return;
         }
         await this.drama.refreshAssets(project);
+        // Newly generated stills are the latest look in auto mode.
+        await this.drama.ensureAutoApprovals(project);
       }
     }
 
@@ -82,6 +91,10 @@ export class DramaRunner {
       await jobManager.touch(job, { status: 'done', finishedAt: Date.now(), error: null });
       return;
     }
+
+    // Beat sheets are made while the pod wakes: the director only needs the
+    // text, and a failure falls back to the template per shot.
+    await this.prepareDirections(project, pending, job);
 
     const deadline = Date.now() + (this.dramaConfig.projectMaxRuntimeMs ?? 3 * 60 * 60 * 1000);
     await jobManager.touch(job, { status: 'waking', startedAt: Date.now() });
@@ -245,6 +258,37 @@ export class DramaRunner {
     return uploaded;
   }
 
+  /**
+   * Reuse a stored beat sheet when the shot has not changed; otherwise ask the
+   * director. Never throws: a failed direction just means the legacy prompt.
+   */
+  async prepareDirections(project, shots, job) {
+    if (!this.promptDirector?.enabled) return;
+    for (const shot of shots) {
+      if (job?.cancelRequested) return;
+      try {
+        const refs = resolveShotReferences(project, shot, {
+          perCharacter: this.dramaConfig.characterImagesPerShot ?? 2,
+          maxImages: 9,
+          maxAudios: this.drama.audioRefLimit(),
+          cropSheet: this.dramaConfig.cropSheet !== false
+        });
+        const sig = directionSignature(project, shot, refs);
+        if (shot.direction && shot.directionSig === sig) continue;
+        const direction = await this.promptDirector.direct({ project, shot, refs });
+        shot.direction = direction;
+        shot.directionSig = sig;
+        shot.directionUpdatedAt = Date.now();
+        await this.drama.touch(project);
+      } catch (err) {
+        console.warn(`[drama] 第 ${shot.index} 镜导演稿失败，回退模板：${err.message}`);
+        shot.direction = null;
+        shot.directionSig = null;
+        shot.directionUpdatedAt = null;
+      }
+    }
+  }
+
   /** Returns true on success, false when the whole project stopped. */
   async runShot(job, jobManager, comfy, project, shot, uploadCache, deadline) {
     let chain = { mode: null, previous: null };
@@ -369,7 +413,9 @@ export class DramaRunner {
 
         const prompt = composeShotPrompt(project, shot, refs, {
           continuity: Boolean(video),
-          anchorPicture: anchor?.picture ?? 0
+          anchorPicture: anchor?.picture ?? 0,
+          // Validated against the refs that actually survived cropping/anchor.
+          direction: shot.direction ?? null
         });
         const shotDeadline = Math.min(
           deadline,

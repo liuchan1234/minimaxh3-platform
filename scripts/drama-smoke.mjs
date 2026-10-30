@@ -125,8 +125,8 @@ if (!project?.id) {
   console.error('项目没有创建成功，后续测试跳过');
   process.exit(1);
 }
-check('分镜带角色快照', project.characters?.some((item) => item.id === character.id)
-  && project.characters[0].images?.length === 2);
+check('分镜带角色快照',
+  project.characters?.find((item) => item.id === character.id)?.images?.length === 2);
 check('总时长不超过上限', project.totalDuration <= (capabilities.maxProjectSeconds ?? 60),
   `${project.totalDuration}s`);
 
@@ -196,6 +196,55 @@ const toAssets = await json(`/api/drama/projects/${manual.id}/confirm`, {
 check('确认分镜 → 资产', toAssets.status === 200 && toAssets.data.stage === 'assets',
   `status=${toAssets.status} stage=${toAssets.data.stage}`);
 
+// New flow: every character the storyboard mentions is auto-created in the
+// library, and every used character must be 采用 before prompts. Whether an
+// auto-created one already has a still depends on earlier smoke runs, so only
+// the binding and the gate are asserted here.
+const usedChars = (toAssets.data.assetPlan?.subjects ?? [])
+  .filter((subject) => subject.kind === 'character' && subject.used);
+check('故事里的角色都在资产库里有记录', usedChars.length >= 2
+  && usedChars.every((subject) => subject.libraryId !== null),
+  JSON.stringify(usedChars.map((subject) => [subject.name, subject.hasImage])));
+
+const blocked = await json(`/api/drama/projects/${manual.id}/prompts`, {
+  method: 'POST',
+  headers,
+  body: '{}'
+});
+check('没采用定妆图时生成提示词被拦下', blocked.status === 400 && /没有采用定妆图/.test(blocked.data.error ?? ''),
+  `status=${blocked.status} error=${blocked.data.error ?? ''}`);
+
+// Fill the auto-created character's still through the normal upload endpoint.
+for (const subject of usedChars.filter((item) => !item.hasImage)) {
+  const form = new FormData();
+  form.append('files', new Blob([PNG_1X1], { type: 'image/png' }), 'still.png');
+  const filled = await json(`/api/characters/${subject.libraryId}/images`, { method: 'POST', body: form });
+  check(`给自动建的角色「${subject.name}」补定妆图`, filled.status === 201,
+    `status=${filled.status} images=${filled.data.character?.images?.length}`);
+}
+
+const beforeApprove = await json(`/api/drama/projects/${manual.id}`);
+const pending = beforeApprove.data.assetPlan?.unapproved ?? [];
+check('补图后仍有角色待采用', pending.length >= 1, `unapproved=${pending.length}`);
+
+for (const subject of pending) {
+  const image = (beforeApprove.data.assetPlan.subjects ?? [])
+    .find((item) => item.key === subject.key)?.images?.[0];
+  const adopted = await json(`/api/drama/projects/${manual.id}/asset-plan`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ subjectKey: subject.key, approvedImageId: image?.id })
+  });
+  const approvedSubject = (adopted.data.assetPlan?.subjects ?? [])
+    .find((item) => item.key === subject.key);
+  check(`采用「${subject.name}」的定妆图`, adopted.status === 200 && approvedSubject?.approved === true,
+    `status=${adopted.status} approved=${approvedSubject?.approved}`);
+}
+
+const accepted = await json(`/api/drama/projects/${manual.id}`);
+check('全部采用后不再有待采用角色', (accepted.data.assetPlan?.unapproved ?? []).length === 0,
+  `unapproved=${(accepted.data.assetPlan?.unapproved ?? []).length}`);
+
 const prompted = await json(`/api/drama/projects/${manual.id}/prompts`, {
   method: 'POST',
   headers,
@@ -233,6 +282,24 @@ const manualEdited = await json(`/api/drama/projects/${manual.id}`, {
 check('提示词记录可手改并标记来源',
   manualEdited.status === 200 && manualEdited.data.shots.every((shot) => shot.promptSource === 'edited'),
   `status=${manualEdited.status} sources=${(manualEdited.data.shots ?? []).map((shot) => shot.promptSource).join(',')}`);
+
+// The external stage loads one shot into the single-shot workbench. It must
+// hand back the saved prompt, ordered media and the shot's own duration.
+const loadShot = manualEdited.data.shots[0];
+const prefill = await json(`/api/drama/projects/${manual.id}/shots/${loadShot.id}/prefill`);
+check('单镜工作台预填提示词与图片',
+  prefill.status === 200 && prefill.data.promptSource === 'stored'
+  && prefill.data.prompt === loadShot.promptFinal
+  && prefill.data.images.length >= 1
+  && prefill.data.images.every((image) => image.picture >= 1 && /^\/api\/characters\//.test(image.url))
+  && Array.isArray(prefill.data.audios)
+  && prefill.data.params?.duration === loadShot.duration
+  && prefill.data.params?.seed === loadShot.seed,
+  `status=${prefill.status} images=${prefill.data.images?.length} audios=${prefill.data.audios?.length}`);
+const afterPrefill = await json(`/api/drama/projects/${manual.id}`);
+check('单镜预填是只读的',
+  afterPrefill.data.stage === 'prompts' && afterPrefill.data.status === 'draft',
+  `stage=${afterPrefill.data.stage} status=${afterPrefill.data.status}`);
 
 const toExternal = await json(`/api/drama/projects/${manual.id}/confirm`, {
   method: 'POST',
@@ -307,7 +374,13 @@ if (!videos) {
     })));
     check('本地生成测试 mp4', clips.length === manualShots.length && clips.every(Boolean),
       `clips=${clips.filter(Boolean).length}/${manualShots.length}`);
-    const landscape = await videos.make('landscape.mp4', { width: 1280, height: 720 });
+    // Keep duration inside the ±2.8s tolerance so the aspect check is what
+    // rejects this clip, not the duration check that runs first.
+    const landscape = await videos.make('landscape.mp4', {
+      width: 1280,
+      height: 720,
+      seconds: manualShots[0]?.duration ?? 4
+    });
     const tooLong = await videos.make('too-long.mp4', { seconds: (manualShots[0]?.duration ?? 4) + 4 });
     const fake = Buffer.from('not really an mp4');
 

@@ -17,6 +17,10 @@ const DEFAULT_OPTIONS = {
   maxSubjects: 24
 };
 
+/** One H3 generation can carry a short exchange, not a whole scene of talk. */
+export const MAX_DIALOGUE_LINES = 4;
+export const MAX_DIALOGUE_LINE_CHARS = 60;
+
 export const KINDS = ['character', 'scene', 'prop'];
 export const SIX_VIEWS = [
   'head_front', 'head_three_quarter', 'head_back',
@@ -125,6 +129,48 @@ const clampInt = (value, lo, hi, fallback) => {
 
 const text = (value, max) => String(value ?? '').trim().slice(0, max);
 
+/**
+ * Canonical dialogue accessor. New projects store `shot.dialogueLines`; every
+ * reader goes through here so one old `dialogue` string still behaves exactly
+ * like one line (and an empty array means "this shot is silent").
+ */
+export function shotDialogueLines(shot) {
+  if (Array.isArray(shot?.dialogueLines)) {
+    return shot.dialogueLines
+      .filter((line) => line && typeof line === 'object' && text(line.text, MAX_DIALOGUE_LINE_CHARS))
+      .slice(0, MAX_DIALOGUE_LINES)
+      .map((line) => ({
+        speakerId: line.speakerId ?? null,
+        speakerName: text(line.speakerName, 40),
+        text: text(line.text, MAX_DIALOGUE_LINE_CHARS),
+        delivery: text(line.delivery, 200)
+      }));
+  }
+  const dialogue = text(shot?.dialogue, DEFAULT_OPTIONS.maxDialogueChars);
+  if (!dialogue) return [];
+  return [{ speakerId: shot?.speakerId ?? null, speakerName: '', text: dialogue, delivery: '' }];
+}
+
+/** Rough Mandarin speaking time: ~4.5 characters per second plus a breath. */
+export function estimateSpeechSeconds(value) {
+  const clean = String(value ?? '').replace(/\s+/g, '');
+  if (!clean) return 0;
+  return Math.ceil(clean.length / 4.5) + 0.3;
+}
+
+/** Total speech time for one shot, including the gaps between lines. */
+export function dialogueSpeechSeconds(lines) {
+  const usable = (Array.isArray(lines) ? lines : []).filter((line) => text(line?.text, MAX_DIALOGUE_LINE_CHARS));
+  if (!usable.length) return 0;
+  const spoken = usable.reduce((sum, line) => sum + estimateSpeechSeconds(line.text), 0);
+  return Math.round((spoken + 0.2 * (usable.length - 1)) * 10) / 10;
+}
+
+const deriveDialogueFields = (lines) => ({
+  dialogue: lines.map((line) => line.text).join('\n').slice(0, DEFAULT_OPTIONS.maxDialogueChars),
+  speakerId: lines[0]?.speakerId ?? null
+});
+
 /** Pull a JSON object out of an LLM reply, tolerating fences and prose. */
 export function extractJson(content) {
   if (typeof content !== 'string' || !content.trim()) {
@@ -150,8 +196,27 @@ export function extractJson(content) {
   throw httpError(422, '模型返回的分镜不是合法 JSON');
 }
 
-function normalizeDurations(shots, maxSeconds, minSeconds) {
+function normalizeDurations(shots, maxSeconds, minSeconds, maxShotSeconds = 12) {
   const warnings = [];
+  // Speech has a floor: a 2s shot with 20 characters cannot be spoken, so the
+  // storyboard is extended (up to the H3 cap) before any global compression.
+  for (const [index, shot] of shots.entries()) {
+    const need = dialogueSpeechSeconds(shot.dialogueLines);
+    if (!need) continue;
+    if (need > maxShotSeconds) {
+      warnings.push(`第 ${index + 1} 镜台词约需 ${need} 秒，超过单镜 ${maxShotSeconds} 秒上限，可能说不完；建议拆镜`);
+    }
+    const target = Math.min(maxShotSeconds, Math.max(minSeconds, Math.ceil(need)));
+    if (target > shot.duration) {
+      warnings.push(`第 ${index + 1} 镜台词约需 ${need} 秒，已从 ${shot.duration} 秒延长到 ${target} 秒`);
+      shot.duration = target;
+    }
+  }
+
+  const floors = shots.map((shot) => {
+    const need = dialogueSpeechSeconds(shot.dialogueLines);
+    return Math.max(minSeconds, Math.min(maxShotSeconds, Math.ceil(need)));
+  });
   let total = shots.reduce((sum, shot) => sum + shot.duration, 0);
   if (total <= maxSeconds) return { shots, warnings };
 
@@ -163,13 +228,17 @@ function normalizeDurations(shots, maxSeconds, minSeconds) {
     total = shots.reduce((sum, shot) => sum + shot.duration, 0);
   }
 
-  const shrinkable = shots.reduce((sum, shot) => sum + Math.max(0, shot.duration - minSeconds), 0);
+  const shrinkable = shots.reduce(
+    (sum, shot, index) => sum + Math.max(0, shot.duration - (floors[index] ?? minSeconds)),
+    0
+  );
   const excess = total - maxSeconds;
   if (excess > 0 && shrinkable > 0) {
     const factor = Math.max(0, (shrinkable - excess) / shrinkable);
     let remaining = excess;
-    for (const shot of shots) {
-      const room = Math.max(0, shot.duration - minSeconds);
+    for (const [index, shot] of shots.entries()) {
+      const floor = floors[index] ?? minSeconds;
+      const room = Math.max(0, shot.duration - floor);
       if (!room) continue;
       const cut = Math.min(room, Math.round(room * (1 - factor)));
       shot.duration -= cut;
@@ -178,7 +247,8 @@ function normalizeDurations(shots, maxSeconds, minSeconds) {
     // Rounding can leave a second or two over; trim the longest shots.
     for (const shot of [...shots].sort((a, b) => b.duration - a.duration)) {
       if (remaining <= 0) break;
-      const cut = Math.min(remaining, shot.duration - minSeconds);
+      const floor = floors[shots.indexOf(shot)] ?? minSeconds;
+      const cut = Math.min(remaining, shot.duration - floor);
       shot.duration -= cut;
       remaining -= cut;
     }
@@ -240,6 +310,7 @@ export function normalizeStoryboard(raw, options = {}) {
       if (!existing.description && input.description) existing.description = text(input.description, 600);
       if (!existing.imagePrompt && input.imagePrompt) existing.imagePrompt = text(input.imagePrompt, 1000);
       if (!existing.libraryId && input.libraryId) existing.libraryId = input.libraryId;
+      if (!existing.approvedImageId && input.approvedImageId) existing.approvedImageId = input.approvedImageId;
       if (input.requiredViews?.length && !existing.requiredViews.length) {
         existing.requiredViews = uniqueViews(input.requiredViews);
       }
@@ -261,6 +332,8 @@ export function normalizeStoryboard(raw, options = {}) {
       description: text(input.description ?? visual?.visual, 600),
       imagePrompt: text(input.imagePrompt, 1000),
       libraryId: input.libraryId ?? null,
+      // The one 定妆图 the user approved for this subject; null until chosen.
+      approvedImageId: input.approvedImageId ?? null,
       sheet: sheetLayout === '2x3',
       sheetLayout,
       sheetViews,
@@ -396,34 +469,86 @@ export function normalizeStoryboard(raw, options = {}) {
       else warnings.push(`第 ${index + 1} 镜需要的资产「${clean}」没有在资产清单里`);
     }
 
-    const speakerName = text(item.speaker, 40);
-    let speakerId = null;
-    if (speakerName) {
-      const hit = libraryAssets.find((asset) => (
-        kindOf(asset.kind) === 'character'
-        && String(asset.name).trim().toLowerCase() === speakerName.toLowerCase()
-      ));
-      if (hit && (characterIds.includes(hit.id) || !characterIds.length)) {
-        speakerId = hit.id;
-        if (!characterIds.includes(hit.id)) characterIds = [hit.id, ...characterIds];
-      } else {
-        warnings.push(`第 ${index + 1} 镜的说话人「${speakerName}」不在本镜角色里，已改用第一个角色`);
+    // Dialogue lines are the canonical form. Old payloads still carry one
+    // `speaker` + `dialogue`; they collapse into a single line so downstream
+    // code (refs, composer, runner) only ever sees one shape.
+    const rawLines = Array.isArray(item.dialogue_lines)
+      ? item.dialogue_lines
+      : (Array.isArray(item.dialogueLines) ? item.dialogueLines : null);
+    const dialogueLines = [];
+    let dialogueChars = 0;
+    if (rawLines) {
+      for (const rawLine of rawLines) {
+        if (!rawLine || typeof rawLine !== 'object') continue;
+        if (dialogueLines.length >= MAX_DIALOGUE_LINES) {
+          warnings.push(`第 ${index + 1} 镜台词超过 ${MAX_DIALOGUE_LINES} 句，已截断`);
+          break;
+        }
+        const lineText = text(rawLine.text ?? rawLine.dialogue, MAX_DIALOGUE_LINE_CHARS);
+        if (!lineText) continue;
+        if (dialogueChars + lineText.length > opts.maxDialogueChars) {
+          warnings.push(`第 ${index + 1} 镜台词总长超过 ${opts.maxDialogueChars} 字，已截断`);
+          break;
+        }
+        const name = text(rawLine.speaker ?? rawLine.speakerName, 40);
+        const hit = name ? charsByName.get(name.toLowerCase()) ?? null : null;
+        if (name && !hit) {
+          warnings.push(`第 ${index + 1} 镜的说话人「${name}」不在资产库里，已丢弃这句台词`);
+          continue;
+        }
+        if (hit && !characterIds.includes(hit.id)) {
+          characterIds = [...characterIds, hit.id];
+          pushSubject(subjectByName(hit.name, 'character'));
+        }
+        dialogueLines.push({
+          speakerId: hit?.id ?? characterIds[0] ?? null,
+          speakerName: hit?.name ?? name,
+          text: lineText,
+          delivery: text(rawLine.delivery, 200)
+        });
+        dialogueChars += lineText.length;
+      }
+    } else {
+      const speakerName = text(item.speaker, 40);
+      let speakerId = null;
+      if (speakerName) {
+        const hit = libraryAssets.find((asset) => (
+          kindOf(asset.kind) === 'character'
+          && String(asset.name).trim().toLowerCase() === speakerName.toLowerCase()
+        ));
+        if (hit && (characterIds.includes(hit.id) || !characterIds.length)) {
+          speakerId = hit.id;
+          if (!characterIds.includes(hit.id)) characterIds = [hit.id, ...characterIds];
+        } else {
+          warnings.push(`第 ${index + 1} 镜的说话人「${speakerName}」不在本镜角色里，已改用第一个角色`);
+        }
+      }
+      if (!speakerId) speakerId = characterIds[0] ?? null;
+      const legacyDialogue = text(item.dialogue, opts.maxDialogueChars);
+      if (legacyDialogue) {
+        dialogueLines.push({
+          speakerId,
+          speakerName,
+          text: legacyDialogue,
+          delivery: ''
+        });
       }
     }
-    if (!speakerId) speakerId = characterIds[0] ?? null;
 
+    const derived = deriveDialogueFields(dialogueLines);
     normalizedShots.push({
       prompt,
       duration: clampInt(item.duration, opts.minShotSeconds, opts.maxShotSeconds, 6),
       characterIds,
       subjectKeys,
-      speakerId,
+      speakerId: derived.speakerId ?? characterIds[0] ?? null,
       framing: text(normalizeFraming(item.framing ?? item.shotSize), 40),
       angle: text(normalizeAngle(item.angle ?? item.camera), 40),
       movement: text(normalizeMovement(item.movement ?? item.cameraMove ?? item.camera_move), 40),
       transition: text(normalizeTransition(item.transition ?? item.transitionType), 40),
       mood: text(item.mood ?? item.emotion, 40),
-      dialogue: text(item.dialogue, opts.maxDialogueChars),
+      dialogueLines,
+      dialogue: derived.dialogue,
       sound: text(item.sound ?? item.soundscape, opts.maxDialogueChars)
     });
   }
@@ -431,7 +556,7 @@ export function normalizeStoryboard(raw, options = {}) {
   const maxSeconds = opts.targetSeconds > 0
     ? Math.min(opts.targetSeconds, opts.maxProjectSeconds)
     : opts.maxProjectSeconds;
-  const shrunk = normalizeDurations(normalizedShots, maxSeconds, opts.minShotSeconds);
+  const shrunk = normalizeDurations(normalizedShots, maxSeconds, opts.minShotSeconds, opts.maxShotSeconds);
   warnings.push(...shrunk.warnings);
 
   shrunk.shots.forEach((shot, index) => {
@@ -501,9 +626,57 @@ export function normalizeShotEdit(shot, {
       .filter((key) => knownKeys.has(key))
     : existing?.subjectKeys ?? [];
 
-  const rawSpeaker = shot.speakerId ?? existing?.speakerId ?? null;
-  const speakerId = rawSpeaker && characterIds.includes(rawSpeaker) ? rawSpeaker : (characterIds[0] ?? null);
+  // Dialogue editing accepts the canonical line array. A legacy client that
+  // only posts `dialogue` is folded into one line; an explicit empty array
+  // means the user deleted every line.
+  const fallbackSpeaker = (shot.speakerId ?? existing?.speakerId ?? null);
+  const defaultSpeaker = fallbackSpeaker && characterIds.includes(fallbackSpeaker)
+    ? fallbackSpeaker
+    : (characterIds[0] ?? null);
+  const byName = new Map(characters.map((char) => [String(char.name).trim().toLowerCase(), char]));
+  const dialogueLines = [];
+  let dialogueChars = 0;
+  const pushLine = (raw) => {
+    if (dialogueLines.length >= MAX_DIALOGUE_LINES) return;
+    const lineText = text(raw.text, MAX_DIALOGUE_LINE_CHARS);
+    if (!lineText || dialogueChars + lineText.length > DEFAULT_OPTIONS.maxDialogueChars) return;
+    let speaker = null;
+    if (raw.speakerId) {
+      if (!ids.has(raw.speakerId)) return; // unknown speaker: drop, never guess
+      speaker = raw.speakerId;
+    } else if (raw.speakerName) {
+      speaker = byName.get(String(raw.speakerName).trim().toLowerCase())?.id ?? null;
+      if (!speaker) return;
+    } else {
+      speaker = defaultSpeaker;
+    }
+    if (!speaker) return;
+    if (!characterIds.includes(speaker)) characterIds.push(speaker);
+    dialogueLines.push({
+      speakerId: speaker,
+      speakerName: characters.find((char) => char.id === speaker)?.name ?? '',
+      text: lineText,
+      delivery: text(raw.delivery, 200)
+    });
+    dialogueChars += lineText.length;
+  };
 
+  if (Array.isArray(shot.dialogueLines)) {
+    for (const raw of shot.dialogueLines) {
+      if (raw && typeof raw === 'object') pushLine(raw);
+    }
+  } else if (shot.dialogue !== undefined) {
+    pushLine({ speakerId: defaultSpeaker, text: shot.dialogue });
+  } else {
+    for (const line of shotDialogueLines(existing ?? {})) pushLine(line);
+  }
+
+  const derived = deriveDialogueFields(dialogueLines);
+  // Keep an explicit speaker even when the client sends no dialogue text
+  // (old editors saved speakerId and dialogue as separate fields).
+  const speakerId = derived.speakerId
+    ?? (fallbackSpeaker && characterIds.includes(fallbackSpeaker) ? fallbackSpeaker : null)
+    ?? characterIds[0] ?? null;
   const promptFinal = text(shot.promptFinal ?? existing?.promptFinal, 8000);
 
   return {
@@ -517,7 +690,8 @@ export function normalizeShotEdit(shot, {
     movement: text(normalizeMovement(shot.movement ?? existing?.movement), 40),
     transition: text(normalizeTransition(shot.transition ?? existing?.transition), 40),
     mood: text(shot.mood ?? existing?.mood, 40),
-    dialogue: text(shot.dialogue ?? existing?.dialogue, DEFAULT_OPTIONS.maxDialogueChars),
+    dialogueLines,
+    dialogue: derived.dialogue,
     sound: text(shot.sound ?? existing?.sound, DEFAULT_OPTIONS.maxDialogueChars),
     promptFinal,
     seed: shot.seed === undefined || shot.seed === null || shot.seed === ''

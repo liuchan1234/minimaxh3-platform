@@ -44,16 +44,60 @@ const PNG = Buffer.concat([
 ]);
 const MP3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64, 1)]);
 
-async function setup() {
+async function setup({ promptDirector = null } = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-drama-'));
   const store = new Store(dir);
   await store.init();
   const characters = new CharacterLibrary({ store });
   await characters.init();
-  const drama = new DramaManager({ store, characters, config });
+  const drama = new DramaManager({ store, characters, config, promptDirector });
   await drama.init();
   return { dir, store, characters, drama, cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
 }
+
+async function addImage(characters, id, name = 'extra.png') {
+  const temp = path.join(characters.store.path('characters', '.tmp'), name);
+  await fsp.writeFile(temp, PNG);
+  return characters.addImageFromPath(id, temp, name);
+}
+
+const planSubject = (asset, patch = {}) => ({
+  key: `character:${asset.name}`,
+  kind: 'character',
+  name: asset.name,
+  libraryId: asset.id,
+  approvedImageId: null,
+  usedInShots: [1],
+  ...patch
+});
+
+async function projectWithCast({ drama, characters, character, mode = 'manual', plan = {} }) {
+  const board = storyboard([shot({ characterIds: [character.id], dialogueLines: [] })]);
+  board.assetPlan = { subjects: [planSubject(character, plan)] };
+  return drama.create({
+    story: '雨夜急诊',
+    mode,
+    characterIds: [character.id],
+    storyboard: board
+  });
+}
+
+const validDirection = (duration = 6) => ({
+  summary: 'A tense beat in a rain-soaked corridor.',
+  tone: 'Cold, restrained.',
+  subjects: [],
+  beats: [{
+    start: 0,
+    end: duration,
+    camera: 'medium shot, eye level',
+    action: 'she waits without moving',
+    performance: 'still, controlled',
+    subjects: []
+  }],
+  dialogue_beats: [],
+  soundscape: 'rain on windows',
+  music: 'N/A'
+});
 
 async function addCharacterMedia(characters, { image = true, audio = true, name = '苏晚' } = {}) {
   const character = await characters.create({ name });
@@ -517,5 +561,155 @@ test('选了风格预设后覆盖分镜风格，切回智能恢复分镜原样',
   const view = drama.publicView(project);
   assert.equal(view.style, '赛博朋克霓虹');
   assert.equal(view.stylePreset, '');
+  await cleanup();
+});
+
+test('采用定妆图只接受本资产的图，镜头随后只引用这一张', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  await addImage(characters, character.id, '苏晚二.png');
+  const project = await projectWithCast({ drama, characters, character });
+
+  let view = drama.assetPlanView(project);
+  assert.equal(view.unapproved.length, 1);
+  assert.equal(view.summary.unapproved, 1);
+  assert.equal(view.subjects[0].approved, false);
+
+  await assert.rejects(
+    () => drama.approveAssetImage(project, 'character:苏晚', 'missing-image'),
+    (err) => err.status === 400 && /不属于该资产/.test(err.message)
+  );
+
+  const approvedId = characters.get(character.id).images[1].id;
+  await drama.approveAssetImage(project, 'character:苏晚', approvedId);
+  view = drama.assetPlanView(project);
+  assert.equal(view.unapproved.length, 0);
+  assert.equal(view.subjects[0].approvedImageId, approvedId);
+
+  await drama.generatePrompts(project);
+  const scene = project.shots[0];
+  assert.equal(scene.promptSource, 'auto');
+  assert.deepEqual(scene.promptAssets[0].imageIds, [approvedId]);
+  assert.match(scene.promptFinal, /<Picture 1>/);
+  assert.doesNotMatch(scene.promptFinal, /<Picture 2>/);
+  await cleanup();
+});
+
+test('未采用时确认资产和生成提示词都被拦住，force 可跳过', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  const project = await projectWithCast({ drama, characters, character });
+
+  await assert.rejects(
+    () => drama.generatePrompts(project),
+    (err) => err.status === 400 && /没有采用定妆图/.test(err.message)
+  );
+  await assert.rejects(
+    () => drama.confirmStage(project, 'prompts'),
+    (err) => err.status === 400 && /没有采用定妆图/.test(err.message)
+  );
+
+  const forced = await drama.generatePrompts(project, { force: true });
+  assert.equal(forced.project.shots[0].promptFinal.length > 0, true);
+  await cleanup();
+});
+
+test('没被任何镜头用到的角色不触发验收门禁', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  const board = storyboard([shot({ characterIds: [], dialogueLines: [] })]);
+  board.assetPlan = { subjects: [planSubject(character, { usedInShots: [] })] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+
+  const view = drama.assetPlanView(project);
+  assert.equal(view.subjects[0].used, false);
+  assert.equal(view.unapproved.length, 0);
+  await drama.generatePrompts(project);
+  assert.ok(project.shots[0].promptFinal);
+  await cleanup();
+});
+
+test('换绑资产或删掉采用图都会清空采用', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  const other = await addCharacterMedia(characters, { name: '陆沉' });
+  const project = await projectWithCast({ drama, characters, character });
+  const approvedId = characters.get(character.id).images[0].id;
+  await drama.approveAssetImage(project, 'character:苏晚', approvedId);
+
+  await drama.mapAsset(project, 'character:苏晚', other.id);
+  assert.equal(project.assetPlan.subjects[0].approvedImageId, null);
+
+  const otherImageId = characters.get(other.id).images[0].id;
+  await drama.approveAssetImage(project, 'character:苏晚', otherImageId);
+  assert.equal(project.assetPlan.subjects[0].approvedImageId, otherImageId);
+
+  await characters.removeImage(other.id, otherImageId);
+  await drama.refreshAssets(project);
+  assert.equal(project.assetPlan.subjects[0].approvedImageId, null);
+  await cleanup();
+});
+
+test('自动模式采用最新一张，手动模式保持待采用', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  await addImage(characters, character.id, '苏晚二.png');
+
+  const auto = await projectWithCast({ drama, characters, character, mode: 'auto' });
+  await drama.ensureAutoApprovals(auto);
+  const latest = characters.get(character.id).images.at(-1).id;
+  assert.equal(auto.assetPlan.subjects[0].approvedImageId, latest);
+
+  const manual = await projectWithCast({ drama, characters, character, mode: 'manual' });
+  await drama.ensureAutoApprovals(manual);
+  assert.equal(manual.assetPlan.subjects[0].approvedImageId, null);
+  await cleanup();
+});
+
+test('生成提示词保存导演稿，改镜头后清空', async () => {
+  const director = { enabled: true, calls: 0, async direct() { this.calls += 1; return validDirection(6); } };
+  const { drama, characters, cleanup } = await setup({ promptDirector: director });
+  const character = await addCharacterMedia(characters, { name: '苏晚', audio: false });
+  const project = await projectWithCast({ drama, characters, character });
+  await drama.approveAssetImage(project, 'character:苏晚', characters.get(character.id).images[0].id);
+
+  const result = await drama.generatePrompts(project);
+  assert.equal(director.calls, 1);
+  assert.equal(result.project.shots[0].promptSource, 'director');
+  assert.ok(project.shots[0].direction);
+  assert.ok(project.shots[0].directionSig);
+  assert.match(project.shots[0].promptFinal, /\[Shot 1\] At 00:00\.000/);
+  assert.equal(drama.publicView(project).shots[0].hasDirection, true);
+
+  await drama.update(project, {
+    shots: [{ id: project.shots[0].id, prompt: '改成一个全新的画面', duration: 6, characterIds: [character.id] }]
+  });
+  assert.equal(project.shots[0].direction, null);
+  assert.equal(project.shots[0].directionSig, null);
+  await cleanup();
+});
+
+test('导演失败时回退模板并告警，不阻断其余流程', async () => {
+  const director = { enabled: true, async direct() { throw new Error('DeepSeek 超时'); } };
+  const { drama, characters, cleanup } = await setup({ promptDirector: director });
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  const project = await projectWithCast({ drama, characters, character });
+  await drama.approveAssetImage(project, 'character:苏晚', characters.get(character.id).images[0].id);
+
+  const result = await drama.generatePrompts(project);
+  assert.equal(project.shots[0].promptSource, 'auto');
+  assert.equal(project.shots[0].direction, null);
+  assert.equal(result.warnings.some((warning) => warning.includes('导演稿生成失败')), true);
+  assert.doesNotMatch(project.shots[0].promptFinal, /At 00:00\.000/);
+  await cleanup();
+});
+
+test('导演开关关闭时完全不调用', async () => {
+  const director = { enabled: false, calls: 0, async direct() { this.calls += 1; return validDirection(6); } };
+  const { drama, characters, cleanup } = await setup({ promptDirector: director });
+  const project = await drama.create({ story: '故事', storyboard: storyboard([shot()]) });
+  await drama.generatePrompts(project);
+  assert.equal(director.calls, 0);
+  assert.equal(project.shots[0].promptSource, 'auto');
   await cleanup();
 });

@@ -403,3 +403,86 @@ test('buildShotPrompt 把音频编号和 id 带进 assets', () => {
   assert.deepEqual(built.assets.map((asset) => asset.audioNumbers), [[1], []]);
   assert.deepEqual(built.assets.map((asset) => asset.audioIds), [['a-voice'], []]);
 });
+
+const plannedProject = (approvals = {}, patch = {}) => ({
+  ...project,
+  assetApprovalRequired: true,
+  assetPlan: {
+    subjects: project.characters.map((asset) => ({
+      key: `character:${asset.name}`,
+      kind: 'character',
+      name: asset.name,
+      libraryId: asset.id,
+      approvedImageId: approvals[asset.name] ?? null
+    }))
+  },
+  ...patch
+});
+
+test('采用定妆图后角色只引用这一张，未采用的角色不出图', () => {
+  const approved = plannedProject({ 苏晚: 'a-img-0' });
+  const refs = resolveShotReferences(approved, shot());
+  assert.equal(refs.images.length, 1);
+  assert.deepEqual(refs.images.map((image) => image.id), ['a-img-0']);
+  assert.equal(refs.warnings.some((warning) => warning.includes('陆沉')), true);
+
+  const prompt = composeShotPrompt(approved, shot(), refs);
+  assert.match(prompt, /<Subject 1> is 苏晚 from <Picture 1>/);
+  assert.doesNotMatch(prompt, /Picture 1> 至/);
+  assert.doesNotMatch(prompt, /陆沉/);
+
+  const built = buildShotPrompt(approved, shot());
+  assert.deepEqual(built.assets.map((asset) => [asset.name, asset.imageIds]), [['苏晚', ['a-img-0']]]);
+});
+
+test('采用图被删后不会回退到别的图', () => {
+  const approved = plannedProject({ 苏晚: 'gone-image' });
+  const refs = resolveShotReferences(approved, shot());
+  assert.deepEqual(refs.images, []);
+});
+
+test('老项目没有验收标记时即使写了采用图也用全部参考图', () => {
+  const legacy = plannedProject({ 苏晚: 'a-img-0' }, { assetApprovalRequired: false });
+  const refs = resolveShotReferences(legacy, shot());
+  assert.equal(refs.images.length, 4);
+});
+
+test('验收项目里没有资产计划记录的角色沿用旧行为', () => {
+  const noPlan = { ...project, assetApprovalRequired: true };
+  const refs = resolveShotReferences(noPlan, shot());
+  assert.equal(refs.images.length, 4);
+});
+
+test('一镜多句台词：每个说话人各挂自己的音频，编号按顺序', () => {
+  const multi = {
+    ...voicedProject,
+    characters: [voiced('a', '苏晚'), voiced('b', '陆沉'), character('c', '路人', 1)]
+  };
+  const lines = [
+    { speakerId: 'a', speakerName: '苏晚', text: '第一句。', delivery: '低声' },
+    { speakerId: 'b', speakerName: '陆沉', text: '第二句。', delivery: '' }
+  ];
+  const refs = resolveShotReferences(multi, shot({ dialogueLines: lines }));
+  assert.deepEqual(refs.audios.map((audio) => [audio.audioNumber, audio.characterId]), [[1, 'a'], [2, 'b']]);
+  assert.deepEqual(refs.dialogueLines.map((line) => [line.speakerName, line.audioNumber]), [['苏晚', 1], ['陆沉', 2]]);
+  const prompt = composeShotPrompt(multi, shot({ dialogueLines: lines }), refs);
+  assert.match(prompt, /<Audio 1> is the voice-timbre reference for <Subject 1> \(S1\)/);
+  assert.match(prompt, /<Audio 2> is the voice-timbre reference for <Subject 2> \(S2\)/);
+  assert.match(prompt, /<Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>[^\n]*第一句。/);
+  assert.match(prompt, /<Subject 2> \(S2\), using the vocal identity and timbre of <Audio 2>[^\n]*第二句。/);
+  assert.equal(prompt.split('第一句。').length - 1, 1);
+  assert.equal(prompt.split('第二句。').length - 1, 1);
+});
+
+test('多句台词里说话人没音频时只省略自己的音色', () => {
+  const lines = [
+    { speakerId: 'a', speakerName: '苏晚', text: '第一句。' },
+    { speakerId: 'b', speakerName: '陆沉', text: '第二句。' }
+  ];
+  const refs = resolveShotReferences(voicedProject, shot({ dialogueLines: lines }));
+  assert.deepEqual(refs.audios.map((audio) => audio.characterId), ['a']);
+  const prompt = composeShotPrompt(voicedProject, shot({ dialogueLines: lines }), refs);
+  assert.match(prompt, /<Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>[^\n]*第一句。/);
+  assert.match(prompt, /<Subject 2> \(S2\) says: <d>\[Chinese\] 第二句。<\/d>/);
+  assert.doesNotMatch(prompt, /<Audio 1>[^\n]*<Subject 2>/);
+});

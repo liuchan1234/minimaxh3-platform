@@ -239,3 +239,15 @@ test('normalizeShotEdit 缺 prompt 时拒绝', () => {
     (err) => err.status === 400 && /第 2 个镜头/.test(err.message)
   );
 });
+
+test('资产清单默认没有采用图，重复提到同一角色也不产生值', () => {
+  const result = normalizeStoryboard({
+    shots: [shot(), shot({ characters: ['苏晚', '陆沉'] })],
+    assets: [{ name: '苏晚', kind: 'character' }, { name: '急诊走廊', kind: 'scene' }]
+  }, { characters });
+  const su = result.assetPlan.subjects.find((subject) => subject.key === 'character:苏晚');
+  const corridor = result.assetPlan.subjects.find((subject) => subject.key === 'scene:急诊走廊');
+  assert.equal(su.approvedImageId, null);
+  assert.equal(corridor.approvedImageId, null);
+  assert.equal(result.assetPlan.subjects.filter((subject) => subject.key === 'character:苏晚').length, 1);
+});

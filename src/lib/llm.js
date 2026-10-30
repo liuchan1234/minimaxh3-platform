@@ -30,14 +30,14 @@ export class DeepSeekClient {
     return Boolean(this.apiKey);
   }
 
-  async complete({ messages, temperature = 0.7, maxTokens = this.maxTokens } = {}) {
+  async complete({ messages, temperature = 0.7, maxTokens = this.maxTokens, timeoutMs = this.timeoutMs } = {}) {
     if (!this.enabled) throw new LlmError('服务端未配置 DEEPSEEK_API_KEY', 503);
     if (!Array.isArray(messages) || !messages.length) throw new LlmError('缺少对话内容', 500);
 
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return await this.once({ messages, temperature, maxTokens });
+        return await this.once({ messages, temperature, maxTokens, timeoutMs });
       } catch (err) {
         lastError = err;
         if (err.retryable && attempt === 0) continue;
@@ -47,7 +47,7 @@ export class DeepSeekClient {
     throw lastError ?? new LlmError('模型调用失败');
   }
 
-  async once({ messages, temperature, maxTokens }) {
+  async once({ messages, temperature, maxTokens, timeoutMs = this.timeoutMs }) {
     let response;
     try {
       response = await fetch(`${this.baseUrl}/chat/completions`, {
@@ -64,7 +64,7 @@ export class DeepSeekClient {
           response_format: { type: 'json_object' },
           stream: false
         }),
-        signal: AbortSignal.timeout(this.timeoutMs)
+        signal: AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || this.timeoutMs))
       });
     } catch (err) {
       if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
@@ -113,8 +113,11 @@ ${styleText ? `画面风格已固定为「${styleText}」。JSON 的 style 字�
 - transition（与上一镜的接法）只能取 cut 或 continuous。默认 cut；只有本镜与上一镜是同一时间、同一空间的同一段连续动作，中间没有剪辑、画面可以无缝接上时才写 continuous（机位可以连续移动，但不能跳切），否则一律 cut。第一镜写 cut。
 - mood 是本镜的表演情绪与节奏（例如「压抑、克制」「爆发、快节奏」），一句话，可留空。
 - 每镜的画面描述仍必须写清人物位置、动作、光线方向和表情。
-- speaker 是本镜说台词的角色名，必须在本镜 characters 里；没有台词就留空。
-- dialogue 是中文台词，可以留空；sound 是环境声/音效，可以留空。单镜台词不超过 40 个字。
+- dialogue_lines 是本镜的台词数组，按说话顺序排列；没有台词写 []。每项 {"speaker":"角色名","text":"中文台词","delivery":"可选表演提示"}。
+  - speaker 必须是本镜 characters 里的角色名；模型不能猜一个不在本镜的人物。
+  - 一镜最多 4 句，每句不超过 40 个字；同一个角色可以连说多句。台词总字数按时长预算：约 4.5 字/秒，6 秒镜头最多约 24 字。说不完就拆镜或把 duration 加长（不超过 ${maxShotSeconds} 秒）。
+  - 台词只写角色真正说出口的话，不要写旁白、动作或括号说明；delivery 写语气/语速/停顿，可留空。
+- sound 是环境声/音效，可以留空。
 - scene 是本镜所在场景名，格式固定为「地点-时段」，例如「客厅-夜」。同一个地点、同一时段在全片必须使用完全相同的名字（一个字都不能变），共用同一张场景图；只有地点或时段变化时才换名字。
 - props 是本镜会出现的关键道具名数组；同名道具全片复用同一个名字。
 资产要求（assets 数组）：
@@ -128,7 +131,7 @@ JSON 结构：
 {"title":"剧名","synopsis":"两句话梗概","style":"画面风格",
  "characters":[{"name":"角色名","visual":"外形与服装","voice":"声音特点"}],
  "assets":[{"name":"角色名或场景/道具名","kind":"character|scene|prop","description":"外形/环境描述","imagePrompt":"绘图提示词","views":["head_front"]}],
- "shots":[{"duration":6,"framing":"中景","angle":"平视","movement":"固定","transition":"cut","mood":"克制","prompt":"画面描述","characters":["角色名"],"speaker":"角色名","dialogue":"台词","sound":"环境声","scene":"场景名","props":["道具名"]}]}`;
+ "shots":[{"duration":6,"framing":"中景","angle":"平视","movement":"固定","transition":"cut","mood":"克制","prompt":"画面描述","characters":["角色名"],"dialogue_lines":[{"speaker":"角色名","text":"台词","delivery":"压低声音"}],"sound":"环境声","scene":"场景名","props":["道具名"]}]}`;
 
 export function buildStoryboardMessages({
   story,

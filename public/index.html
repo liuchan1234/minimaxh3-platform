@@ -42,8 +42,18 @@
       <div class="gpu-popover-head">
         <b>GPU 资源</b>
         <span id="pod-cost" class="muted tiny"></span>
-        <button id="pod-start" class="btn ghost sm" type="button">启动 GPU</button>
-        <button id="pod-stop" class="btn ghost sm" type="button">停止 GPU</button>
+        <div class="gpu-actions">
+          <span class="gpu-group">
+            <span class="gpu-group-label">视频</span>
+            <button id="pod-start" class="btn ghost sm" type="button">启动</button>
+            <button id="pod-stop" class="btn ghost sm" type="button">停止</button>
+          </span>
+          <span id="image-pod-actions" class="gpu-group hidden">
+            <span class="gpu-group-label">生图</span>
+            <button id="image-pod-start" class="btn ghost sm" type="button">启动</button>
+            <button id="image-pod-stop" class="btn ghost sm" type="button">停止</button>
+          </span>
+        </div>
       </div>
       <div id="gpu-data">
         <div class="gpu-metrics">
@@ -60,8 +70,6 @@
         <div class="gpu-popover-head">
           <b>生图 GPU</b>
           <span id="image-pod-cost" class="muted tiny"></span>
-          <button id="image-pod-start" class="btn ghost sm" type="button">启动</button>
-          <button id="image-pod-stop" class="btn ghost sm" type="button">停止</button>
         </div>
         <p class="muted tiny gpu-foot">
           <span id="image-pod-status">状态未知</span>
@@ -254,6 +262,7 @@
               <span class="muted tiny">本集资产</span>
               <span id="drama-char-picker" class="checklist"></span>
             </div>
+            <p class="muted tiny">不选也可以：模型会从故事里识别角色并自动建资产；资产阶段必须给每个用到的角色采用一张定妆图，镜头只引用这一张。</p>
             <div class="param-grid">
               <label class="field">
                 <span>工作方式</span>

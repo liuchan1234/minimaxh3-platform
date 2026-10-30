@@ -291,6 +291,12 @@ export class AssetImageRunner {
       );
       if (archived?.key) task.r2Key = archived.key;
       await this.drama.refreshAssets(project);
+      // Auto mode has nobody to accept the still; take the one just generated.
+      // Manual projects keep it pending so the user can compare and choose.
+      if (project.mode === 'auto' && subject.kind === 'character') {
+        await this.drama.approveAssetImage(project, subject.key, image.id, { internal: true })
+          .catch((err) => console.warn(`[image] 自动采用「${subject.name}」失败：${err.message}`));
+      }
       task.progress = 100;
       Object.assign(task, { status: 'done', finishedAt: Date.now() });
     } catch (err) {

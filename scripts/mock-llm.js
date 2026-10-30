@@ -14,6 +14,61 @@ function namesFrom(messages) {
   return [...new Set(names)].slice(0, 3);
 }
 
+/** Deterministic director pass so the six-section prompt works offline. */
+function directorReply(messages) {
+  const user = (messages ?? []).find((message) => message.role === 'user')?.content ?? '';
+  const parts = user.split('\n\n');
+  const take = (label) => {
+    const index = parts.findIndex((part) => part.startsWith(label));
+    if (index < 0) return null;
+    try { return JSON.parse(parts[index + 1]); } catch { return null; }
+  };
+  const shot = take('SHOT') ?? {};
+  const subjects = Array.isArray(take('SUBJECTS')) ? take('SUBJECTS') : [];
+  const lines = Array.isArray(take('DIALOGUE_LINES')) ? take('DIALOGUE_LINES') : [];
+  const duration = Math.max(2, Number(shot.duration) || 6);
+  const count = Math.max(1, Math.min(4, Math.max(2, lines.length)));
+  const keys = subjects.map((subject) => subject.key).filter(Boolean);
+  const cameras = [
+    'medium shot, eye level, slow dolly in',
+    'over-the-shoulder medium shot, slow drift right',
+    'close-up, slightly low angle, static',
+    'wide shot, locked off, shallow depth of field'
+  ];
+  const beats = Array.from({ length: count }, (_, index) => ({
+    start: Math.round((duration * index / count) * 1000) / 1000,
+    end: Math.round((duration * (index + 1) / count) * 1000) / 1000,
+    camera: cameras[index % cameras.length],
+    action: `The cast holds the scene through beat ${index + 1} while the camera settles.`,
+    performance: 'restrained performance, controlled breathing, direct gaze',
+    subjects: keys
+  }));
+  return {
+    summary: 'Two characters confront each other in a tense, rain-soaked corridor.',
+    tone: 'Cold, restrained, realistic; anger held under the surface.',
+    subjects: subjects.map((subject) => ({
+      key: subject.key,
+      attributes: [
+        'consistent facial identity',
+        'costume as shown in the reference',
+        'matching build and hairstyle'
+      ]
+    })),
+    beats,
+    dialogue_beats: lines.map((line, index) => {
+      const beatIndex = Math.min(index, beats.length - 1);
+      return {
+        lineIndex: index,
+        beatIndex,
+        at: Math.round((beats[beatIndex].start + (index === 0 ? 0.4 : 0.6)) * 1000) / 1000,
+        delivery: index === 0 ? 'lowered voice, tight final syllable' : 'barely above a whisper, eyes averted'
+      };
+    }),
+    soundscape: 'rain on windows, distant gurney wheels, wet footsteps, fluorescent buzz',
+    music: 'N/A'
+  };
+}
+
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -30,8 +85,28 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     let parsed = {};
     try { parsed = JSON.parse(body); } catch { /* ignore */ }
+    const isDirector = (parsed.messages ?? []).some((message) => (
+      message.role === 'system' && String(message.content).includes('drama director and H3 prompt writer')
+    ));
+    if (isDirector) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'mock-director',
+        object: 'chat.completion',
+        model: parsed.model ?? 'mock',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: JSON.stringify(directorReply(parsed.messages)) },
+          finish_reason: 'stop'
+        }],
+        usage: { prompt_tokens: 200, completion_tokens: 300 }
+      }));
+      return;
+    }
     const names = namesFrom(parsed.messages);
     const cast = names.length ? names : ['主角'];
+    const lead = cast[0];
+    const other = cast[1];
     const storyboard = {
       title: '雨夜急诊',
       synopsis: '雨夜，医生在走廊里拦住准备离开的家属，逼他说出真相。',
@@ -47,7 +122,10 @@ const server = http.createServer((req, res) => {
           mood: '紧张克制',
           prompt: '雨夜医院走廊，冷白灯管闪烁，人物快步走来，白大褂下摆被风带起，中景跟拍，表情紧绷。',
           characters: cast,
-          dialogue: '病人还在里面，你现在不能走。',
+          dialogue_lines: [
+            { speaker: lead, text: '病人还在里面，你现在不能走。', delivery: '压低声音，最后一个字咬得很紧' },
+            ...(other ? [{ speaker: other, text: '让开，我已经签过字了。', delivery: '克制到发抖' }] : [])
+          ],
           sound: '雨点砸窗、远处推车轮子、灯管电流声'
         },
         {
@@ -59,7 +137,7 @@ const server = http.createServer((req, res) => {
           mood: '逼问',
           prompt: '走廊尽头反打近景，人物停下脚步回头，脸上雨水和汗混在一起，背景只有一盏红灯，手持轻微晃动。',
           characters: cast,
-          dialogue: '你们到底瞒了我什么？',
+          dialogue_lines: [{ speaker: lead, text: '你们到底瞒了我什么？', delivery: '压着火气' }],
           sound: '雨声转闷、呼吸声、低频心跳'
         }
       ]

@@ -27,10 +27,13 @@ import {
   FRAMINGS,
   MOVEMENTS,
   TRANSITIONS,
-  normalizeStoryboard,
-  parseStoryboard
+  extractJson,
+  normalizeStoryboard
 } from './lib/drama-schema.js';
+import { buildShotPrefill } from './lib/drama-refs.js';
+import { ensureStoryboardCharacters } from './lib/drama-cast.js';
 import { DramaArchive } from './lib/drama-archive.js';
+import { PromptDirector } from './lib/prompt-director.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGen } from './lib/image-gen.js';
 import { JobManager } from './lib/jobs.js';
@@ -96,7 +99,13 @@ const config = {
     //   frame / video — pin one behaviour. off — no cross-shot reference.
     chainMode: resolveChainMode(env),
     // Crop the six-view sheet down to the view a shot's framing needs.
-    cropSheet: (env.DRAMA_CROP_SHEET ?? '1') !== '0'
+    cropSheet: (env.DRAMA_CROP_SHEET ?? '1') !== '0',
+    // Beat-level prompt direction. Each shot costs one DeepSeek call, so it
+    // has its own kill switch and a fallback to the legacy template.
+    promptDirector: (env.DRAMA_PROMPT_DIRECTOR ?? '1') !== '0',
+    directorConcurrency: Math.max(1, Number(env.DRAMA_DIRECTOR_CONCURRENCY ?? 2)),
+    directorTimeoutMs: Math.max(5_000, Number(env.DRAMA_DIRECTOR_TIMEOUT_MS ?? 30_000)),
+    directorMaxTokens: Math.max(512, Number(env.DRAMA_DIRECTOR_MAX_TOKENS ?? 3072))
   },
   deepseek: {
     apiKey: env.DEEPSEEK_API_KEY ?? '',
@@ -189,7 +198,11 @@ const characters = new CharacterLibrary({
   audiosPerCharacter: Math.max(0, config.characterAudiosMax),
   maxAudioBytes: Math.min(config.maxUploadBytes, config.characterAudioMaxBytes)
 });
-const drama = new DramaManager({ store, characters, config });
+// The director must exist before the manager so prompt generation can use it.
+const llm = new DeepSeekClient(config.deepseek);
+const promptDirector = new PromptDirector({ llm, config: config.drama });
+
+const drama = new DramaManager({ store, characters, config, promptDirector });
 const ffmpeg = new Ffmpeg(config.ffmpeg);
 
 const imageGen = new ImageGen({
@@ -215,8 +228,15 @@ imageGen.startIdleWatcher({
   isBusy: () => Boolean(assetImages.active) || assetImages.tasks.some((task) => task.status === 'queued')
 });
 
-const dramaRunner = new DramaRunner({ drama, characters, ffmpeg, config, assetImages, archive: dramaArchive });
-const llm = new DeepSeekClient(config.deepseek);
+const dramaRunner = new DramaRunner({
+  drama,
+  characters,
+  ffmpeg,
+  config,
+  assetImages,
+  archive: dramaArchive,
+  promptDirector
+});
 
 const jobs = new JobManager({
   store,
@@ -455,6 +475,7 @@ app.get('/api/config', requireAuth, (req, res) => {
     limits: LIMITS,
     drama: {
       llm: llm.enabled,
+      promptDirector: promptDirector.enabled,
       ffmpeg: ffmpegAvailable,
       maxShots: config.drama.maxShots,
       maxProjectSeconds: config.drama.maxProjectSeconds,
@@ -1038,7 +1059,7 @@ app.post('/api/characters/:id/images', requireAuth, (req, res, next) => {
     if (!character) return res.status(404).json({ error: '角色不存在' });
 
     const imageOptions = { view: req.body?.view ?? '' };
-    let added = 0;
+    const addedIds = [];
     if (files.length) {
       for (const file of files) {
         const image = await characters.addImageFromPath(
@@ -1048,20 +1069,26 @@ app.post('/api/characters/:id/images', requireAuth, (req, res, next) => {
           imageOptions
         );
         await dramaArchive.assetImage({ asset: character, image });
-        added += 1;
+        addedIds.push(image.id);
       }
     } else if (req.body?.uploadId) {
       const image = await characters.addImageFromUpload(req.params.id, req.body.uploadId, imageOptions);
       await dramaArchive.assetImage({ asset: character, image });
-      added = 1;
+      addedIds.push(image.id);
     } else if (req.body?.assetId) {
-      await characters.addImageFromAsset(req.params.id, req.body.assetId, assets, imageOptions);
-      added = 1;
+      const image = await characters.addImageFromAsset(req.params.id, req.body.assetId, assets, imageOptions);
+      await dramaArchive.assetImage({ asset: character, image });
+      addedIds.push(image.id);
     } else {
       return res.status(400).json({ error: '请上传图片，或提供 uploadId / assetId' });
     }
 
-    res.status(201).json({ character: characters.publicView(characters.get(req.params.id)), added });
+    res.status(201).json({
+      character: characters.publicView(characters.get(req.params.id)),
+      added: addedIds.length,
+      // The UI uses these to 采用 exactly the images it just uploaded.
+      addedIds
+    });
   } catch (err) {
     next(err);
   } finally {
@@ -1164,6 +1191,24 @@ app.get('/api/characters/:id/audios/:file', requireAuth, (req, res) => {
 
 // ---------------------------------------------------------------- drama
 
+/**
+ * Parse one storyboard reply, creating any character it invented before the
+ * normaliser (which deliberately drops unknown names) ever sees it.
+ */
+async function prepareStoryboard(content, options, selectedIds = []) {
+  const raw = extractJson(content);
+  const cast = await ensureStoryboardCharacters({
+    raw,
+    characters,
+    max: config.drama.maxCharacters,
+    selectedIds
+  });
+  const snapshot = cast.snapshot.length ? cast.snapshot : options.characters;
+  const storyboard = normalizeStoryboard(raw, { ...options, characters: snapshot });
+  storyboard.warnings = [...(storyboard.warnings ?? []), ...cast.warnings];
+  return { storyboard, characterIds: cast.castIds, castWarnings: cast.warnings };
+}
+
 async function analyzeStory({ story, characterIds, params, targetSeconds = 0, style = '' }) {
   if (!llm.enabled) {
     throw Object.assign(new Error('服务端未配置 DEEPSEEK_API_KEY，不能自动拆镜'), { status: 503 });
@@ -1195,7 +1240,7 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0, st
   try {
     const first = await llm.complete({ messages });
     raw = first.content;
-    return parseStoryboard(first.content, options);
+    return await prepareStoryboard(first.content, options, characterIds);
   } catch (err) {
     if (!raw) throw err;
     const repair = [
@@ -1204,7 +1249,7 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0, st
       { role: 'user', content: `上一次输出无法使用：${err.message}。请只输出修正后的 JSON 对象，不要解释。` }
     ];
     const second = await llm.complete({ messages: repair, temperature: 0 });
-    return parseStoryboard(second.content, options);
+    return prepareStoryboard(second.content, options, characterIds);
   }
 }
 
@@ -1250,31 +1295,48 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
     }
 
     const style = resolveStyle(body.stylePreset, body.styleExtra);
-    let storyboard = body.storyboard;
-    if (storyboard) {
-      storyboard = normalizeStoryboard(storyboard, {
-        characters: characters.snapshot(characterIds),
-        story,
-        maxShots: config.drama.maxShots,
-        maxProjectSeconds: config.drama.maxProjectSeconds,
-        maxShotSeconds: config.drama.maxShotSeconds,
-        targetSeconds
-      });
+    const storyboardOptions = {
+      story,
+      maxShots: config.drama.maxShots,
+      maxProjectSeconds: config.drama.maxProjectSeconds,
+      maxShotSeconds: config.drama.maxShotSeconds,
+      targetSeconds
+    };
+    let storyboard;
+    let castIds = [];
+    if (body.storyboard) {
+      // The client may post a storyboard it already has: same cast preparation
+      // as the LLM path so characters it names become real library records.
+      const prepared = await prepareStoryboard(
+        JSON.stringify(body.storyboard),
+        { ...storyboardOptions, characters: characters.snapshot(characterIds) },
+        characterIds
+      );
+      storyboard = prepared.storyboard;
+      castIds = prepared.characterIds;
     } else {
       const limit = llmLimiter(req.ip);
       if (!limit.ok) return res.status(429).json({ error: '拆镜太频繁，请稍后再试' });
-      storyboard = await analyzeStory({
+      const analyzed = await analyzeStory({
         story,
         characterIds,
         params: body.params ?? {},
         targetSeconds,
         style: style.text
       });
+      storyboard = analyzed.storyboard;
+      castIds = analyzed.characterIds;
     }
+
+    // The storyboard's own characters must be selectable on the project, or
+    // create() filters their shots down to nobody.
+    const allCharacterIds = [...new Set([...characterIds, ...castIds])]
+      .filter((id) => characters.get(id))
+      .slice(0, config.drama.maxCharacters);
 
     const project = await drama.create({
       story,
-      characterIds,
+      characterIds: allCharacterIds,
       params: body.params ?? {},
       storyboard,
       mode,
@@ -1295,6 +1357,25 @@ app.get('/api/drama/projects/:id', requireAuth, async (req, res, next) => {
     if (!project) return;
     await drama.refreshAssets(project);
     res.json(drama.publicView(project));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Read-only payload for 「载入单镜工作台」: never mutates the project.
+app.get('/api/drama/projects/:id/shots/:sid/prefill', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    const shot = (project.shots ?? []).find((item) => item.id === req.params.sid);
+    if (!shot) return res.status(404).json({ error: '镜头不存在' });
+    await drama.refreshAssets(project);
+    res.json(buildShotPrefill(project, shot, {
+      perCharacter: config.drama.characterImagesPerShot ?? 2,
+      maxImages: LIMITS.images,
+      maxAudios: drama.audioRefLimit(),
+      cropSheet: config.drama.cropSheet !== false
+    }));
   } catch (err) {
     next(err);
   }
@@ -1326,13 +1407,21 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
     if (!limit.ok) return res.status(429).json({ error: '拆镜太频繁，请稍后再试' });
 
     const pickedStyle = resolveStyle(project.stylePreset, project.styleExtra);
-    const storyboard = await analyzeStory({
+    const analyzed = await analyzeStory({
       story: project.story,
       characterIds: project.characterIds ?? [],
       params: project.params,
       targetSeconds: project.targetSeconds ?? 0,
       style: pickedStyle.text
     });
+    const storyboard = analyzed.storyboard;
+    // New characters must be in the project snapshot before update(), whose
+    // shot normaliser filters characterIds against it.
+    const castIds = [...new Set([...(project.characterIds ?? []), ...analyzed.characterIds])]
+      .filter((id) => characters.get(id))
+      .slice(0, config.drama.maxCharacters);
+    project.characterIds = castIds;
+    project.characters = characters.snapshot(castIds);
     project.styleAuto = String(storyboard.style ?? '').slice(0, 1000);
     await drama.update(project, {
       title: storyboard.title,
@@ -1346,6 +1435,7 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
         characterIds: shot.characterIds,
         subjectKeys: shot.subjectKeys,
         speakerId: shot.speakerId,
+        dialogueLines: shot.dialogueLines,
         framing: shot.framing,
         angle: shot.angle,
         dialogue: shot.dialogue,
@@ -1366,9 +1456,15 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
   try {
     const project = projectOr404(req, res);
     if (!project) return;
-    const { subjectKey, libraryId } = req.body ?? {};
+    const { subjectKey, libraryId, approvedImageId } = req.body ?? {};
     if (!subjectKey) return res.status(400).json({ error: '缺少 subjectKey' });
-    await drama.mapAsset(project, subjectKey, libraryId ?? null);
+    if (approvedImageId !== undefined) {
+      // 采用 one still as the character's look (资产验收).
+      if (!approvedImageId) return res.status(400).json({ error: '缺少 approvedImageId' });
+      await drama.approveAssetImage(project, subjectKey, String(approvedImageId));
+    } else {
+      await drama.mapAsset(project, subjectKey, libraryId ?? null);
+    }
     res.json(drama.publicView(project));
   } catch (err) {
     next(err);
@@ -1411,7 +1507,10 @@ app.post('/api/drama/projects/:id/prompts', requireAuth, async (req, res, next) 
   try {
     const project = projectOr404(req, res);
     if (!project) return;
-    const result = await drama.generatePrompts(project, { shotId: req.body?.shotId ?? null });
+    const result = await drama.generatePrompts(project, {
+      shotId: req.body?.shotId ?? null,
+      force: Boolean(req.body?.force)
+    });
     res.json({ ...drama.publicView(project), promptWarnings: result.warnings });
   } catch (err) {
     next(err);
