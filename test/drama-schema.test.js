@@ -42,13 +42,46 @@ test('normalizeStoryboard 把角色名映射成 id', () => {
   assert.equal(result.shots[0].duration, 6);
 });
 
+test('景别/机位/运镜/接法折叠成标准词，非标准原文保留', () => {
+  const result = normalizeStoryboard({
+    shots: [
+      shot({ framing: 'medium close-up', angle: 'eye level', movement: 'dolly in', transition: 'continuous', mood: '压抑' }),
+      shot({ framing: '中景（半身）', angle: '从背后', movement: '摇镜向右', transition: 'hard cut' }),
+      shot({ framing: '腰上景', angle: '低角度', movement: '推镜', transition: '新镜头' }),
+      shot({ framing: '奇怪的景别', angle: '奇怪机位', movement: '奇怪运镜', transition: '跳切' })
+    ]
+  }, { characters });
+
+  assert.equal(result.shots[0].framing, '中近景');
+  assert.equal(result.shots[0].angle, '平视');
+  assert.equal(result.shots[0].movement, '推近');
+  assert.equal(result.shots[0].transition, 'continuous');
+  assert.equal(result.shots[0].mood, '压抑');
+
+  assert.equal(result.shots[1].framing, '中景');
+  assert.equal(result.shots[1].angle, '背面');
+  assert.equal(result.shots[1].movement, '右摇');
+  assert.equal(result.shots[1].transition, 'cut');
+
+  assert.equal(result.shots[2].framing, '中景');
+  assert.equal(result.shots[2].angle, '仰拍');
+  assert.equal(result.shots[2].movement, '推近');
+  assert.equal(result.shots[2].transition, 'cut');
+
+  // Unknown values are kept verbatim instead of being silently dropped.
+  assert.equal(result.shots[3].framing, '奇怪的景别');
+  assert.equal(result.shots[3].angle, '奇怪机位');
+  assert.equal(result.shots[3].movement, '奇怪运镜');
+  assert.equal(result.shots[3].transition, '跳切');
+});
+
 test('没有指定角色时用第一个角色兜底并记 warning', () => {
   const result = normalizeStoryboard({ shots: [shot({ characters: [] })] }, { characters });
   assert.deepEqual(result.shots[0].characterIds, ['c1']);
   assert.equal(result.warnings.some((w) => w.includes('没有指定角色')), true);
 });
 
-test('duration 夹到 2–15', () => {
+test('duration 默认夹到 2–12 秒，可按配置放宽', () => {
   const result = normalizeStoryboard({
     shots: [
       shot({ duration: 99 }),
@@ -56,8 +89,15 @@ test('duration 夹到 2–15', () => {
     ]
   }, { characters, maxProjectSeconds: 60 });
 
-  assert.equal(result.shots[0].duration, 15);
+  assert.equal(result.shots[0].duration, 12);
   assert.equal(result.shots[1].duration, 2);
+
+  const widened = normalizeStoryboard({ shots: [shot({ duration: 99 })] }, {
+    characters,
+    maxProjectSeconds: 60,
+    maxShotSeconds: 15
+  });
+  assert.equal(widened.shots[0].duration, 15);
 });
 
 test('总时长超限自动压缩', () => {

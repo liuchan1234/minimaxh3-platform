@@ -172,6 +172,30 @@ test('按景别为六视图角色板挑单视图', () => {
   assert.equal(sheetViewForShot({ framing: '跟拍' }), null);
 });
 
+test('机位在角色背后时改用背面视图', () => {
+  assert.equal(sheetViewForShot({ framing: '特写', angle: '背面' }), 'head_back');
+  assert.equal(sheetViewForShot({ framing: '中景', angle: '背拍' }), 'body_back');
+  assert.equal(sheetViewForShot({ framing: '全景', angle: '背面' }), 'body_back');
+  // Over-the-shoulder still shows the face, so it stays front-facing.
+  assert.equal(sheetViewForShot({ framing: '特写', angle: '过肩' }), 'head_front');
+});
+
+test('运镜和表演情绪写进提示词', () => {
+  const prompt = composeShotPrompt(project, shot({ movement: '推近', mood: '压抑克制' }), resolveShotReferences(project, shot()));
+  assert.match(prompt, /本镜 6 秒/);
+  assert.match(prompt, /推近/);
+  assert.match(prompt, /镜头运动：推近（dolly in）/);
+  assert.match(prompt, /表演情绪：压抑克制/);
+
+  // Unknown movement text still reaches the prompt, just without an English term.
+  const custom = composeShotPrompt(
+    project,
+    shot({ movement: '缓慢横移' }),
+    resolveShotReferences(project, shot())
+  );
+  assert.match(custom, /镜头运动：缓慢横移。/);
+});
+
 test('裁切开启时角色板只引用对应单元格，并在提示词里说明', () => {
   const sheet = character('d', '医生', 1, {
     sheetLayout: '2x3',

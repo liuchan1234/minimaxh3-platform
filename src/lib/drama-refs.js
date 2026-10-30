@@ -5,6 +5,8 @@
 // Subjects are characters, scenes and props; a character is normally one
 // six-view sheet image (not six files).
 
+import { MOVEMENT_LABELS } from './drama-schema.js';
+
 const MAX_PROMPT_CHARS = 6000;
 
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
@@ -30,17 +32,49 @@ export const SHEET_VIEW_ORDER = [
   'body_back'
 ];
 
+/** Canonical framing -> the sheet cell a front-facing shot needs. */
+const FRAMING_VIEW = {
+  大特写: 'head_front',
+  特写: 'head_front',
+  近景: 'head_three_quarter',
+  中近景: 'head_three_quarter',
+  中景: 'body_three_quarter',
+  全景: 'body_front',
+  远景: 'body_front'
+};
+
+/** Same framing, but the camera is behind the character. */
+const FRAMING_VIEW_BACK = {
+  大特写: 'head_back',
+  特写: 'head_back',
+  近景: 'head_back',
+  中近景: 'head_back',
+  中景: 'body_back',
+  全景: 'body_back',
+  远景: 'body_back'
+};
+
 /**
- * Which sheet cell a shot's framing needs. Only the framing text is used, and
- * an unrecognised value means "pass the whole sheet" rather than guessing.
+ * Which sheet cell a shot needs. Canonical framings (the storyboard normaliser
+ * folds free text into these) are looked up directly, including the back views
+ * when the camera is behind the character. Unrecognised legacy text falls back
+ * to the old keyword match, and still means "pass the whole sheet" if nothing
+ * matches at all.
  */
 export function sheetViewForShot(shot) {
-  const text = `${shot?.framing ?? ''} ${shot?.angle ?? ''}`.toLowerCase();
-  if (/中近|medium close|mcu/.test(text)) return 'head_three_quarter';
-  if (/大特写|特写|close[- ]?up|\bcu\b/.test(text)) return 'head_front';
-  if (/近景/.test(text)) return 'head_three_quarter';
-  if (/中景|半身|medium|waist/.test(text)) return 'body_three_quarter';
-  if (/全景|远景|全身|wide|full|long shot/.test(text)) return 'body_front';
+  const framing = String(shot?.framing ?? '').trim();
+  const angle = String(shot?.angle ?? '').trim();
+  if (FRAMING_VIEW[framing]) {
+    return /背面|背拍|back|rear|behind/i.test(angle) ? FRAMING_VIEW_BACK[framing] : FRAMING_VIEW[framing];
+  }
+
+  const text = `${framing} ${angle}`.toLowerCase();
+  const fromBack = /背面|背拍|back|rear|behind/.test(text);
+  if (/中近|medium close|mcu/.test(text)) return fromBack ? 'head_back' : 'head_three_quarter';
+  if (/大特写|特写|close[- ]?up|\bcu\b/.test(text)) return fromBack ? 'head_back' : 'head_front';
+  if (/近景/.test(text)) return fromBack ? 'head_back' : 'head_three_quarter';
+  if (/中景|半身|medium|waist/.test(text)) return fromBack ? 'body_back' : 'body_three_quarter';
+  if (/全景|远景|全身|wide|full|long shot/.test(text)) return fromBack ? 'body_back' : 'body_front';
   return null;
 }
 
@@ -299,6 +333,8 @@ export function composeShotPrompt(project, shot, refs, { continuity = false, anc
   const subjects = refs.subjects ?? refs.characters ?? [];
   const labels = subjectLabels(subjects);
   const anchor = Number(anchorPicture) > 0 ? Number(anchorPicture) : null;
+  const movement = String(shot.movement ?? '').trim();
+  const mood = String(shot.mood ?? '').trim();
 
   const build = (description) => {
     const lines = [];
@@ -316,12 +352,13 @@ export function composeShotPrompt(project, shot, refs, { continuity = false, anc
 
     const framing = shot.framing ? `，${shot.framing}` : '';
     const angle = shot.angle ? `，${shot.angle}` : '';
+    const movementNote = movement ? `，${movement}` : '';
     const style = project.style ? `；风格：${project.style}` : '';
     const synopsis = String(project.synopsis || project.title || '单镜头')
       .trim()
       .replace(/[。．.!！?？]+$/u, '');
     lines.push('summary:');
-    lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${style}。`);
+    lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${movementNote}${style}。`);
     lines.push('');
 
     if (subjects.length || anchor) {
@@ -337,6 +374,13 @@ export function composeShotPrompt(project, shot, refs, { continuity = false, anc
 
     lines.push('detailed_description:');
     lines.push('[Shot 1]');
+    const direction = [];
+    if (movement) {
+      const label = MOVEMENT_LABELS[movement];
+      direction.push(`镜头运动：${movement}${label ? `（${label}）` : ''}`);
+    }
+    if (mood) direction.push(`表演情绪：${mood}`);
+    if (direction.length) lines.push(`${direction.join('；')}。`);
     lines.push(description);
     if (anchor) {
       lines.push(`本镜第一个画面必须与 <Picture ${anchor}>（上一镜末帧）对齐：机位、人物位置、光线方向和空间陈设一致，动作从这里自然展开；不要在整段里重复这一帧的构图。`);

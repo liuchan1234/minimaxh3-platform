@@ -40,6 +40,11 @@ const server = http.createServer((req, res) => {
       shots: [
         {
           duration: 4,
+          framing: '中景',
+          angle: '平视',
+          movement: '跟拍',
+          transition: 'cut',
+          mood: '紧张克制',
           prompt: '雨夜医院走廊，冷白灯管闪烁，人物快步走来，白大褂下摆被风带起，中景跟拍，表情紧绷。',
           characters: cast,
           dialogue: '病人还在里面，你现在不能走。',
@@ -47,6 +52,11 @@ const server = http.createServer((req, res) => {
         },
         {
           duration: 4,
+          framing: '近景',
+          angle: '过肩',
+          movement: '手持',
+          transition: 'cut',
+          mood: '逼问',
           prompt: '走廊尽头反打近景，人物停下脚步回头，脸上雨水和汗混在一起，背景只有一盏红灯，手持轻微晃动。',
           characters: cast,
           dialogue: '你们到底瞒了我什么？',

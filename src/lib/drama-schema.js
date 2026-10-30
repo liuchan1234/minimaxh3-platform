@@ -9,7 +9,8 @@ const DEFAULT_OPTIONS = {
   maxProjectSeconds: 60,
   targetSeconds: 0,
   minShotSeconds: 2,
-  maxShotSeconds: 15,
+  // The H3 node generates at most ~12s; going longer either truncates or fails.
+  maxShotSeconds: 12,
   maxPromptChars: 2000,
   maxDialogueChars: 1000,
   maxStoryChars: 12000,
@@ -21,6 +22,94 @@ export const SIX_VIEWS = [
   'head_front', 'head_three_quarter', 'head_back',
   'body_front', 'body_three_quarter', 'body_back'
 ];
+
+// Controlled vocabularies for the shot sheet. Free text used to leak through,
+// which silently disabled sheet cropping and frame continuity; every value is
+// now folded to one of these (unknown input is kept as-is so nothing is lost).
+export const FRAMINGS = ['大特写', '特写', '近景', '中近景', '中景', '全景', '远景'];
+export const ANGLES = ['平视', '俯拍', '仰拍', '过肩', '侧面', '背面'];
+export const MOVEMENTS = ['固定', '推近', '拉远', '左摇', '右摇', '上移', '下移', '跟拍', '手持', '环绕'];
+export const TRANSITIONS = ['cut', 'continuous'];
+
+/** English camera terms, appended in parentheses in the H3 prompt. */
+export const MOVEMENT_LABELS = {
+  固定: 'static camera',
+  推近: 'dolly in',
+  拉远: 'dolly out',
+  左摇: 'pan left',
+  右摇: 'pan right',
+  上移: 'tilt up',
+  下移: 'tilt down',
+  跟拍: 'tracking shot',
+  手持: 'handheld',
+  环绕: 'orbit shot'
+};
+
+/**
+ * Build a tolerant matcher: exact alias first, then the longest alias that the
+ * text contains, so「中景（半身）」still resolves while「中近景」never collapses
+ * into「近景」. Anything unrecognised is returned trimmed.
+ */
+function enumMatcher(aliasesByValue) {
+  const flat = [];
+  for (const [value, aliases] of Object.entries(aliasesByValue)) {
+    for (const alias of aliases) flat.push([alias.toLowerCase(), value]);
+  }
+  flat.sort((a, b) => b[0].length - a[0].length);
+  return (raw) => {
+    const text = String(raw ?? '').trim();
+    if (!text) return '';
+    const lower = text.toLowerCase();
+    for (const [alias, value] of flat) {
+      if (lower === alias) return value;
+    }
+    for (const [alias, value] of flat) {
+      // Short Latin aliases (cu, ls, ws) only match exactly; Chinese words are
+      // dense enough that two characters are already unambiguous.
+      const usable = alias.length >= 3 || /[一-鿿]/.test(alias);
+      if (usable && lower.includes(alias)) return value;
+    }
+    return text;
+  };
+}
+
+const normalizeFraming = enumMatcher({
+  大特写: ['大特写', '极特写', 'extreme close-up', 'extreme close up', 'ecu'],
+  特写: ['特写', 'close-up', 'close up', 'cu'],
+  近景: ['近景', 'close shot'],
+  中近景: ['中近景', '中近', 'medium close-up', 'medium close up', 'mcu'],
+  中景: ['中景', '半身', '腰上景', '腰景', 'medium shot', 'ms'],
+  全景: ['全景', '全身', 'full shot', 'wide shot', 'ws'],
+  远景: ['远景', '大远景', 'long shot', 'extreme wide', 'ews', 'ls']
+});
+
+const normalizeAngle = enumMatcher({
+  平视: ['平视', '正面平视', 'eye level', 'eye-level'],
+  俯拍: ['俯拍', '俯视', '高角度', 'high angle', 'high-angle'],
+  仰拍: ['仰拍', '仰视', '低角度', 'low angle', 'low-angle'],
+  过肩: ['过肩', '过肩镜头', 'over the shoulder', 'over-the-shoulder', 'ots'],
+  侧面: ['侧面', '侧拍', '侧向', 'side view', 'side angle', 'profile shot'],
+  背面: ['背面', '背拍', '背后', '后方', 'back view', 'from behind', 'rear view']
+});
+
+const normalizeMovement = enumMatcher({
+  固定: ['固定', '固定机位', '静止', 'static', 'fixed', 'locked off'],
+  推近: ['推近', '推镜', '前推', 'dolly in', 'push in', 'zoom in'],
+  拉远: ['拉远', '拉镜', '后拉', 'dolly out', 'pull out', 'pull back', 'zoom out'],
+  左摇: ['左摇', '向左摇', '向左', 'pan left'],
+  右摇: ['右摇', '向右摇', '向右', 'pan right'],
+  上移: ['上移', '上摇', 'tilt up', 'crane up'],
+  下移: ['下移', '下摇', 'tilt down', 'crane down'],
+  跟拍: ['跟拍', '跟随', '跟镜', 'tracking shot', 'tracking'],
+  手持: ['手持', 'handheld', 'hand-held'],
+  环绕: ['环绕', '旋转', 'orbit shot', 'arc shot', 'orbit']
+});
+
+const normalizeTransition = enumMatcher({
+  continuous: ['continuous', 'continue', '同一镜头', '连续', '连拍', '不断', '无缝'],
+  cut: ['cut', '硬切', '切换', '剪辑', '新镜头']
+});
+
 const kindOf = (value) => (KINDS.includes(value) ? value : 'character');
 const subjectKey = (kind, name) => `${kind}:${String(name ?? '').trim().toLowerCase()}`;
 
@@ -329,8 +418,11 @@ export function normalizeStoryboard(raw, options = {}) {
       characterIds,
       subjectKeys,
       speakerId,
-      framing: text(item.framing ?? item.shotSize, 40),
-      angle: text(item.angle ?? item.camera, 40),
+      framing: text(normalizeFraming(item.framing ?? item.shotSize), 40),
+      angle: text(normalizeAngle(item.angle ?? item.camera), 40),
+      movement: text(normalizeMovement(item.movement ?? item.cameraMove ?? item.camera_move), 40),
+      transition: text(normalizeTransition(item.transition ?? item.transitionType), 40),
+      mood: text(item.mood ?? item.emotion, 40),
       dialogue: text(item.dialogue, opts.maxDialogueChars),
       sound: text(item.sound ?? item.soundscape, opts.maxDialogueChars)
     });
@@ -376,7 +468,13 @@ export function parseStoryboard(content, options) {
 }
 
 /** Validate an edited shot list (PATCH). Returns a normalized copy or throws. */
-export function normalizeShotEdit(shot, { characters, subjects = [], existing = null, index = 0 } = {}) {
+export function normalizeShotEdit(shot, {
+  characters,
+  subjects = [],
+  existing = null,
+  index = 0,
+  maxShotSeconds = DEFAULT_OPTIONS.maxShotSeconds
+} = {}) {
   const ids = new Set(characters.map((char) => char.id));
   const characterIds = Array.isArray(shot.characterIds)
     ? [...new Set(shot.characterIds.filter((id) => ids.has(id)))]
@@ -410,12 +508,15 @@ export function normalizeShotEdit(shot, { characters, subjects = [], existing = 
 
   return {
     prompt,
-    duration: clampInt(shot.duration ?? existing?.duration, DEFAULT_OPTIONS.minShotSeconds, DEFAULT_OPTIONS.maxShotSeconds, 6),
+    duration: clampInt(shot.duration ?? existing?.duration, DEFAULT_OPTIONS.minShotSeconds, maxShotSeconds, 6),
     characterIds,
     subjectKeys,
     speakerId,
-    framing: text(shot.framing ?? existing?.framing, 40),
-    angle: text(shot.angle ?? existing?.angle, 40),
+    framing: text(normalizeFraming(shot.framing ?? existing?.framing), 40),
+    angle: text(normalizeAngle(shot.angle ?? existing?.angle), 40),
+    movement: text(normalizeMovement(shot.movement ?? existing?.movement), 40),
+    transition: text(normalizeTransition(shot.transition ?? existing?.transition), 40),
+    mood: text(shot.mood ?? existing?.mood, 40),
     dialogue: text(shot.dialogue ?? existing?.dialogue, DEFAULT_OPTIONS.maxDialogueChars),
     sound: text(shot.sound ?? existing?.sound, DEFAULT_OPTIONS.maxDialogueChars),
     promptFinal,

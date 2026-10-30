@@ -37,8 +37,16 @@ export function parseSsim(stderr) {
   return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null;
 }
 
-/** Framing + angle unchanged: the two shots are one continuous take cut apart. */
+/**
+ * Whether this shot is the same take as the one before it. The storyboard's
+ * `transition` says so directly; older storyboards have no such field, so we
+ * keep the old heuristic (framing and angle unchanged) as a fallback.
+ */
 export function isContinuation(previous, shot) {
+  const transition = String(shot?.transition ?? '').trim().toLowerCase();
+  if (transition === 'continuous') return true;
+  if (transition === 'cut') return false;
+
   const framing = String(shot?.framing ?? '').trim();
   if (!framing) return false; // unknown framing: assume a cut, not a continuation
   const same = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();

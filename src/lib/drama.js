@@ -47,7 +47,8 @@ const assetSig = (list) => (Array.isArray(list) ? list : [])
 function shotSignature(shot) {
   return JSON.stringify([
     shot.prompt, shot.duration, shot.dialogue, shot.sound,
-    shot.framing ?? '', shot.angle ?? '', shot.speakerId ?? '',
+    shot.framing ?? '', shot.angle ?? '', shot.movement ?? '', shot.mood ?? '',
+    shot.speakerId ?? '',
     shot.characterIds ?? [], shot.subjectKeys ?? [], shot.promptFinal ?? ''
   ]);
 }
@@ -281,6 +282,9 @@ export class DramaManager {
         seed: shot.seed,
         framing: shot.framing ?? '',
         angle: shot.angle ?? '',
+        movement: shot.movement ?? '',
+        transition: shot.transition ?? '',
+        mood: shot.mood ?? '',
         characterIds: shot.characterIds ?? [],
         subjectKeys: shot.subjectKeys ?? [],
         speakerId: shot.speakerId ?? null,
@@ -402,6 +406,9 @@ export class DramaManager {
       seed: randomSeed(),
       framing: shot.framing ?? '',
       angle: shot.angle ?? '',
+      movement: shot.movement ?? '',
+      transition: shot.transition ?? '',
+      mood: shot.mood ?? '',
       speakerId: shot.speakerId ?? null,
       characterIds: (shot.characterIds ?? []).filter((id) => snapshot.some((char) => char.id === id)),
       subjectKeys: Array.isArray(shot.subjectKeys) ? shot.subjectKeys : [],
@@ -530,7 +537,8 @@ export class DramaManager {
           characters: project.characters,
           subjects: project.assetPlan?.subjects ?? [],
           existing,
-          index
+          index,
+          maxShotSeconds: this.drama.maxShotSeconds
         });
 
         if (existing?.status === 'done') {
@@ -785,9 +793,12 @@ export class DramaManager {
       return `总时长超过 ${this.drama.maxProjectSeconds ?? 60} 秒`;
     }
 
+    const maxShotSeconds = this.drama.maxShotSeconds ?? 12;
     for (const shot of shots) {
       if (!shot.prompt?.trim()) return `第 ${shot.index} 个镜头缺少画面描述`;
-      if (!(shot.duration >= 2 && shot.duration <= 15)) return `第 ${shot.index} 个镜头时长必须是 2–15 秒`;
+      if (!(shot.duration >= 2 && shot.duration <= maxShotSeconds)) {
+        return `第 ${shot.index} 个镜头时长必须是 2–${maxShotSeconds} 秒`;
+      }
       if (project.characters?.length && !(shot.characterIds ?? []).length && !(shot.subjectKeys ?? []).length) {
         return `第 ${shot.index} 个镜头没有绑定角色或场景`;
       }

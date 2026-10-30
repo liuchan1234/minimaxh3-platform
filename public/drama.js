@@ -19,6 +19,11 @@ const MANUAL_STAGES = [
   { key: 'done', label: '⑥ 合成成片' }
 ];
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
+// Fallbacks only: the real lists come from /api/config so server and UI agree.
+const FRAMINGS = ['大特写', '特写', '近景', '中近景', '中景', '全景', '远景'];
+const ANGLES = ['平视', '俯拍', '仰拍', '过肩', '侧面', '背面'];
+const MOVEMENTS = ['固定', '推近', '拉远', '左摇', '右摇', '上移', '下移', '跟拍', '手持', '环绕'];
+const TRANSITION_LABEL = { cut: '切（新镜头）', continuous: '连续（同一镜）' };
 const VIEW_LABEL = {
   head_front: '头正',
   head_three_quarter: '头侧',
@@ -1303,7 +1308,8 @@ async function copyText(text, message = '已复制') {
 function allPromptsText(project) {
   const parts = [`# ${project.title}`, ''];
   for (const shot of project.shots) {
-    parts.push(`## 镜头 ${shot.index} · ${shot.duration} 秒${shot.framing ? ` · ${shot.framing}` : ''}${shot.angle ? ` · ${shot.angle}` : ''}`);
+    const look = [shot.framing, shot.angle, shot.movement].filter(Boolean).map((item) => ` · ${item}`).join('');
+    parts.push(`## 镜头 ${shot.index} · ${shot.duration} 秒${look}`);
     parts.push(shot.promptFinal || '（还没有生成提示词）');
     parts.push('');
   }
@@ -1388,8 +1394,38 @@ function shotVideoDropzone(project, shot, readOnly) {
   `;
 }
 
+/** Select options for a controlled vocabulary, keeping any legacy free text. */
+function enumOptions(values, current, emptyLabel) {
+  const value = String(current ?? '').trim();
+  const list = Array.isArray(values) ? values : [];
+  const parts = [`<option value=""${value ? '' : ' selected'}>${emptyLabel}</option>`];
+  for (const option of list) {
+    parts.push(
+      `<option value="${escapeHtml(option)}"${option === value ? ' selected' : ''}>${escapeHtml(option)}</option>`
+    );
+  }
+  if (value && !list.includes(value)) {
+    parts.push(`<option value="${escapeHtml(value)}" selected>${escapeHtml(value)}（非标准）</option>`);
+  }
+  return parts.join('');
+}
+
+function transitionOptions(current) {
+  const value = String(current ?? '').trim();
+  const parts = [`<option value=""${value ? '' : ' selected'}>（自动判断）</option>`];
+  for (const key of ['cut', 'continuous']) {
+    parts.push(`<option value="${key}"${value === key ? ' selected' : ''}>${TRANSITION_LABEL[key]}</option>`);
+  }
+  if (value && !TRANSITION_LABEL[value]) {
+    parts.push(`<option value="${escapeHtml(value)}" selected>${escapeHtml(value)}（非标准）</option>`);
+  }
+  return parts.join('');
+}
+
 function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
   if (stage === 'storyboard') {
+    const dramaConfig = state.config?.drama ?? {};
+    const maxShotSeconds = dramaConfig.maxShotSeconds ?? 12;
     const preview = shot.status === 'done' && shot.streamUrl
       ? `<video controls preload="none" src="${escapeHtml(shot.streamUrl)}"></video>`
       : '';
@@ -1402,9 +1438,12 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
         <textarea rows="3" data-field="prompt"${ro}>${escapeHtml(shot.prompt)}</textarea>
       </label>
       <div class="shot-grid">
-        <label class="field"><span>时长（2–15 秒）</span><input type="number" min="2" max="15" step="1" value="${shot.duration}" data-field="duration"${ro}></label>
-        <label class="field"><span>景别</span><input type="text" maxlength="40" value="${escapeHtml(shot.framing ?? '')}" data-field="framing"${ro}></label>
-        <label class="field"><span>机位</span><input type="text" maxlength="40" value="${escapeHtml(shot.angle ?? '')}" data-field="angle"${ro}></label>
+        <label class="field"><span>时长（2–${maxShotSeconds} 秒）</span><input type="number" min="2" max="${maxShotSeconds}" step="1" value="${shot.duration}" data-field="duration"${ro}></label>
+        <label class="field"><span>景别</span><select data-field="framing"${ro}>${enumOptions(dramaConfig.framings ?? FRAMINGS, shot.framing, '（未指定）')}</select></label>
+        <label class="field"><span>机位</span><select data-field="angle"${ro}>${enumOptions(dramaConfig.angles ?? ANGLES, shot.angle, '（未指定）')}</select></label>
+        <label class="field"><span>运镜</span><select data-field="movement"${ro}>${enumOptions(dramaConfig.movements ?? MOVEMENTS, shot.movement, '（未指定）')}</select></label>
+        <label class="field"><span>接上一镜</span><select data-field="transition"${ro}>${transitionOptions(shot.transition)}</select></label>
+        <label class="field"><span>表演情绪</span><input type="text" maxlength="40" value="${escapeHtml(shot.mood ?? '')}" data-field="mood"${ro}></label>
         <label class="field"><span>说话人</span><select data-field="speakerId"${ro}><option value="">（无台词）</option>${shotSpeakerOptions(project, shot)}</select></label>
         <label class="field"><span>台词</span><input type="text" maxlength="1000" value="${escapeHtml(shot.dialogue)}" data-field="dialogue"${ro}></label>
         <label class="field"><span>环境声</span><input type="text" maxlength="1000" value="${escapeHtml(shot.sound)}" data-field="sound"${ro}></label>
@@ -1479,7 +1518,7 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
           <span class="shot-index">#${shot.index}</span>
           <span class="pill ${escapeHtml(shot.status)}">${escapeHtml(statusLabel(shot.status))}</span>
           <span class="shot-excerpt">${escapeHtml(shotExcerpt(shot))}</span>
-          <span class="muted tiny">${shot.duration} 秒${shot.framing ? ` · ${escapeHtml(shot.framing)}` : ''}</span>
+          <span class="muted tiny">${shot.duration} 秒${[shot.framing, shot.angle, shot.movement].filter(Boolean).map((item) => ` · ${escapeHtml(item)}`).join('')}</span>
           ${badges}
           ${externalCheck}
         </div>
@@ -1514,6 +1553,9 @@ function collectShots() {
     speakerId: shot.speakerId ?? null,
     framing: shot.framing ?? '',
     angle: shot.angle ?? '',
+    movement: shot.movement ?? '',
+    transition: shot.transition ?? '',
+    mood: shot.mood ?? '',
     dialogue: shot.dialogue,
     sound: shot.sound,
     seed: Number(shot.seed),
@@ -2330,6 +2372,9 @@ function addShot() {
     seed: Math.floor(Math.random() * 2 ** 48),
     framing: '',
     angle: '',
+    movement: '',
+    transition: '',
+    mood: '',
     speakerId: null,
     characterIds: [...(inherit?.characterIds ?? [])],
     subjectKeys: [...(inherit?.subjectKeys ?? [])],

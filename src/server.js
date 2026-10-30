@@ -22,7 +22,14 @@ import { CharacterLibrary, SCENE_VIEWS, SIX_VIEWS } from './lib/characters.js';
 import { Comfy, comfyUrlFor } from './lib/comfy.js';
 import { DramaRunner } from './lib/drama-runner.js';
 import { DramaManager, MANUAL_START_ERROR, STAGES } from './lib/drama.js';
-import { normalizeStoryboard, parseStoryboard } from './lib/drama-schema.js';
+import {
+  ANGLES,
+  FRAMINGS,
+  MOVEMENTS,
+  TRANSITIONS,
+  normalizeStoryboard,
+  parseStoryboard
+} from './lib/drama-schema.js';
 import { DramaArchive } from './lib/drama-archive.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGen } from './lib/image-gen.js';
@@ -69,6 +76,8 @@ const config = {
   drama: {
     maxShots: Number(env.DRAMA_MAX_SHOTS ?? 10),
     maxProjectSeconds: Number(env.DRAMA_MAX_PROJECT_SECONDS ?? 60),
+    // The H3 node tops out around 12s per clip; raise only if the node allows it.
+    maxShotSeconds: Number(env.DRAMA_MAX_SHOT_SECONDS ?? 12),
     maxCharacters: Number(env.DRAMA_MAX_CHARACTERS ?? 12),
     shotMaxRuntimeMs: Number(env.DRAMA_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000),
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
@@ -418,6 +427,11 @@ app.get('/api/config', requireAuth, (req, res) => {
       ffmpeg: ffmpegAvailable,
       maxShots: config.drama.maxShots,
       maxProjectSeconds: config.drama.maxProjectSeconds,
+      maxShotSeconds: config.drama.maxShotSeconds,
+      framings: FRAMINGS,
+      angles: ANGLES,
+      movements: MOVEMENTS,
+      transitions: TRANSITIONS,
       maxCharacters: config.drama.maxCharacters,
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
@@ -1061,6 +1075,7 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0, st
     story,
     maxShots: config.drama.maxShots,
     maxProjectSeconds: config.drama.maxProjectSeconds,
+    maxShotSeconds: config.drama.maxShotSeconds,
     targetSeconds: target
   };
   const messages = buildStoryboardMessages({
@@ -1068,6 +1083,7 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0, st
     characters: snapshot,
     maxShots: options.maxShots,
     maxSeconds: options.maxProjectSeconds,
+    maxShotSeconds: options.maxShotSeconds,
     targetSeconds: target,
     aspectRatio: params?.aspect_ratio ?? '',
     style
@@ -1139,6 +1155,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
         story,
         maxShots: config.drama.maxShots,
         maxProjectSeconds: config.drama.maxProjectSeconds,
+        maxShotSeconds: config.drama.maxShotSeconds,
         targetSeconds
       });
     } else {

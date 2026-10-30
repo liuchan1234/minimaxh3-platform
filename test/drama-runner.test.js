@@ -256,6 +256,43 @@ test('同场景换景别：auto 模式改用参考视频而不是末帧', async 
   await cleanup();
 });
 
+test('分镜写明 continuous 时即使换了景别也用末帧开画', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'auto' } });
+  const board = storyboard(2);
+  board.shots = board.shots.map((item, index) => ({
+    ...item,
+    subjectKeys: ['scene:客厅-夜'],
+    framing: index === 0 ? '全景' : '特写',
+    transition: index === 0 ? 'cut' : 'continuous'
+  }));
+  board.assetPlan = { subjects: [{ key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(calls.generates[1].video, null);
+  assert.match(calls.generates[1].prompt, /last frame of the previous shot/);
+  await cleanup();
+});
+
+test('分镜写明 cut 时即使景别相同也走参考视频', async () => {
+  const { drama, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'auto' } });
+  const board = storyboard(2);
+  board.shots = board.shots.map((item) => ({
+    ...item,
+    subjectKeys: ['scene:客厅-夜'],
+    framing: '全景',
+    angle: '平视',
+    transition: 'cut'
+  }));
+  board.assetPlan = { subjects: [{ key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }] };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.match(calls.generates[1].video, /_prev\.mp4$/);
+  assert.doesNotMatch(calls.generates[1].prompt, /last frame of the previous shot/);
+  await cleanup();
+});
+
 test('chainMode=off 时相邻镜头互不参考', async () => {
   const { drama, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'off' } });
   const board = storyboard(2);
