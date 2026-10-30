@@ -56,6 +56,18 @@
         <svg id="gpu-spark" class="gpu-spark" viewBox="0 0 300 46" preserveAspectRatio="none" aria-label="显存占用趋势"></svg>
         <p class="muted tiny gpu-foot"><span id="gpu-name"></span><span id="gpu-hint"></span></p>
       </div>
+      <div id="image-pod" class="gpu-section hidden">
+        <div class="gpu-popover-head">
+          <b>生图 GPU</b>
+          <span id="image-pod-cost" class="muted tiny"></span>
+          <button id="image-pod-start" class="btn ghost sm" type="button">启动</button>
+          <button id="image-pod-stop" class="btn ghost sm" type="button">停止</button>
+        </div>
+        <p class="muted tiny gpu-foot">
+          <span id="image-pod-status">状态未知</span>
+          <span id="image-pod-hint"></span>
+        </p>
+      </div>
     </section>
   </header>
 

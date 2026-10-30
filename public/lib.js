@@ -23,7 +23,13 @@ export async function api(path, options = {}) {
     throw new Error('登录已过期，请重新输入密码');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  if (!res.ok) {
+    const error = new Error(data.error || `请求失败 (${res.status})`);
+    // Callers sometimes need to branch on the status (e.g. 409 needs a retry).
+    error.status = res.status;
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 

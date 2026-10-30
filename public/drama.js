@@ -66,9 +66,7 @@ const state = {
   pickError: '',
   // Qwen asset-image tasks for the open project (server-side queue mirror).
   imageTasks: [],
-  imageSig: '',
-  imagePod: null,
-  imagePodAt: 0
+  imageSig: ''
 };
 
 const newId = () => (globalThis.crypto?.randomUUID
@@ -241,11 +239,6 @@ export async function refreshDrama() {
     if (state.config?.drama?.imageGen) {
       const tasks = await api(`/api/drama/projects/${state.currentId}/asset-images`).catch(() => null);
       if (tasks) setImageTasks(tasks.tasks ?? []);
-      // The image pod costs money while it runs, so its state belongs on the
-      // asset screen; 30s is enough for a pod that takes minutes to boot.
-      if (state.current && viewedStage(state.current) === 'assets') {
-        await refreshImagePod();
-      }
     }
 
     // Never replace inputs under the user's cursor.
@@ -728,50 +721,6 @@ async function startAssetImages(subjectKeys = null) {
   }
 }
 
-async function refreshImagePod({ force = false } = {}) {
-  if (!state.config?.drama?.imageGen) return;
-  if (!force && Date.now() - state.imagePodAt < 30_000) return;
-  const before = state.imagePod?.status ?? null;
-  try {
-    state.imagePod = await api('/api/image/pod');
-  } catch {
-    state.imagePod = { status: 'unreachable' };
-  }
-  state.imagePodAt = Date.now();
-  if (before === state.imagePod.status) return;
-  if (!state.current || viewedStage(state.current) !== 'assets') return;
-  if (state.dirty || state.editing || state.busy.size) return;
-  state.panelSig = '';
-  renderStage(state.current, { force: true });
-}
-
-function imagePodLabel() {
-  const pod = state.imagePod;
-  if (!pod) return '状态未知';
-  if (pod.status === 'running') {
-    const price = Number(pod.hourlyUsd) > 0 ? ` · $${Number(pod.hourlyUsd).toFixed(2)}/小时` : '';
-    return `运行中${price}`;
-  }
-  if (pod.status === 'starting') return '启动中';
-  if (pod.status === 'stopped' || pod.status === 'absent' || pod.status === 'deleted') return '已停止';
-  if (pod.status === 'unreachable') return '连不上';
-  return '未配置';
-}
-
-async function controlImagePod(verb) {
-  const pending = state.imageTasks.filter((task) => ['queued', 'running'].includes(task.status)).length;
-  if (verb === 'stop' && pending && !confirm(`还有 ${pending} 张图没生成完，停止 GPU 会中断它们，继续？`)) return;
-  try {
-    await api(`/api/image/pod/${verb}`, { method: 'POST' });
-    toast(verb === 'start' ? '正在启动生图 GPU，第一次要等模型和 ComfyUI 起来' : '已释放生图 GPU');
-  } catch (err) {
-    showError(err.message);
-  }
-  await refreshImagePod({ force: true });
-  state.panelSig = '';
-  if (state.current) renderStage(state.current, { force: true });
-}
-
 async function reloadDetail() {
   if (!state.currentId) return;
   const project = await api(`/api/drama/projects/${state.currentId}`);
@@ -925,16 +874,13 @@ function renderAssetsStage(project, readOnly) {
     ? `还有 ${missing.length} 个资产缺图。补图后才能在镜头里绑定并生成提示词。`
     : '资产图片齐了。确认后进入逐镜提示词阶段。';
   const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
-  const podRunning = ['running', 'starting'].includes(state.imagePod?.status);
-  const podControl = canGen
-    ? `<span class="muted tiny">生图 GPU：${escapeHtml(imagePodLabel())}</span>
-       <button class="btn ghost sm" type="button" data-action="${podRunning ? 'image-pod-stop' : 'image-pod-start'}">${podRunning ? '停止' : '启动'}</button>`
-    : '';
   const extra = [
     canGen && missing.length
       ? `<button class="btn ghost sm" type="button" data-action="gen-assets-missing">AI 补齐 ${missing.length} 项缺图</button>`
       : '',
-    podControl
+    canGen
+      ? '<span class="muted tiny">生图 GPU 在右上角 GPU 状态里启停；第一次生图会自动启动</span>'
+      : ''
   ].join('');
   showPanel('detail-assets', stageHeading('资产', hint, extra) + assetPlanBlock(project, { readOnly }));
 }
@@ -2122,8 +2068,6 @@ function bind() {
     if (action === 'reanalyze') return reanalyzeProject();
     if (action === 'gen-asset') return startAssetImages([button.dataset.key]);
     if (action === 'gen-assets-missing') return startAssetImages(null);
-    if (action === 'image-pod-start') return controlImagePod('start');
-    if (action === 'image-pod-stop') return controlImagePod('stop');
     if (action === 'stage') return confirmStage(button.dataset.stage, button.dataset.force === '1');
     if (action === 'gen-prompts') return generatePrompts();
     if (action === 'start') return startProject();

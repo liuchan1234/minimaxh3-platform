@@ -63,6 +63,8 @@ const state = {
   settingsOpen: new Set(),
   view: 'single',
   pod: null,
+  imagePod: null,
+  imagePodAt: 0,
   gpu: null,
   gpuSamples: [],
   gpuBusy: false
@@ -171,6 +173,8 @@ function setGpuOpen(open) {
   if (!open) return;
   renderGpu();
   loadGpuStats();
+  renderImagePod();
+  refreshImagePod();
 }
 
 $('gpu-pill').addEventListener('click', (event) => {
@@ -187,6 +191,7 @@ async function showApp() {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
   await Promise.all([loadConfig(), loadOptions()]);
+  renderImagePod();
   await refresh();
   if (state.config.r2) await loadLibrary();
   await initDrama();
@@ -306,6 +311,108 @@ $('pod-stop').addEventListener('click', async () => {
     toast(err.message, { type: 'error' });
   }
   await refresh();
+});
+
+// -------------------------------------------------------------- image pod
+
+// The image GPU has its own costs and its own lifecycle, so it lives in the
+// same popover as the video GPU instead of being scattered across the drama
+// workspace. Hidden entirely unless image generation is configured.
+function renderImagePod() {
+  const section = $('image-pod');
+  if (!section) return;
+  const enabled = Boolean(state.config?.drama?.imageGen);
+  section.classList.toggle('hidden', !enabled);
+  if (!enabled) return;
+
+  const pod = state.imagePod;
+  const status = $('image-pod-status');
+  const cost = $('image-pod-cost');
+  const hint = $('image-pod-hint');
+  const start = $('image-pod-start');
+  const stop = $('image-pod-stop');
+
+  const running = pod?.status === 'running';
+  const starting = pod?.status === 'starting';
+  start.classList.toggle('hidden', pod?.mode !== 'managed');
+  stop.classList.toggle('hidden', pod?.mode !== 'managed');
+  // Re-sync every render: a failed start/stop must not leave buttons stuck.
+  start.disabled = running || starting;
+  stop.disabled = !running && !starting;
+
+  cost.textContent = '';
+  hint.textContent = '';
+  if (!pod) {
+    status.textContent = '状态未知';
+  } else if (pod.status === 'running') {
+    status.textContent = '运行中';
+    if (pod.startedAt) {
+      cost.textContent = `已运行 ${Number(pod.runningHours).toFixed(2)} 小时 · 约 $${Number(pod.estimatedUsd).toFixed(2)}`;
+    }
+    if (Number(pod.idleStopMinutes) > 0) hint.textContent = `空闲 ${pod.idleStopMinutes} 分钟自动停机`;
+  } else if (pod.status === 'starting') {
+    status.textContent = '启动中';
+    cost.textContent = '冷启动约 11 分钟';
+  } else if (['stopped', 'absent', 'deleted'].includes(pod.status)) {
+    status.textContent = '已停止';
+    cost.textContent = '不计费';
+    hint.textContent = '第一次生图会自动启动';
+  } else if (pod.status === 'unreachable') {
+    status.textContent = '连不上';
+  } else {
+    status.textContent = '未配置';
+  }
+}
+
+async function refreshImagePod({ force = false } = {}) {
+  if (!state.config?.drama?.imageGen) {
+    renderImagePod();
+    return;
+  }
+  // A pod takes minutes to boot; 30s is plenty and avoids hammering RunPod.
+  if (!force && Date.now() - state.imagePodAt < 30_000) return;
+  try {
+    state.imagePod = await api('/api/image/pod');
+  } catch {
+    state.imagePod = { status: 'unreachable' };
+  }
+  state.imagePodAt = Date.now();
+  renderImagePod();
+}
+
+$('image-pod-start').addEventListener('click', async () => {
+  if (!confirm('启动生图 GPU 会现租一台 4090（约 $0.89/小时，冷启动约 11 分钟），确认启动？')) return;
+  $('image-pod-start').disabled = true;
+  try {
+    await api('/api/image/pod/start', { method: 'POST' });
+    toast('生图 GPU 启动中，冷启动约 11 分钟', { type: 'success' });
+  } catch (err) {
+    toast(err.message, { type: 'error' });
+  }
+  await refreshImagePod({ force: true });
+});
+
+$('image-pod-stop').addEventListener('click', async () => {
+  if (!confirm('停止会删除这台生图 pod，正在排队或正在生成的图会中断。确认停止？')) return;
+  $('image-pod-stop').disabled = true;
+  const stop = (force) => api('/api/image/pod/stop', { method: 'POST', ...(force ? { body: { force: true } } : {}) });
+  try {
+    await stop(false);
+    toast('生图 GPU 已停止，不再计费', { type: 'success' });
+  } catch (err) {
+    // 409 means images are still queued; the confirmation above already covered it.
+    if (err.status !== 409) {
+      toast(err.message, { type: 'error' });
+    } else {
+      try {
+        await stop(true);
+        toast('生图 GPU 已停止，未生成的图已中断', { type: 'success' });
+      } catch (retryErr) {
+        toast(retryErr.message, { type: 'error' });
+      }
+    }
+  }
+  await refreshImagePod({ force: true });
 });
 
 // ------------------------------------------------------------------ gpu
@@ -446,10 +553,12 @@ async function loadConfig() {
     state.config = {
       r2: Boolean(cfg.r2),
       resultFolder: typeof cfg.resultFolder === 'string' ? cfg.resultFolder : '',
-      maxUploadMb: cfg.maxUploadMb ?? 100
+      maxUploadMb: cfg.maxUploadMb ?? 100,
+      // The GPU popover shows the image pod only when image generation exists.
+      drama: cfg.drama ?? null
     };
   } catch {
-    state.config = { r2: false, resultFolder: '', maxUploadMb: 100 };
+    state.config = { r2: false, resultFolder: '', maxUploadMb: 100, drama: null };
   }
   $('open-library').classList.toggle('hidden', !state.config.r2);
   $('settings').classList.toggle('hidden', !state.config.r2);
@@ -1115,6 +1224,8 @@ async function refresh() {
     renderPod(pod);
     // Fire and forget: a slow /system_stats must not hold up the job list.
     loadGpuStats();
+    // Only while the popover is open; it costs a RunPod API call each time.
+    if (!$('gpu-card').classList.contains('hidden')) refreshImagePod();
     const list = jobsData.jobs ?? [];
     // Drama jobs get their own progress UI; keep them out of the single-shot list.
     renderJobs(list.filter((job) => job.kind !== 'drama'));

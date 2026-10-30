@@ -332,6 +332,17 @@ textarea { resize: vertical; line-height: 1.6; font-family: var(--mono); font-si
 #gpu-hint:empty { display: none; }
 #gpu-data.hidden { display: none; }
 
+/* Second GPU: image generation has its own pod and its own bill. */
+.gpu-section {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line-soft);
+}
+.gpu-section .gpu-popover-head { margin-bottom: var(--sp-2); }
+#image-pod-status { color: var(--text); }
+#image-pod-hint:empty { display: none; }
+#image-pod-cost:empty { display: none; }
+
 /* ---------------------------------------------------------------- layout */
 
 #view-single, #view-drama {

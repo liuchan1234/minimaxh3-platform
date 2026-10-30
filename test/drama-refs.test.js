@@ -6,6 +6,7 @@ import {
   composeShotPrompt,
   resolveShotReferences,
   sceneKeys,
+  sheetViewForShot,
   shotSubjects
 } from '../src/lib/drama-refs.js';
 
@@ -158,6 +159,52 @@ test('场景作为独立资产参与编号', () => {
   const prompt = composeShotPrompt(withScene, sceneShot, refs);
   assert.match(prompt, /<Subject 2> is the scene 急诊走廊 from <Picture 2>/);
   assert.match(prompt, /wide establishing/);
+});
+
+test('按景别为六视图角色板挑单视图', () => {
+  assert.equal(sheetViewForShot({ framing: '特写' }), 'head_front');
+  assert.equal(sheetViewForShot({ framing: '中近景' }), 'head_three_quarter');
+  assert.equal(sheetViewForShot({ framing: '近景' }), 'head_three_quarter');
+  assert.equal(sheetViewForShot({ framing: '中景' }), 'body_three_quarter');
+  assert.equal(sheetViewForShot({ framing: '全景' }), 'body_front');
+  assert.equal(sheetViewForShot({ framing: 'medium close-up' }), 'head_three_quarter');
+  assert.equal(sheetViewForShot({ framing: '' }), null);
+  assert.equal(sheetViewForShot({ framing: '跟拍' }), null);
+});
+
+test('裁切开启时角色板只引用对应单元格，并在提示词里说明', () => {
+  const sheet = character('d', '医生', 1, {
+    sheetLayout: '2x3',
+    sheetViews: ['head_front', 'head_three_quarter', 'head_back', 'body_front', 'body_three_quarter', 'body_back']
+  });
+  const sheetProject = { ...project, characters: [sheet] };
+  const framed = shot({ characterIds: ['d'], framing: '近景' });
+
+  const cropped = resolveShotReferences(sheetProject, framed, { cropSheet: true });
+  assert.equal(cropped.subjects[0].cropView, 'head_three_quarter');
+  assert.equal(cropped.subjects[0].cropCell, 1);
+  assert.equal(cropped.images[0].cropCell, 1);
+  const prompt = composeShotPrompt(sheetProject, framed, cropped);
+  assert.match(prompt, /cropped from a 2x3 six-view character sheet/);
+  assert.match(prompt, /head three-quarter view/);
+
+  // Crop off (or no framing) keeps the whole sheet.
+  const whole = resolveShotReferences(sheetProject, framed);
+  assert.equal(whole.subjects[0].cropView, null);
+  assert.match(composeShotPrompt(sheetProject, framed, whole), /one 2x3 six-view character sheet/);
+
+  const noFraming = resolveShotReferences(sheetProject, shot({ characterIds: ['d'] }), { cropSheet: true });
+  assert.equal(noFraming.subjects[0].cropView, null);
+});
+
+test('非角色板图片不会被裁切', () => {
+  const single = character('e', '路人', 1);
+  const singleProject = { ...project, characters: [single] };
+  const refs = resolveShotReferences(singleProject, shot({ characterIds: ['e'], framing: '特写' }), {
+    cropSheet: true
+  });
+  assert.equal(refs.subjects[0].cropView, null);
+  assert.equal(refs.images[0].cropCell, null);
 });
 
 test('continuity 打开时在画面描述后追加承接参考视频的说明', () => {

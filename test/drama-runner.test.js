@@ -77,18 +77,27 @@ async function setup({ generateClip, assemble } = {}) {
   };
 
   const ffmpeg = {
+    bin: 'ffmpeg',
     isAvailable: async () => true,
     probe: async () => ({ duration: 4, width: 720, height: 1280, hasAudio: true, fps: 24 }),
     assemble: async ({ clips, outPath }) => {
       if (assemble) return assemble({ clips, outPath });
       await fsp.writeFile(outPath, Buffer.concat([Buffer.from('ftyp'), Buffer.alloc(16)]));
       return { duration: clips.length * 4, width: 720, height: 1280, hasAudio: true };
+    },
+    // Cropping is the only raw ffmpeg call the runner makes: copy the input to
+    // the requested output so the upload path and name can be asserted.
+    run: async (bin, args) => {
+      const input = args[args.indexOf('-i') + 1];
+      await fsp.mkdir(path.dirname(args.at(-1)), { recursive: true });
+      await fsp.copyFile(input, args.at(-1));
+      return { stdout: '', stderr: '' };
     }
   };
 
   const runner = new DramaRunner({ drama, characters, ffmpeg, config });
   return {
-    dir, store, characters, drama, runner, calls, jobManager,
+    dir, store, characters, drama, runner, calls, jobManager, ffmpeg,
     cleanup: () => fsp.rm(dir, { recursive: true, force: true })
   };
 }
@@ -146,6 +155,33 @@ test('角色定妆图只上传一次并作为参考图传入', async () => {
   assert.equal(calls.generates.length, 2);
   assert.equal(calls.generates[0].images.length, 1);
   assert.equal(calls.generates[1].images.length, 1);
+  await cleanup();
+});
+
+test('六视图角色板按景别裁成单视图再上传', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const sheetViews = ['head_front', 'head_three_quarter', 'head_back', 'body_front', 'body_three_quarter', 'body_back'];
+  const character = await characters.create({
+    name: '医生',
+    description: '白大褂',
+    sheetLayout: '2x3',
+    sheetViews
+  });
+  const temp = path.join(characters.store.path('characters', '.tmp'), 'sheet.png');
+  await fsp.writeFile(temp, PNG);
+  await characters.addImageFromPath(character.id, temp, 'sheet.png', { view: 'sheet' });
+
+  const board = storyboard(1);
+  board.shots[0].characterIds = [character.id];
+  board.shots[0].framing = '特写';
+  const project = await drama.create({ story: '故事', characterIds: [character.id], storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(calls.uploads.length, 1);
+  assert.match(calls.uploads[0].name, /-head_front\.png$/);
+  assert.match(calls.uploads[0].entry.filePath, /[\\/]crops[\\/].+-head_front\.png$/);
+  assert.match(calls.generates[0].prompt, /cropped from a 2x3 six-view character sheet/);
+  assert.equal(project.status, 'done');
   await cleanup();
 });
 

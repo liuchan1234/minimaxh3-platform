@@ -20,6 +20,30 @@ export function characterUploadName(projectId, subjectId, image) {
   return `drama_${project}_${subject}_${imageId}${ext}`;
 }
 
+/** Cell order of the platform's 2-column x 3-row character sheet. */
+export const SHEET_VIEW_ORDER = [
+  'head_front',
+  'head_three_quarter',
+  'head_back',
+  'body_front',
+  'body_three_quarter',
+  'body_back'
+];
+
+/**
+ * Which sheet cell a shot's framing needs. Only the framing text is used, and
+ * an unrecognised value means "pass the whole sheet" rather than guessing.
+ */
+export function sheetViewForShot(shot) {
+  const text = `${shot?.framing ?? ''} ${shot?.angle ?? ''}`.toLowerCase();
+  if (/中近|medium close|mcu/.test(text)) return 'head_three_quarter';
+  if (/大特写|特写|close[- ]?up|\bcu\b/.test(text)) return 'head_front';
+  if (/近景/.test(text)) return 'head_three_quarter';
+  if (/中景|半身|medium|waist/.test(text)) return 'body_three_quarter';
+  if (/全景|远景|全身|wide|full|long shot/.test(text)) return 'body_front';
+  return null;
+}
+
 const normalizeKind = (value) => (['character', 'scene', 'prop'].includes(value) ? value : 'character');
 const keyOf = (kind, name) => `${normalizeKind(kind)}:${String(name ?? '').trim().toLowerCase()}`;
 
@@ -86,7 +110,10 @@ export function shotSubjects(project, shot) {
 export function resolveShotReferences(project, shot, options = {}) {
   const perSubject = Math.max(1, Number(options.perCharacter ?? options.perSubject) || 2);
   const maxImages = Math.max(1, Number(options.maxImages) || 9);
+  // Cropping sends one clean cell instead of the whole sheet; off unless asked.
+  const cropSheet = Boolean(options.cropSheet);
   const warnings = [];
+  const wantedView = cropSheet ? sheetViewForShot(shot) : null;
 
   let subjects = shotSubjects(project, shot);
   if (!subjects.length) {
@@ -139,6 +166,11 @@ export function resolveShotReferences(project, shot, options = {}) {
     const count = counts[index];
     if (!count) continue;
     const start = cursor + 1;
+    // A sheet is one picture, so "one picture for this subject" means we can
+    // cut the needed cell out of it instead of handing over all six views.
+    const views = subject.sheetViews?.length ? subject.sheetViews : SHEET_VIEW_ORDER;
+    const cell = subject.sheet && count === 1 && wantedView ? views.indexOf(wantedView) : -1;
+    const cropView = cell >= 0 ? wantedView : null;
     for (const image of subject.images.slice(0, count)) {
       images[cursor] = {
         characterId: subject.libraryId,
@@ -148,7 +180,9 @@ export function resolveShotReferences(project, shot, options = {}) {
         id: image.id,
         storedName: image.storedName,
         ext: image.ext,
-        view: image.view ?? ''
+        view: image.view ?? '',
+        cropView,
+        cropCell: cropView ? cell : null
       };
       cursor += 1;
     }
@@ -163,6 +197,8 @@ export function resolveShotReferences(project, shot, options = {}) {
       sheetLayout: subject.sheetLayout,
       sheetViews: subject.sheetViews,
       requiredViews: subject.requiredViews,
+      cropView,
+      cropCell: cropView ? cell : null,
       pictureStart: start,
       pictureEnd: cursor
     });
@@ -228,6 +264,10 @@ function subjectSentence(subject, label) {
   }
   if (subject.kind === 'prop') {
     return `<Subject ${label.slice(1)}> is the prop ${subject.name} from ${range}, a clean prop reference. Keep its shape, color, material, wear and markings identical.${description}`;
+  }
+  if (subject.sheet && subject.cropView && subject.pictureStart === subject.pictureEnd) {
+    const view = VIEW_LABEL[subject.cropView] ?? subject.cropView;
+    return `<Subject ${label.slice(1)}> is ${subject.name} from ${range}, one ${view} view cropped from a 2x3 six-view character sheet. This is the only character reference for this shot; keep the same face, hairstyle, body shape and costume as the sheet.${description}`;
   }
   if (subject.sheet && subject.pictureStart === subject.pictureEnd) {
     const views = viewList(subject.sheetViews) || 'head front / head three-quarter / head back / body front / body three-quarter / body back';

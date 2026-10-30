@@ -69,7 +69,9 @@ const config = {
     concatMode: env.DRAMA_FFMPEG_CONCAT_MODE ?? 'auto',
     // Feed the previous shot's clip back as ref_video_0 when both shots are in
     // the same scene, so poses, light and blocking carry over the cut.
-    chainShotRefs: (env.DRAMA_CHAIN_SHOT_REFS ?? '1') !== '0'
+    chainShotRefs: (env.DRAMA_CHAIN_SHOT_REFS ?? '1') !== '0',
+    // Crop the six-view sheet down to the view a shot's framing needs.
+    cropSheet: (env.DRAMA_CROP_SHEET ?? '1') !== '0'
   },
   deepseek: {
     apiKey: env.DEEPSEEK_API_KEY ?? '',
@@ -798,6 +800,15 @@ app.post('/api/image/pod/start', requireAuth, async (req, res) => {
 app.post('/api/image/pod/stop', requireAuth, async (req, res) => {
   if (config.image.comfyUrlOverride) return res.status(400).json({ error: '外部模式不支持停止 pod' });
   if (!imageRunpod) return res.status(400).json({ error: '未配置 RUNPOD_API_KEY' });
+  // A queued or running image dies with the pod. The UI confirms and retries
+  // with force; this guard also covers scripted callers.
+  const pending = assetImages.tasks.filter((task) => ['queued', 'running'].includes(task.status)).length;
+  if (pending && req.body?.force !== true) {
+    return res.status(409).json({
+      error: `还有 ${pending} 张图没生成完，停止会中断它们`,
+      pending
+    });
+  }
   try {
     const podId = await imageGen.currentPodId();
     if (!podId) return res.status(400).json({ error: '还没有生图 pod' });

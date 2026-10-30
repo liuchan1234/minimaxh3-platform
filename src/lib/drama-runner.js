@@ -177,7 +177,10 @@ export class DramaRunner {
   async runShot(job, jobManager, comfy, project, shot, uploadCache, deadline) {
     const refs = resolveShotReferences(project, shot, {
       perCharacter: this.dramaConfig.characterImagesPerShot ?? 2,
-      maxImages: 9
+      maxImages: 9,
+      // A six-view sheet is one picture; crop the cell this shot needs so the
+      // model is not asked to pick a view out of six on its own.
+      cropSheet: this.dramaConfig.cropSheet !== false
     });
 
     let video = null;
@@ -207,18 +210,27 @@ export class DramaRunner {
 
         const images = [];
         for (const image of refs.images) {
-          let uploaded = uploadCache.get(image.id);
+          // One sheet can be cropped to different views for different shots, so
+          // the cache key and the ComfyUI filename both carry the view.
+          const cacheKey = image.cropView ? `${image.id}:${image.cropView}` : image.id;
+          let uploaded = uploadCache.get(cacheKey);
           if (!uploaded) {
-            const file = this.drama.characterImagePath(image.characterId, image.storedName);
+            let file = this.drama.characterImagePath(image.characterId, image.storedName);
             await fsp.access(file).catch(() => {
               throw new Error(`角色定妆图丢失：${path.basename(file)}`);
             });
-            uploaded = await jobManager.uploadEntry(
-              comfy,
-              { filePath: file },
-              characterUploadName(project.id, image.characterId, image)
-            );
-            uploadCache.set(image.id, uploaded);
+            if (image.cropView) {
+              file = await this.cropSheetCell(image, file).catch((err) => {
+                console.warn(`[drama] 裁切 ${image.cropView} 失败，改用整张角色板：${err.message}`);
+                return this.drama.characterImagePath(image.characterId, image.storedName);
+              });
+            }
+            const baseName = characterUploadName(project.id, image.characterId, image);
+            const name = image.cropView
+              ? baseName.replace(/(\.[^.]+)$/, `-${image.cropView}$1`)
+              : baseName;
+            uploaded = await jobManager.uploadEntry(comfy, { filePath: file }, name);
+            uploadCache.set(cacheKey, uploaded);
           }
           images.push(uploaded);
         }
@@ -288,6 +300,37 @@ export class DramaRunner {
       `第 ${shot.index} 镜生成失败：${lastError?.message ?? '未知错误'}`
     );
     return false;
+  }
+
+  /**
+   * Cut one cell out of a 2x3 character sheet with ffmpeg. Results are cached on
+   * disk by image id + view, because the same view is usually needed many times.
+   * The caller falls back to the full sheet when this throws.
+   */
+  async cropSheetCell(image, source) {
+    const cell = Number(image.cropCell);
+    if (!Number.isInteger(cell) || cell < 0 || cell > 5) return source;
+    const out = this.drama.store.path('drama', 'crops', `${image.id}-${image.cropView}.png`);
+    const cached = await fsp.access(out).then(() => true).catch(() => false);
+    if (cached) return out;
+
+    const col = cell % 2;
+    const row = Math.floor(cell / 2);
+    await fsp.mkdir(path.dirname(out), { recursive: true });
+    const tmp = `${out}.${process.pid}.tmp.png`;
+    try {
+      await this.ffmpeg.run(this.ffmpeg.bin ?? 'ffmpeg', [
+        '-y',
+        '-i', source,
+        '-vf', `crop=iw/2:ih/3:iw*${col}/2:ih*${row}/3`,
+        '-frames:v', '1',
+        tmp
+      ], { timeoutMs: 30_000 });
+      await fsp.rename(tmp, out);
+      return out;
+    } finally {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+    }
   }
 
   async writeClip(project, shot, buffer) {
