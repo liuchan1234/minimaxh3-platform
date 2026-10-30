@@ -38,9 +38,13 @@ function normalizeProjectParams(input = {}) {
 
 const randomSeed = () => Math.floor(Math.random() * 2 ** 48);
 
-/** Picture numbering a stored prompt was built from; used to spot drift. */
+/** Picture/audio numbering a stored prompt was built from; used to spot drift. */
 const assetSig = (list) => (Array.isArray(list) ? list : [])
-  .map((item) => `${item.key}:${item.pictureStart}-${item.pictureEnd}`)
+  .map((item) => [
+    `${item.key}:${item.pictureStart}-${item.pictureEnd}`,
+    (item.audioNumbers ?? []).join('+'),
+    (item.audioIds ?? []).join('+')
+  ].join(':'))
   .join('|');
 
 /** Fields a user can edit; used to decide whether a prompt record is stale. */
@@ -72,6 +76,11 @@ export class DramaManager {
     const data = await this.store.readJson('drama.json', { projects: [] });
     this.projects = Array.isArray(data?.projects) ? data.projects : [];
     await this.reconcile();
+  }
+
+  /** H3 accepts at most three ref_audios; a disabled switch means none. */
+  audioRefLimit() {
+    return this.drama.voiceRefs === false ? 0 : 3;
   }
 
   /** After a restart, never auto-resume: mark projects paused and shots interrupted. */
@@ -187,7 +196,11 @@ export class DramaManager {
 
     const snapshot = this.characters.snapshot([...ids]);
     const signature = (list) => list
-      .map((asset) => `${asset.id}:${asset.kind}:${asset.sheetLayout}:${(asset.images ?? []).map((image) => image.id).join(',')}`)
+      .map((asset) => [
+        `${asset.id}:${asset.kind}:${asset.sheetLayout}`,
+        (asset.images ?? []).map((image) => image.id).join(','),
+        (asset.audios ?? []).map((audio) => audio.id).join(',')
+      ].join(':'))
       .join('|');
     if (signature(snapshot) === signature(project.characters ?? [])) return project;
 
@@ -214,6 +227,11 @@ export class DramaManager {
         originalName: image.originalName ?? '',
         url: `/api/characters/${asset.id}/images/${encodeURIComponent(image.storedName)}`
       }));
+      const audios = (asset?.audios ?? []).map((audio) => ({
+        id: audio.id,
+        originalName: audio.originalName ?? '',
+        url: `/api/characters/${asset.id}/audios/${encodeURIComponent(audio.storedName)}`
+      }));
       return {
         key: subject.key,
         kind: subject.kind,
@@ -231,8 +249,11 @@ export class DramaManager {
         inLibrary: Boolean(asset),
         hasImage: images.length > 0,
         imageCount: images.length,
+        hasAudio: audios.length > 0,
+        audioCount: audios.length,
         missing: (subject.usedInShots ?? []).length > 0 && images.length === 0,
-        images
+        images,
+        audios
       };
     });
 
@@ -253,7 +274,8 @@ export class DramaManager {
     const shots = (project.shots ?? []).map((shot) => {
       const refs = resolveShotReferences(project, shot, {
         perCharacter: this.drama.characterImagesPerShot ?? 2,
-        maxImages: 9
+        maxImages: 9,
+        maxAudios: this.audioRefLimit()
       });
       const references = (refs.subjects ?? []).map((subject) => ({
         key: subject.key,
@@ -655,7 +677,8 @@ export class DramaManager {
     for (const shot of shots) {
       const built = buildShotPrompt(project, shot, {
         perCharacter: this.drama.characterImagesPerShot ?? 2,
-        maxImages: 9
+        maxImages: 9,
+        maxAudios: this.audioRefLimit()
       });
       shot.promptFinal = built.promptFinal;
       shot.promptSource = 'auto';
@@ -926,6 +949,10 @@ export class DramaManager {
   }
 
   characterImagePath(characterId, storedName) {
+    return path.join(this.store.path('characters'), characterId, path.basename(storedName));
+  }
+
+  characterAudioPath(characterId, storedName) {
     return path.join(this.store.path('characters'), characterId, path.basename(storedName));
   }
 

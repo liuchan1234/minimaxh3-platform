@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildShotPrompt,
+  characterAudioUploadName,
   characterUploadName,
   composeShotPrompt,
   resolveShotReferences,
@@ -292,4 +293,113 @@ test('上传文件名带项目/资产/图片短 id', () => {
     { id: 'fedcba98-1111-2222-3333-444444444444', ext: 'png' }
   );
   assert.equal(name, 'drama_12345678_abcdef12_fedcba98.png');
+});
+
+test('音频上传文件名带 a 前缀，不会和图片撞名', () => {
+  const name = characterAudioUploadName(
+    '12345678-aaaa-bbbb-cccc-1234567890ab',
+    {
+      id: 'fedcba98-1111-2222-3333-444444444444',
+      characterId: 'abcdef12-0000-0000-0000-000000000000',
+      ext: '.mp3'
+    }
+  );
+  assert.equal(name, 'drama_12345678_abcdef12_afedcba98.mp3');
+});
+
+const voiced = (id, name, extra = {}) => character(id, name, 2, {
+  audios: [{ id: `${id}-voice`, storedName: `${id}-voice.mp3`, ext: '.mp3', originalName: ' voice.mp3' }],
+  ...extra
+});
+
+const voicedProject = {
+  ...project,
+  characters: [
+    voiced('a', '苏晚'),
+    character('b', '陆沉'),
+    character('c', '路人', 1)
+  ]
+};
+
+test('只有说话人自己的音频被挂载，且编号从 1 开始', () => {
+  const refs = resolveShotReferences(voicedProject, shot());
+  assert.equal(refs.audios.length, 1);
+  assert.equal(refs.audios[0].audioNumber, 1);
+  assert.equal(refs.audios[0].characterId, 'a');
+  assert.equal(refs.audios[0].subjectKey, 'character:苏晚');
+  const su = refs.subjects.find((subject) => subject.name === '苏晚');
+  const lu = refs.subjects.find((subject) => subject.name === '陆沉');
+  assert.deepEqual(su.audioNumbers, [1]);
+  assert.deepEqual(su.audioIds, ['a-voice']);
+  assert.deepEqual(lu.audioNumbers, []);
+});
+
+test('说话人没有音频时不借用别人的声音', () => {
+  const refs = resolveShotReferences(voicedProject, shot({ speakerId: 'b' }));
+  assert.deepEqual(refs.audios, []);
+  assert.deepEqual(refs.subjects.map((subject) => subject.audioNumbers), [[], []]);
+});
+
+test('没有台词的镜头不挂音频', () => {
+  const refs = resolveShotReferences(voicedProject, shot({ dialogue: '' }));
+  assert.deepEqual(refs.audios, []);
+  const prompt = composeShotPrompt(voicedProject, shot({ dialogue: '' }), refs);
+  assert.doesNotMatch(prompt, /<Audio/);
+});
+
+test('speakerId 指向不在场的角色时不挂音频并提示', () => {
+  const refs = resolveShotReferences(voicedProject, shot({ speakerId: 'c' }));
+  assert.deepEqual(refs.audios, []);
+  assert.equal(refs.warnings.some((warning) => warning.includes('说话人不在本镜参考资产里')), true);
+});
+
+test('场景上的音频一律忽略', () => {
+  const scene = {
+    id: 'scene1',
+    name: '急诊走廊',
+    kind: 'scene',
+    images: [{ id: 'sc-1', storedName: 'scene.png', ext: '.png' }],
+    audios: [{ id: 'sc-voice', storedName: 'sc.mp3', ext: '.mp3' }]
+  };
+  const withScene = { ...voicedProject, characters: [voiced('a', '苏晚'), scene] };
+  const sceneShot = shot({
+    characterIds: ['a'],
+    subjectKeys: ['character:苏晚', 'scene:急诊走廊']
+  });
+  const refs = resolveShotReferences(withScene, sceneShot);
+  assert.equal(refs.audios.length, 1);
+  assert.equal(refs.audios[0].characterId, 'a');
+});
+
+test('语音参考关闭（maxAudios=0）时不挂音频', () => {
+  const refs = resolveShotReferences(voicedProject, shot(), { maxAudios: 0 });
+  assert.deepEqual(refs.audios, []);
+  assert.doesNotMatch(composeShotPrompt(voicedProject, shot(), refs), /<Audio/);
+});
+
+test('音频提示词按官方格式注明归属，情绪语速仍由描述控制', () => {
+  const refs = resolveShotReferences(voicedProject, shot());
+  const prompt = composeShotPrompt(voicedProject, shot(), refs);
+  assert.match(prompt, /<Audio 1> is the voice-timbre reference for <Subject 1> \(S1\)\./);
+  assert.match(prompt, /\[reference generation \+ audio reference\]/);
+  assert.match(prompt, /All spoken lines follow their own subject's voice-timbre reference: <Subject 1> \(S1\) follows <Audio 1>\./);
+  assert.match(prompt, /<Audio 1>: reference - retain <Subject 1> \(S1\)'s vocal identity and timbre; adapt emotion, speed and tone through delivery without changing the speaker's voice; source dialogue and background sounds are not copied\./);
+  assert.match(prompt, /<Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>, says: <d>\[Chinese\] 你走吧<\/d>/);
+  assert.match(prompt, /Generate physical sounds independently of the voice-reference recordings; do not copy their dialogue or background audio\./);
+  // No other subject may be described as owning this voice.
+  assert.doesNotMatch(prompt, /<Audio 1>[^\n]*<Subject 2>/);
+});
+
+test('无音频时提示词保持原样，不出现 Audio 段', () => {
+  const refs = resolveShotReferences(project, shot());
+  const prompt = composeShotPrompt(project, shot(), refs);
+  assert.doesNotMatch(prompt, /<Audio/);
+  assert.match(prompt, /\[reference generation\]/);
+  assert.match(prompt, /<Subject 1> \(S1\) says: <d>\[Chinese\] 你走吧<\/d>/);
+});
+
+test('buildShotPrompt 把音频编号和 id 带进 assets', () => {
+  const built = buildShotPrompt(voicedProject, shot());
+  assert.deepEqual(built.assets.map((asset) => asset.audioNumbers), [[1], []]);
+  assert.deepEqual(built.assets.map((asset) => asset.audioIds), [['a-voice'], []]);
 });

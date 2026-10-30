@@ -1,6 +1,12 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { characterUploadName, composeShotPrompt, resolveShotReferences, sceneKeys } from './drama-refs.js';
+import {
+  characterAudioUploadName,
+  characterUploadName,
+  composeShotPrompt,
+  resolveShotReferences,
+  sceneKeys
+} from './drama-refs.js';
 import { firstFrameArgs, isContinuation, lastFrameArgs, parseSsim, ssimArgs } from './frame-anchor.js';
 
 /**
@@ -23,6 +29,11 @@ export class DramaRunner {
   async run(job, jobManager) {
     const project = this.drama.get(job.projectId);
     if (!project) throw new Error('短剧项目不存在');
+
+    // Pick up voice clips or images uploaded after the project was queued.
+    await this.drama.refreshAssets(project).catch((err) => {
+      console.warn(`[drama] 刷新项目资产失败：${err.message}`);
+    });
 
     if (job.cancelRequested) {
       await this.cancelProject(project, job, jobManager);
@@ -247,6 +258,7 @@ export class DramaRunner {
       perCharacter: this.dramaConfig.characterImagesPerShot ?? 2,
       // The frame anchor occupies one reference slot, so it gets 8 subjects.
       maxImages: chain.mode === 'frame' ? 8 : 9,
+      maxAudios: this.drama.audioRefLimit(),
       // A six-view sheet is one picture; crop the cell this shot needs so the
       // model is not asked to pick a view out of six on its own.
       cropSheet: this.dramaConfig.cropSheet !== false
@@ -333,6 +345,28 @@ export class DramaRunner {
           images.push(uploaded);
         }
 
+        // Voice references: one upload per clip per project. A missing file is
+        // a real error (the project snapshot points at a deleted clip), so it
+        // must not silently turn into an unconditional generation.
+        const audios = [];
+        for (const audio of refs.audios ?? []) {
+          const cacheKey = `audio:${audio.id}`;
+          let uploaded = uploadCache.get(cacheKey);
+          if (!uploaded) {
+            const file = this.drama.characterAudioPath(audio.characterId, audio.storedName);
+            await fsp.access(file).catch(() => {
+              throw new Error(`角色参考音频丢失：${path.basename(file)}`);
+            });
+            uploaded = await jobManager.uploadEntry(
+              comfy,
+              { filePath: file },
+              characterAudioUploadName(project.id, audio)
+            );
+            uploadCache.set(cacheKey, uploaded);
+          }
+          audios.push(uploaded);
+        }
+
         const prompt = composeShotPrompt(project, shot, refs, {
           continuity: Boolean(video),
           anchorPicture: anchor?.picture ?? 0
@@ -347,6 +381,7 @@ export class DramaRunner {
           jobId: `${project.id.slice(0, 8)}-${shot.id.slice(0, 8)}`,
           prompt,
           images,
+          audios,
           video,
           params: { ...project.params, duration: shot.duration, seed: shot.seed },
           deadline: shotDeadline,

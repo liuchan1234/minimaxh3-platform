@@ -6,6 +6,7 @@
 // six-view sheet image (not six files).
 
 import { MOVEMENT_LABELS } from './drama-schema.js';
+import { LIMITS } from './workflow.js';
 
 const MAX_PROMPT_CHARS = 6000;
 
@@ -20,6 +21,17 @@ export function characterUploadName(projectId, subjectId, image) {
     ? String(image.ext).toLowerCase()
     : `.${String(image.ext || 'png').toLowerCase()}`;
   return `drama_${project}_${subject}_${imageId}${ext}`;
+}
+
+/** Upload filename for one character voice clip (never images/audio collide). */
+export function characterAudioUploadName(projectId, audio) {
+  const project = String(projectId).replace(/-/g, '').slice(0, 8) || 'project';
+  const character = String(audio.characterId ?? '').replace(/-/g, '').slice(0, 8) || 'voice';
+  const audioId = String(audio.id ?? '').replace(/-/g, '').slice(0, 8) || 'audio';
+  const ext = String(audio.ext || '.mp3').toLowerCase().startsWith('.')
+    ? String(audio.ext).toLowerCase()
+    : `.${String(audio.ext || 'mp3').toLowerCase()}`;
+  return `drama_${project}_${character}_a${audioId}${ext}`;
 }
 
 /** Cell order of the platform's 2-column x 3-row character sheet. */
@@ -131,7 +143,8 @@ export function shotSubjects(project, shot) {
       sheetLayout: planned?.sheetLayout ?? asset?.sheetLayout ?? '',
       sheetViews: planned?.sheetViews ?? asset?.sheetViews ?? [],
       requiredViews: planned?.requiredViews ?? [],
-      images: Array.isArray(asset?.images) ? asset.images : []
+      images: Array.isArray(asset?.images) ? asset.images : [],
+      audios: kind === 'character' && Array.isArray(asset?.audios) ? asset.audios : []
     });
   }
   return subjects;
@@ -144,6 +157,7 @@ export function shotSubjects(project, shot) {
 export function resolveShotReferences(project, shot, options = {}) {
   const perSubject = Math.max(1, Number(options.perCharacter ?? options.perSubject) || 2);
   const maxImages = Math.max(1, Number(options.maxImages) || 9);
+  const maxAudios = Math.max(0, Number(options.maxAudios ?? LIMITS.audios) || 0);
   // Cropping sends one clean cell instead of the whole sheet; off unless asked.
   const cropSheet = Boolean(options.cropSheet);
   const warnings = [];
@@ -165,7 +179,8 @@ export function resolveShotReferences(project, shot, options = {}) {
         sheetLayout: fallback.sheetLayout ?? '',
         sheetViews: fallback.sheetViews ?? [],
         requiredViews: fallback.sheetViews ?? [],
-        images: fallback.images ?? []
+        images: fallback.images ?? [],
+        audios: Array.isArray(fallback.audios) ? fallback.audios : []
       }];
       warnings.push(`镜头没有可用资产，已使用「${fallback.name}」的参考图`);
     }
@@ -234,12 +249,45 @@ export function resolveShotReferences(project, shot, options = {}) {
       cropView,
       cropCell: cropView ? cell : null,
       pictureStart: start,
-      pictureEnd: cursor
+      pictureEnd: cursor,
+      audioNumbers: [],
+      audioIds: []
     });
+  }
+
+  // Voice references: only the shot's speaker may contribute, and never
+  // another character's clip. The prompt ties each <Audio N> to that subject.
+  const audios = [];
+  if (String(shot.dialogue ?? '').trim() && maxAudios > 0) {
+    const present = resultSubjects.filter((subject) => subject.kind === 'character');
+    const speaker = shot.speakerId
+      ? present.find((subject) => subject.id && subject.id === shot.speakerId) ?? null
+      : present[0] ?? null;
+    if (!speaker) {
+      if (shot.speakerId) warnings.push('说话人不在本镜参考资产里，未附加角色参考音频');
+    } else {
+      const clips = (subjects.find((subject) => subject.key === speaker.key)?.audios ?? [])
+        .slice(0, maxAudios);
+      for (const clip of clips) {
+        const audioNumber = audios.length + 1;
+        audios.push({
+          audioNumber,
+          characterId: speaker.id,
+          subjectKey: speaker.key,
+          subjectName: speaker.name,
+          id: clip.id,
+          storedName: clip.storedName,
+          ext: clip.ext
+        });
+        speaker.audioNumbers.push(audioNumber);
+        speaker.audioIds.push(clip.id);
+      }
+    }
   }
 
   return {
     images,
+    audios,
     subjects: resultSubjects,
     characters: resultSubjects, // legacy alias
     characterIds: resultSubjects.map((subject) => subject.id).filter(Boolean),
@@ -332,9 +380,15 @@ function retentionSentence(subject, label) {
 export function composeShotPrompt(project, shot, refs, { continuity = false, anchorPicture = 0 } = {}) {
   const subjects = refs.subjects ?? refs.characters ?? [];
   const labels = subjectLabels(subjects);
+  const audios = Array.isArray(refs.audios) ? refs.audios : [];
   const anchor = Number(anchorPicture) > 0 ? Number(anchorPicture) : null;
   const movement = String(shot.movement ?? '').trim();
   const mood = String(shot.mood ?? '').trim();
+
+  const audioTarget = (audio) => {
+    const label = labels.get(audio.subjectKey);
+    return label ? `<Subject ${label.slice(1)}> (${label})` : null;
+  };
 
   const build = (description) => {
     const lines = [];
@@ -343,6 +397,12 @@ export function composeShotPrompt(project, shot, refs, { continuity = false, anc
       lines.push('subject_definitions:');
       for (const subject of subjects) {
         lines.push(subjectSentence(subject, labels.get(subject.key)));
+      }
+      for (const audio of audios) {
+        const target = audioTarget(audio);
+        if (target) {
+          lines.push(`<Audio ${audio.audioNumber}> is the voice-timbre reference for ${target}.`);
+        }
       }
       if (anchor) {
         lines.push(`<Picture ${anchor}> is the last frame of the previous shot in the same scene. It fixes this shot's opening frame: framing, camera angle, character positions, lighting direction and set dressing must all match it at frame one.`);
@@ -358,13 +418,29 @@ export function composeShotPrompt(project, shot, refs, { continuity = false, anc
       .trim()
       .replace(/[。．.!！?？]+$/u, '');
     lines.push('summary:');
-    lines.push(`[reference generation] ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${movementNote}${style}。`);
+    lines.push(`${audios.length ? '[reference generation + audio reference]' : '[reference generation]'} ${synopsis}。本镜 ${shot.duration ?? 6} 秒${framing}${angle}${movementNote}${style}。`);
+    if (audios.length) {
+      const owners = audios
+        .map((audio) => {
+          const target = audioTarget(audio);
+          return target ? `${target} follows <Audio ${audio.audioNumber}>` : '';
+        })
+        .filter(Boolean)
+        .join('; ');
+      lines.push(`All spoken lines follow their own subject's voice-timbre reference: ${owners}. Emotion, speed and tone follow the performance direction, but the speaker's voice never changes.`);
+    }
     lines.push('');
 
     if (subjects.length || anchor) {
       lines.push('retention_analysis:');
       for (const subject of subjects) {
         lines.push(retentionSentence(subject, labels.get(subject.key)));
+      }
+      for (const audio of audios) {
+        const target = audioTarget(audio);
+        if (target) {
+          lines.push(`<Audio ${audio.audioNumber}>: reference - retain ${target}'s vocal identity and timbre; adapt emotion, speed and tone through delivery without changing the speaker's voice; source dialogue and background sounds are not copied.`);
+        }
       }
       if (anchor) {
         lines.push(`<Picture ${anchor}> (appears in [Shot 1]): opening_frame_only - match it exactly on the first frame, then let the action move on; never loop, freeze or copy its composition for the whole clip.`);
@@ -393,13 +469,20 @@ export function composeShotPrompt(project, shot, refs, { continuity = false, anc
         ?? subjects.find((subject) => subject.kind === 'character')
         ?? null;
       const label = speaker ? labels.get(speaker.key) : '';
-      const prefix = label ? `<Subject ${label.slice(1)}> (${label}) says: ` : '';
+      const voice = speaker
+        ? audios.find((audio) => audio.subjectKey === speaker.key)
+        : null;
+      const using = voice ? `, using the vocal identity and timbre of <Audio ${voice.audioNumber}>,` : '';
+      const prefix = label ? `<Subject ${label.slice(1)}> (${label})${using} says: ` : '';
       lines.push(`${prefix}<d>[Chinese] ${shot.dialogue}</d>`);
     }
     lines.push('');
 
     lines.push('overall_soundscape:');
     lines.push(shot.sound || '现场同期声，贴合画面动作与空间混响。');
+    if (audios.length) {
+      lines.push('Generate physical sounds independently of the voice-reference recordings; do not copy their dialogue or background audio.');
+    }
     lines.push('');
     lines.push('non_diegetic_music:');
     lines.push('N/A');
@@ -431,7 +514,9 @@ export function buildShotPrompt(project, shot, options = {}) {
       name: subject.name,
       kind: subject.kind,
       pictureStart: subject.pictureStart,
-      pictureEnd: subject.pictureEnd
+      pictureEnd: subject.pictureEnd,
+      audioNumbers: [...(subject.audioNumbers ?? [])],
+      audioIds: [...(subject.audioIds ?? [])]
     }))
   };
 }

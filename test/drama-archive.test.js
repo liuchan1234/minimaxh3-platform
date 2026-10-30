@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   DramaArchive,
   archiveFolderFor,
+  assetAudioKey,
   assetImageKey,
   finalKey,
   safeSegment,
@@ -103,6 +104,30 @@ test('上传的图没有 subject，用资产本体的 kind 和名字', async () 
   });
   assert.equal(assets.calls[0].folder, '角色库/props');
   assert.equal(assets.calls[0].name, '玉佩.png');
+  await cleanup();
+});
+
+test('参考音频归档到角色库音频目录，并记下 r2Key', async () => {
+  const { characters, assets, archive, cleanup } = await setup();
+  const assetDir = characters.dirFor('asset-voice');
+  await fsp.mkdir(assetDir, { recursive: true });
+  await fsp.writeFile(path.join(assetDir, 'v1.mp3'), Buffer.from('ID3voice'));
+
+  assert.equal(
+    assetAudioKey({ kind: 'character' }, { id: 'a1', ext: '.mp3' }),
+    'assets/audio/角色库/characters/a1.mp3'
+  );
+
+  const audio = { id: 'a1', storedName: 'v1.mp3', ext: '.mp3' };
+  const result = await archive.assetAudio({
+    asset: { id: 'asset-voice', kind: 'character', name: '苏晚' },
+    audio
+  });
+  assert.equal(result.key, 'assets/audio/角色库/characters/a1.mp3');
+  assert.equal(assets.calls[0].folder, '角色库/characters');
+  assert.equal(assets.calls[0].kind, 'audio');
+  assert.equal(assets.calls[0].name, '苏晚.mp3');
+  assert.equal(audio.r2Key, result.key);
   await cleanup();
 });
 

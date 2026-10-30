@@ -770,6 +770,8 @@ textarea { resize: vertical; line-height: 1.6; font-family: var(--mono); font-si
 }
 .thumb-add:hover { border-color: var(--accent); color: var(--accent); }
 .character-card .job-actions { margin-top: var(--sp-2); }
+.character-audios { display: flex; flex-direction: column; gap: 6px; margin-top: var(--sp-2); }
+.character-audios .upload-btn { align-self: flex-start; }
 
 .character-form {
   display: flex;

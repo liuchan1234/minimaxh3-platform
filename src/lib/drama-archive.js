@@ -38,6 +38,11 @@ export const assetImageKey = (subject, image) => {
   return `assets/image/角色库/${KIND_DIR[subject?.kind] ?? 'characters'}/${image.id}${ext}`;
 };
 
+export const assetAudioKey = (subject, audio) => {
+  const ext = String(audio.ext || path.extname(audio.storedName) || '.mp3').toLowerCase();
+  return `assets/audio/角色库/${KIND_DIR[subject?.kind] ?? 'characters'}/${audio.id}${ext}`;
+};
+
 export const shotClipKey = (folder, shot) =>
   `assets/video/${folder}/镜头/${String(shot.index ?? 0).padStart(2, '0')}-${String(shot.id).slice(0, 8)}.mp4`;
 
@@ -100,6 +105,31 @@ export class DramaArchive {
       return result;
     } catch (err) {
       console.error(`[archive] 资产图归档失败：${err.message}`);
+      return null;
+    }
+  }
+
+  /** A character's voice clip, kept next to the role's images in the library. */
+  async assetAudio({ asset, audio }) {
+    if (!this.enabled || !asset || !audio) return null;
+    try {
+      const file = path.join(this.characters.dirFor(asset.id), audio.storedName);
+      const buffer = await fsp.readFile(file);
+      const key = assetAudioKey({ kind: asset.kind ?? 'character' }, audio);
+      const result = await this.#put({
+        key,
+        kind: 'audio',
+        name: `${safeSegment(asset.name, '角色', 60)}${path.extname(audio.storedName) || '.mp3'}`,
+        buffer,
+        folder: '角色库/characters'
+      });
+      if (result && audio.r2Key !== result.key) {
+        audio.r2Key = result.key;
+        await this.characters.persist();
+      }
+      return result;
+    } catch (err) {
+      console.error(`[archive] 角色音频归档失败：${err.message}`);
       return null;
     }
   }

@@ -219,7 +219,7 @@
                   <option value="prop">道具</option>
                 </select>
                 <input id="char-name" type="text" maxlength="40" required placeholder="名称（必填）">
-                <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（角色可选）">
+                <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（文字描述）">
               </div>
               <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形 / 环境 / 材质描述：年龄发型服装，或空间布局、陈设、光线……"></textarea>
               <label class="row wrap sheet-row" id="char-sheet-row">
@@ -230,6 +230,10 @@
                 </select>
                 <span class="muted tiny">六视图：头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</span>
               </label>
+              <div class="row wrap" id="char-audio-row">
+                <label class="upload-btn">＋ 参考音频<input id="char-audio-files" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac" hidden></label>
+                <span id="char-audio-hint" class="muted tiny">每个角色 1 条，5–15 秒单人干声；重新上传会替换</span>
+              </div>
               <div class="row wrap">
                 <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
                 <span id="char-file-hint" class="muted tiny"></span>

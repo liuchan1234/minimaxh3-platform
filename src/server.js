@@ -35,7 +35,7 @@ import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGen } from './lib/image-gen.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
-import { EXTENSIONS, decodeUploadName, looksLike, safeName } from './lib/media.js';
+import { EXTENSIONS, MIME, decodeUploadName, looksLike, safeName } from './lib/media.js';
 import { R2 } from './lib/r2.js';
 import { RunPod } from './lib/runpod.js';
 import { Store } from './lib/store.js';
@@ -73,6 +73,8 @@ const config = {
   hourlyUsd: Number(env.POD_HOURLY_USD ?? 0.89),
   maxStoryChars: Number(env.MAX_STORY_CHARS ?? 12_000),
   characterImagesMax: Number(env.CHARACTER_IMAGES_MAX ?? 6),
+  characterAudiosMax: Number(env.CHARACTER_AUDIOS_MAX ?? 1),
+  characterAudioMaxBytes: Number(env.CHARACTER_AUDIO_MAX_MB ?? 20) * 1024 * 1024,
   drama: {
     maxShots: Number(env.DRAMA_MAX_SHOTS ?? 10),
     maxProjectSeconds: Number(env.DRAMA_MAX_PROJECT_SECONDS ?? 60),
@@ -85,6 +87,8 @@ const config = {
     shotMaxRuntimeMs: Number(env.DRAMA_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000),
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
     characterImagesPerShot: Number(env.CHARACTER_IMAGES_PER_SHOT ?? 2),
+    // Send the speaking character's voice clip as ref_audio. Off means never.
+    voiceRefs: (env.DRAMA_VOICE_REFS ?? '1') !== '0',
     concatMode: env.DRAMA_FFMPEG_CONCAT_MODE ?? 'auto',
     // How a shot picks up the previous one inside the same scene:
     //   auto  — same framing/angle opens on the previous last frame (frame),
@@ -181,7 +185,9 @@ const characters = new CharacterLibrary({
   store,
   maxCharacters: config.drama.maxCharacters,
   imagesPerCharacter: config.characterImagesMax,
-  maxImageBytes: Math.min(config.maxUploadBytes, 20 * 1024 * 1024)
+  maxImageBytes: Math.min(config.maxUploadBytes, 20 * 1024 * 1024),
+  audiosPerCharacter: Math.max(0, config.characterAudiosMax),
+  maxAudioBytes: Math.min(config.maxUploadBytes, config.characterAudioMaxBytes)
 });
 const drama = new DramaManager({ store, characters, config });
 const ffmpeg = new Ffmpeg(config.ffmpeg);
@@ -362,6 +368,28 @@ const characterUpload = multer({
   }
 });
 
+/** Character voice clips: one audio file per upload, content sniffed later. */
+const characterAudioUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, path.join(config.dataDir, 'characters', '.tmp')),
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      cb(null, `${crypto.randomUUID()}${ext}`);
+    }
+  }),
+  limits: {
+    fileSize: Math.min(config.maxUploadBytes, config.characterAudioMaxBytes),
+    files: Math.max(1, config.characterAudiosMax)
+  },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!EXTENSIONS.audio.has(ext)) {
+      return cb(Object.assign(new Error(`不支持的文件类型：${ext || '未知'}`), { status: 400 }));
+    }
+    cb(null, true);
+  }
+});
+
 /** Manual-workbench shot clips: one mp4, probed before it is accepted. */
 const videoUpload = multer({
   storage: multer.diskStorage({
@@ -439,6 +467,7 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
       characterImagesPerShot: config.drama.characterImagesPerShot,
+      characterAudiosMax: config.characterAudiosMax,
       chainMode: config.drama.chainMode,
       imageGen: assetImages.enabled,
       styles: styleOptions(),
@@ -961,6 +990,7 @@ app.get('/api/characters', requireAuth, (req, res) => {
   res.json({
     characters: characters.list(),
     maxImages: config.characterImagesMax,
+    maxAudios: config.characterAudiosMax,
     maxCharacters: config.drama.maxCharacters
   });
 });
@@ -1057,6 +1087,75 @@ app.get('/api/characters/:id/images/:file', requireAuth, (req, res) => {
   } catch {
     return res.status(404).end();
   }
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.sendFile(file, (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
+});
+
+app.post('/api/characters/:id/audios', requireAuth, (req, res, next) => {
+  const limit = uploadLimiter(req.ip);
+  if (!limit.ok) return res.status(429).json({ error: '上传过于频繁' });
+  next();
+}, (req, res, next) => {
+  characterAudioUpload.array('files', Math.max(1, config.characterAudiosMax))(req, res, next);
+}, async (req, res, next) => {
+  const files = Array.isArray(req.files) ? req.files : [];
+  try {
+    const character = characters.get(req.params.id);
+    if (!character) return res.status(404).json({ error: '角色不存在' });
+
+    let added = 0;
+    if (files.length) {
+      for (const file of files) {
+        const audio = await characters.addAudioFromPath(
+          req.params.id,
+          file.path,
+          decodeUploadName(file.originalname)
+        );
+        await dramaArchive.assetAudio({ asset: character, audio });
+        added += 1;
+      }
+    } else if (req.body?.uploadId) {
+      const audio = await characters.addAudioFromUpload(req.params.id, req.body.uploadId);
+      await dramaArchive.assetAudio({ asset: character, audio });
+      added = 1;
+    } else if (req.body?.assetId) {
+      const audio = await characters.addAudioFromAsset(req.params.id, req.body.assetId, assets);
+      await dramaArchive.assetAudio({ asset: character, audio });
+      added = 1;
+    } else {
+      return res.status(400).json({ error: '请上传音频，或提供 uploadId / assetId' });
+    }
+
+    res.status(201).json({ character: characters.publicView(characters.get(req.params.id)), added });
+  } catch (err) {
+    next(err);
+  } finally {
+    for (const file of files) await fsp.rm(file.path, { force: true }).catch(() => {});
+  }
+});
+
+app.delete('/api/characters/:id/audios/:audioId', requireAuth, async (req, res, next) => {
+  try {
+    await characters.removeAudio(req.params.id, req.params.audioId);
+    res.json({ character: characters.publicView(characters.get(req.params.id)) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/characters/:id/audios/:file', requireAuth, (req, res) => {
+  const name = path.basename(req.params.file);
+  if (name !== req.params.file) return res.status(400).end();
+  let file;
+  try {
+    file = characters.audioPath(req.params.id, name);
+  } catch {
+    return res.status(404).end();
+  }
+  const type = MIME[path.extname(name).toLowerCase()];
+  if (type) res.setHeader('Content-Type', type);
   res.setHeader('Cache-Control', 'private, max-age=3600');
   res.sendFile(file, (err) => {
     if (err && !res.headersSent) res.status(404).end();

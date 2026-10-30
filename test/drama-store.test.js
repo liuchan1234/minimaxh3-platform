@@ -38,6 +38,12 @@ const shot = (patch = {}) => ({
   ...patch
 });
 
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.alloc(32, 1)
+]);
+const MP3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64, 1)]);
+
 async function setup() {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-drama-'));
   const store = new Store(dir);
@@ -47,6 +53,21 @@ async function setup() {
   const drama = new DramaManager({ store, characters, config });
   await drama.init();
   return { dir, store, characters, drama, cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
+}
+
+async function addCharacterMedia(characters, { image = true, audio = true, name = '苏晚' } = {}) {
+  const character = await characters.create({ name });
+  if (image) {
+    const temp = path.join(characters.store.path('characters', '.tmp'), `${name}.png`);
+    await fsp.writeFile(temp, PNG);
+    await characters.addImageFromPath(character.id, temp, `${name}.png`);
+  }
+  if (audio) {
+    const temp = path.join(characters.store.path('characters', '.tmp'), `${name}.mp3`);
+    await fsp.writeFile(temp, MP3);
+    await characters.addAudioFromPath(character.id, temp, `${name}.mp3`);
+  }
+  return character;
 }
 
 test('创建项目生成镜头 id/seed 并计算进度和估算', async () => {
@@ -379,6 +400,50 @@ test('已回传视频的镜头提示词锁定：单镜被拒、批量跳过', as
   await drama.generatePrompts(project);
   assert.equal(project.shots[0].promptFinal, '手改过的提示词');
   assert.match(project.shots[1].promptFinal, /detailed_description/);
+  await cleanup();
+});
+
+test('项目创建后替换参考音频，refreshAssets 更新快照', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters);
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [character.id],
+    storyboard: storyboard([shot({ characterIds: [character.id] })])
+  });
+  const before = project.characters[0].audios[0].id;
+
+  const temp = path.join(characters.store.path('characters', '.tmp'), 'new.mp3');
+  await fsp.writeFile(temp, MP3);
+  const replacement = await characters.addAudioFromPath(character.id, temp, 'new.mp3');
+  assert.notEqual(replacement.id, before);
+
+  const updatedAt = project.updatedAt;
+  await drama.refreshAssets(project);
+  assert.equal(project.characters[0].audios.length, 1);
+  assert.equal(project.characters[0].audios[0].id, replacement.id);
+  assert.ok(project.updatedAt >= updatedAt);
+  await cleanup();
+});
+
+test('替换参考音频后提示词被标记为过期', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters);
+  const board = storyboard([shot({ characterIds: [character.id], speakerId: character.id })]);
+  const project = await drama.create({ story: '故事', characterIds: [character.id], storyboard: board });
+
+  await drama.generatePrompts(project);
+  assert.match(project.shots[0].promptFinal, /<Audio 1>/);
+  assert.equal(drama.publicView(project).shots[0].promptStale, false);
+
+  const temp = path.join(characters.store.path('characters', '.tmp'), 'new.mp3');
+  await fsp.writeFile(temp, MP3);
+  await characters.addAudioFromPath(character.id, temp, 'new.mp3');
+  await drama.refreshAssets(project);
+
+  assert.equal(drama.publicView(project).shots[0].promptStale, true);
+  await drama.generatePrompts(project);
+  assert.equal(drama.publicView(project).shots[0].promptStale, false);
   await cleanup();
 });
 

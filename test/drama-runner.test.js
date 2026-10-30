@@ -27,6 +27,7 @@ const PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   Buffer.alloc(32, 1)
 ]);
+const MP3 = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64, 1)]);
 
 const storyboard = (count = 2) => ({
   title: '测试',
@@ -106,6 +107,17 @@ async function setup({ generateClip, assemble, dramaConfig } = {}) {
   };
 }
 
+async function voiceCharacter(characters, name = '苏晚') {
+  const character = await characters.create({ name });
+  const imageTemp = path.join(characters.store.path('characters', '.tmp'), `${name}.png`);
+  await fsp.writeFile(imageTemp, PNG);
+  await characters.addImageFromPath(character.id, imageTemp, `${name}.png`);
+  const audioTemp = path.join(characters.store.path('characters', '.tmp'), `${name}.mp3`);
+  await fsp.writeFile(audioTemp, MP3);
+  await characters.addAudioFromPath(character.id, audioTemp, `${name}.mp3`);
+  return character;
+}
+
 function makeJob(project, extra = {}) {
   return {
     id: 'job-1',
@@ -159,6 +171,98 @@ test('角色定妆图只上传一次并作为参考图传入', async () => {
   assert.equal(calls.generates.length, 2);
   assert.equal(calls.generates[0].images.length, 1);
   assert.equal(calls.generates[1].images.length, 1);
+  await cleanup();
+});
+
+test('说话角色的参考音频每项目只上传一次并传给生成', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const character = await voiceCharacter(characters);
+  const board = storyboard(2);
+  board.shots = board.shots.map((shot) => ({
+    ...shot,
+    characterIds: [character.id],
+    dialogue: '你走吧',
+    speakerId: character.id
+  }));
+  const project = await drama.create({ story: '故事', characterIds: [character.id], storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  const audioUploads = calls.uploads.filter((upload) => /\.mp3$/.test(upload.name));
+  assert.equal(audioUploads.length, 1);
+  assert.match(audioUploads[0].name, /^drama_.+_a[0-9a-f]{8}\.mp3$/);
+  assert.equal(calls.generates.length, 2);
+  assert.deepEqual(calls.generates[0].audios, [audioUploads[0].name]);
+  assert.deepEqual(calls.generates[1].audios, [audioUploads[0].name]);
+  assert.match(calls.generates[0].prompt, /<Audio 1> is the voice-timbre reference for <Subject 1> \(S1\)\./);
+  assert.match(calls.generates[0].prompt, /using the vocal identity and timbre of <Audio 1>/);
+  assert.equal(project.status, 'done');
+  await cleanup();
+});
+
+test('没有台词的镜头不传音频', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const character = await voiceCharacter(characters);
+  const board = storyboard(1);
+  board.shots[0] = { ...board.shots[0], characterIds: [character.id], dialogue: '' };
+  const project = await drama.create({ story: '故事', characterIds: [character.id], storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.deepEqual(calls.generates[0].audios, []);
+  assert.doesNotMatch(calls.generates[0].prompt, /<Audio/);
+  assert.equal(calls.uploads.filter((upload) => /\.mp3$/.test(upload.name)).length, 0);
+  await cleanup();
+});
+
+test('参考音频文件丢失时镜头失败而不是静默无音频', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup();
+  const character = await voiceCharacter(characters);
+  const board = storyboard(1);
+  board.shots[0] = {
+    ...board.shots[0],
+    characterIds: [character.id],
+    dialogue: '你走吧',
+    speakerId: character.id
+  };
+  const project = await drama.create({ story: '故事', characterIds: [character.id], storyboard: board });
+  // Simulate the file disappearing after the project snapshot was taken.
+  await drama.refreshAssets(project);
+  const audio = project.characters[0].audios[0];
+  await fsp.rm(characters.audioPath(character.id, audio.storedName));
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(project.status, 'failed');
+  assert.match(project.error, /角色参考音频丢失/);
+  assert.equal(calls.generates.length, 0);
+  await cleanup();
+});
+
+test('首帧对齐镜头同时带额外图片和参考音频', async () => {
+  const { drama, characters, runner, jobManager, calls, cleanup } = await setup({ dramaConfig: { chainMode: 'auto' } });
+  const character = await voiceCharacter(characters);
+  const board = storyboard(2);
+  board.shots = board.shots.map((shot) => ({
+    ...shot,
+    characterIds: [character.id],
+    subjectKeys: ['character:苏晚', 'scene:客厅-夜'],
+    dialogue: '你走吧',
+    speakerId: character.id,
+    framing: '全景',
+    angle: '平视'
+  }));
+  board.assetPlan = {
+    subjects: [
+      { key: 'character:苏晚', kind: 'character', name: '苏晚', libraryId: character.id },
+      { key: 'scene:客厅-夜', kind: 'scene', name: '客厅-夜' }
+    ]
+  };
+  const project = await drama.create({ story: '故事', characterIds: [character.id], storyboard: board });
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(calls.generates[1].images.length, 2);
+  assert.equal(calls.generates[1].audios.length, 1);
+  assert.match(calls.generates[1].prompt, /<Picture 2> is the last frame of the previous shot/);
+  assert.match(calls.generates[1].prompt, /<Audio 1> is the voice-timbre reference for <Subject 1>/);
+  assert.equal(project.status, 'done');
   await cleanup();
 });
 

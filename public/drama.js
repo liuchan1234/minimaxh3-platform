@@ -19,6 +19,7 @@ const MANUAL_STAGES = [
   { key: 'done', label: '⑥ 合成成片' }
 ];
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
+const AUDIO_ACCEPT = 'audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac';
 // Fallbacks only: the real lists come from /api/config so server and UI agree.
 const FRAMINGS = ['大特写', '特写', '近景', '中近景', '中景', '全景', '远景'];
 const ANGLES = ['平视', '俯拍', '仰拍', '过肩', '侧面', '背面'];
@@ -79,7 +80,13 @@ const newId = () => (globalThis.crypto?.randomUUID
   : `tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
 const characterSig = (list) => list
-  .map((character) => `${character.id}:${character.updatedAt}:${character.kind}:${character.images.length}`)
+  .map((character) => [
+    character.id,
+    character.updatedAt,
+    character.kind,
+    character.images.length,
+    (character.audios ?? []).map((audio) => audio.id).join(',')
+  ].join(':'))
   .join('|');
 const projectListSig = (list) => list
   .map((project) => `${project.id}:${project.status}:${project.stage}:${project.progress.completed}:${project.hasFinal ? 1 : 0}`)
@@ -90,7 +97,7 @@ const detailSig = (project) => [
   project.updatedAt,
   project.error ?? '',
   project.result?.size ?? 0,
-  (project.assetPlan?.subjects ?? []).map((subject) => `${subject.key}:${subject.libraryId}:${subject.imageCount}`).join(','),
+  (project.assetPlan?.subjects ?? []).map((subject) => `${subject.key}:${subject.libraryId}:${subject.imageCount}:${subject.audioCount ?? 0}:${(subject.audios ?? []).map((audio) => audio.id).join('+')}`).join(','),
   project.shots.map((shot) => [
     shot.id,
     shot.status,
@@ -428,6 +435,7 @@ function renderCharacters() {
     return;
   }
   const max = state.config?.drama?.characterImagesMax ?? 6;
+  const maxAudios = state.config?.drama?.characterAudiosMax ?? 1;
   container.innerHTML = state.characters.map((character) => {
     const kind = character.kind ?? 'character';
     const images = character.images.map((image) => `
@@ -442,6 +450,22 @@ function renderCharacters() {
     const sheet = kind === 'character' && character.sheetLayout === '2x3'
       ? '<span class="kind-badge">六视图板</span>'
       : '';
+    const audios = character.audios ?? [];
+    const audioBlock = kind === 'character' && maxAudios > 0 ? `
+      <div class="character-audios">
+        ${audios.map((audio) => `
+          <div class="ref-media">
+            <div class="ref-media-head">
+              <span class="name">🎵 ${escapeHtml(audio.originalName || '参考音频')}</span>
+              <button type="button" class="ghost small" data-char-audio="${escapeHtml(audio.id)}">删除</button>
+            </div>
+            <audio src="${escapeHtml(audio.url)}" controls preload="none"></audio>
+          </div>
+        `).join('')}
+        <label class="upload-btn">${audios.length ? '替换音频' : '＋ 参考音频'}
+          <input type="file" accept="${AUDIO_ACCEPT}" hidden data-char-audio-add="${escapeHtml(character.id)}">
+        </label>
+      </div>` : '';
     return `
       <div class="character-card" data-char-id="${escapeHtml(character.id)}">
         <div class="character-head">
@@ -454,6 +478,7 @@ function renderCharacters() {
         ${kind === 'character' && character.voice ? `<p class="tiny muted">声音：${escapeHtml(character.voice)}</p>` : ''}
         ${sheet ? '<p class="tiny muted">头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</p>' : ''}
         <div class="character-images">${images}${add}</div>
+        ${audioBlock}
         <div class="job-actions">
           <button class="ghost small" type="button" data-char-edit="${escapeHtml(character.id)}">改资料</button>
           <button class="ghost small" type="button" data-char-delete="${escapeHtml(character.id)}">删除</button>
@@ -486,7 +511,15 @@ function renderCharPicker() {
 function syncCharKind() {
   const kind = $('char-kind').value;
   $('char-sheet-row').classList.toggle('hidden', kind !== 'character');
-  $('char-voice').placeholder = kind === 'character' ? '声音特点（可选）' : '声音特点（仅角色用）';
+  const audioRow = $('char-audio-row');
+  if (audioRow) audioRow.classList.toggle('hidden', kind !== 'character');
+  $('char-voice').placeholder = kind === 'character' ? '声音特点（文字描述）' : '声音特点（仅角色用）';
+}
+
+function audioHint() {
+  const max = state.config?.drama?.characterAudiosMax ?? 1;
+  if (max < 1) return '服务端未开启角色参考音频';
+  return `每个角色 ${max} 条，5–15 秒单人干声；重新上传会替换`;
 }
 
 function resetCharacterForm() {
@@ -495,6 +528,7 @@ function resetCharacterForm() {
   $('char-kind').value = 'character';
   $('char-sheet').value = '2x3';
   syncCharKind();
+  $('char-audio-hint').textContent = audioHint();
   $('char-submit').textContent = '添加资产';
   $('char-cancel').classList.add('hidden');
   $('char-file-hint').textContent = imageHint();
@@ -519,6 +553,14 @@ async function uploadCharacterImages(id, files) {
   await reloadCharacters();
 }
 
+async function uploadCharacterAudio(id, files) {
+  if (!files.length) return;
+  const body = new FormData();
+  for (const file of files) body.append('files', file);
+  await api(`/api/characters/${id}/audios`, { method: 'POST', body });
+  await reloadCharacters();
+}
+
 async function onCharacterSubmit(event) {
   event.preventDefault();
   showCharError('');
@@ -528,6 +570,7 @@ async function onCharacterSubmit(event) {
   const voice = kind === 'character' ? $('char-voice').value.trim() : '';
   const sheetLayout = kind === 'character' ? $('char-sheet').value : '';
   const files = [...$('char-files').files];
+  const audios = kind === 'character' ? [...$('char-audio-files').files] : [];
 
   if (!name) return showCharError('名称不能为空');
   const button = $('char-submit');
@@ -552,6 +595,7 @@ async function onCharacterSubmit(event) {
       createdNow = true;
     }
     if (files.length) await uploadCharacterImages(character.id, files);
+    if (audios.length) await uploadCharacterAudio(character.id, audios);
     await reloadCharacters();
     if (createdNow) {
       state.selected.add(character.id);
@@ -575,6 +619,10 @@ function editCharacter(id) {
   $('char-voice').value = character.voice;
   $('char-sheet').value = character.sheetLayout === '' ? '' : '2x3';
   syncCharKind();
+  const audioCount = (character.audios ?? []).length;
+  $('char-audio-hint').textContent = audioCount
+    ? `已有 ${audioCount} 条参考音频，重新选择会替换`
+    : audioHint();
   $('char-submit').textContent = '保存资产';
   $('char-cancel').classList.remove('hidden');
   $('char-name').focus();
@@ -600,6 +648,17 @@ async function removeCharacterImage(characterId, imageId) {
   if (!confirm('删除这张图片？')) return;
   try {
     await api(`/api/characters/${characterId}/images/${imageId}`, { method: 'DELETE' });
+    await reloadCharacters();
+    if (state.currentId) await reloadDetailSaved();
+  } catch (err) {
+    showCharError(err.message);
+  }
+}
+
+async function removeCharacterAudio(characterId, audioId) {
+  if (!confirm('删除这条参考音频？之后该角色说话时不会附带音色参考。')) return;
+  try {
+    await api(`/api/characters/${characterId}/audios/${audioId}`, { method: 'DELETE' });
     await reloadCharacters();
     if (state.currentId) await reloadDetailSaved();
   } catch (err) {
@@ -1236,6 +1295,7 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
           <span class="plan-meta">${escapeHtml(requirement)}${escapeHtml(viewText)}</span>
           ${subject.usedInShots.length ? `<span class="plan-shots">用于第 ${subject.usedInShots.join('、')} 镜</span>` : '<span class="plan-shots">未使用</span>'}
           ${subject.missing ? '<span class="prompt-stale">缺图</span>' : ''}
+          ${subject.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${subject.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
         </div>
         <div class="plan-thumbs">${thumbs || '<span class="muted tiny">还没有图片</span>'}</div>
         <div class="plan-actions">${upload}${viewPicker}${pick}${gen}${genState}${libraryState}</div>
@@ -2024,6 +2084,12 @@ function bind() {
       ? `已选 ${count} 张${count > max ? '（超过上限）' : ''}`
       : imageHint();
   });
+  $('char-audio-files').addEventListener('change', () => {
+    const names = [...$('char-audio-files').files].map((file) => file.name);
+    $('char-audio-hint').textContent = names.length
+      ? `已选：${names.join('、')}（保存后生效${(state.characters.find((item) => item.id === state.charEditId)?.audios ?? []).length ? '，会替换旧音频' : ''}）`
+      : audioHint();
+  });
 
   $('characters').addEventListener('click', (event) => {
     const card = event.target.closest('[data-char-id]');
@@ -2035,16 +2101,20 @@ function bind() {
     if (remove) return deleteCharacter(id);
     const image = event.target.closest('[data-char-image]');
     if (image) return removeCharacterImage(id, image.dataset.charImage);
+    const audio = event.target.closest('[data-char-audio]');
+    if (audio) return removeCharacterAudio(id, audio.dataset.charAudio);
   });
 
   $('characters').addEventListener('change', async (event) => {
-    const input = event.target.closest('[data-char-add]');
-    if (!input) return;
-    const files = [...input.files];
-    input.value = '';
+    const imageInput = event.target.closest('[data-char-add]');
+    const audioInput = event.target.closest('[data-char-audio-add]');
+    if (!imageInput && !audioInput) return;
+    const files = [...(imageInput ?? audioInput).files];
+    (imageInput ?? audioInput).value = '';
     if (!files.length) return;
     try {
-      await uploadCharacterImages(input.dataset.charAdd, files);
+      if (imageInput) await uploadCharacterImages(imageInput.dataset.charAdd, files);
+      else await uploadCharacterAudio(audioInput.dataset.charAudioAdd, files);
       if (state.currentId) await reloadDetailSaved();
     } catch (err) {
       showError(err.message);
