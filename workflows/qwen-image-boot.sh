@@ -14,14 +14,20 @@ python -V 2>&1
 # Qwen-Image needs a working CUDA torch, nothing more. Unlike the H3 pod this
 # box never runs Sol-Attn, so a cu12x build is fine — never reinstall torch just
 # because the CUDA major version is 12, that is minutes of boot time for nothing.
+#
+# This venv is SHARED with the H3 video pod and every other project on the
+# volume. Installing a torch build here would silently change it for all of
+# them — a cu128 install drops Sol-Attn's sparse kernels and makes H3 fall back
+# to dense attention (6x slower, OOM at 1.5 MP). If CUDA torch is missing, stop
+# with a loud message instead; fixing it is a deliberate, separate decision.
 python - <<'PY'
 import sys, torch
 print("TORCH BEFORE", torch.__version__, "cuda", torch.version.cuda, "avail", torch.cuda.is_available())
 sys.exit(0 if torch.cuda.is_available() else 1)
 PY
 if [ $? -ne 0 ]; then
-  echo "--- no usable CUDA torch, installing cu128"
-  python -m pip install --no-cache-dir --force-reinstall torch==2.11.0 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128 || echo "CU128 INSTALL FAIL"
+  echo "FATAL 共享 venv 里没有可用的 CUDA torch —— 不会自动安装，因为 ui-venv 是与 H3 视频 pod 共用的"
+  echo "FATAL 生图无法开始；请人工确认后再决定是否升级 torch（注意 H3 需要 cu130 才有 Sol-Attn 稀疏核）"
 fi
 
 python - <<'PY'
