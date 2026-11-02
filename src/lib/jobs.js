@@ -563,7 +563,7 @@ export class JobManager {
         const outputs = extractVideoOutputs(entry);
         if (outputs.length) return outputs[0];
         if (statusStr === 'success') {
-          throw new Error('任务完成但没有找到视频输出');
+          throw new Error('任务完成但没有找到视频输出（ComfyUI 可能忽略了输出节点，请查看 pod 的 gpu-boot.log）');
         }
       } else if (detectMissing && !(await this.promptQueued(comfy, promptId))) {
         // Two polls in a row where it is neither finished nor queued: the pod

@@ -18,16 +18,29 @@ export const LIMITS = {
   tau: [0.1, 5]
 };
 
+// Exactly the strings ComfyUI's ResolutionSelector accepts (v0.37.0). A label
+// that is not in this list makes ComfyUI reject output 364 with
+// "Value not in list" and finish the prompt in milliseconds without writing a
+// file, so every aspect ratio must be canonicalized before submission.
 export const ASPECT_FALLBACK = [
   '16:9 (Widescreen)',
-  '9:16 (Portrait)',
+  '9:16 (Portrait Widescreen)',
   '1:1 (Square)',
   '4:3 (Standard)',
-  '3:4 (Portrait)',
-  '3:2 (Landscape)',
-  '2:3 (Portrait)',
-  '21:9 (Cinematic)'
+  '3:4 (Portrait Standard)',
+  '3:2 (Photo)',
+  '2:3 (Portrait Photo)',
+  '21:9 (Ultrawide)'
 ];
+
+const ASPECT_BY_RATIO = new Map(ASPECT_FALLBACK.map((label) => [label.split(' ')[0], label]));
+
+/** Map any stored/legacy label (e.g. `9:16 (Portrait)`) onto the pod's enum. */
+export function canonicalAspect(value, fallback = '16:9 (Widescreen)') {
+  if (typeof value !== 'string') return fallback;
+  const ratio = value.trim().split(/\s+/)[0];
+  return ASPECT_BY_RATIO.get(ratio) ?? fallback;
+}
 
 const MEDIA_PREFIXES = ['ref_images.ref_image_', 'ref_audios.ref_audio_', 'ref_videos.ref_video_'];
 
@@ -42,9 +55,7 @@ const randomSeed = () => Math.floor(Math.random() * 2 ** 48);
 export function normalizeParams(input = {}) {
   const duration = clamp(input.duration, LIMITS.duration, 12);
   const params = {
-    aspect_ratio: typeof input.aspect_ratio === 'string' && input.aspect_ratio.trim()
-      ? input.aspect_ratio.trim()
-      : '16:9 (Widescreen)',
+    aspect_ratio: canonicalAspect(input.aspect_ratio),
     megapixels: clamp(input.megapixels, LIMITS.megapixels, 1.0),
     duration,
     steps: Math.round(clamp(input.steps, LIMITS.steps, 12)),

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fsp from 'node:fs/promises';
 import test from 'node:test';
-import { buildPrompt, extractVideoOutputs, normalizeParams, validatePrompt } from '../src/lib/workflow.js';
+import { ASPECT_FALLBACK, buildPrompt, canonicalAspect, extractVideoOutputs, normalizeParams, validatePrompt } from '../src/lib/workflow.js';
 
 const template = JSON.parse(await fsp.readFile(new URL('../workflows/api-base.json', import.meta.url), 'utf8'));
 
@@ -102,7 +102,7 @@ test('参数覆盖落到正确的节点上', () => {
   const { prompt, params } = buildPrompt(template, job({
     params: { aspect_ratio: '9:16 (Portrait)', steps: 20, scheduler: 'beta', sampler: 'dpmpp_2m', seed: 42, lora1: 1.1, lora2: 0, tau: 2.2 }
   }));
-  assert.equal(prompt['252'].inputs.aspect_ratio, '9:16 (Portrait)');
+  assert.equal(prompt['252'].inputs.aspect_ratio, '9:16 (Portrait Widescreen)');
   assert.equal(prompt['261'].inputs.steps, 20);
   assert.equal(prompt['261'].inputs.scheduler, 'beta');
   assert.equal(prompt['255'].inputs.sampler_name, 'dpmpp_2m');
@@ -112,6 +112,20 @@ test('参数覆盖落到正确的节点上', () => {
   assert.equal(prompt['332'].inputs['selection.tau'], 2.2);
   assert.equal(prompt['364'].inputs.filename_prefix, 'H3_abcdef12_');
   assert.equal(params.seed, 42);
+});
+
+test('画幅按比例映射到 ComfyUI 的枚举值', () => {
+  // Labels stored by older projects use different suffix wording; ComfyUI
+  // rejects anything outside its enum and silently drops the output.
+  assert.equal(canonicalAspect('9:16 (Portrait)'), '9:16 (Portrait Widescreen)');
+  assert.equal(canonicalAspect('3:4 (Portrait)'), '3:4 (Portrait Standard)');
+  assert.equal(canonicalAspect('2:3 (Portrait)'), '2:3 (Portrait Photo)');
+  assert.equal(canonicalAspect('3:2 (Landscape)'), '3:2 (Photo)');
+  assert.equal(canonicalAspect('21:9 (Cinematic)'), '21:9 (Ultrawide)');
+  assert.equal(canonicalAspect('16:9 (Widescreen)'), '16:9 (Widescreen)');
+  assert.equal(canonicalAspect('unknown'), '16:9 (Widescreen)');
+  assert.equal(normalizeParams({ aspect_ratio: '9:16 (Portrait)' }).aspect_ratio, '9:16 (Portrait Widescreen)');
+  for (const label of ASPECT_FALLBACK) assert.equal(canonicalAspect(label), label);
 });
 
 test('留空种子每次随机', () => {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { ASPECT_FALLBACK, normalizeParams } from './workflow.js';
+import { canonicalAspect, normalizeParams } from './workflow.js';
 import { DEFAULT_PACING, normalizePacing, normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
 import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
 import { directionSignature } from './prompt-director.js';
@@ -11,11 +11,11 @@ import { archiveFolderFor } from './drama-archive.js';
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
 const EDITABLE = new Set(['draft', 'paused', 'failed', 'canceled']);
 const SHOT_ACTIVE = new Set(['uploading', 'submitting', 'generating', 'downloading']);
-const DEFAULT_ASPECT = '9:16 (Portrait)';
+const DEFAULT_ASPECT = '9:16 (Portrait Widescreen)';
 
 /** Manual workbench stages, in order. Nothing advances without a click. */
 export const STAGES = ['storyboard', 'assets', 'prompts', 'external', 'videos', 'assembling', 'done'];
-export const MANUAL_START_ERROR = '手动模式不会自动生成：请复制提示词到 AI 视频工具生成后，再把视频上传到项目';
+export const MANUAL_START_ERROR = '手动模式不自动开始：可以在平台点「一次生成全部镜头」，也可以复制提示词到 AI 视频工具生成后上传';
 const STAGE_INDEX = new Map(STAGES.map((stage, index) => [stage, index]));
 
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
@@ -23,7 +23,7 @@ const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
 const bad = (status, message) => Object.assign(new Error(message), { status });
 
 function normalizeProjectParams(input = {}) {
-  const aspect = ASPECT_FALLBACK.includes(input.aspect_ratio) ? input.aspect_ratio : DEFAULT_ASPECT;
+  const aspect = canonicalAspect(input.aspect_ratio, DEFAULT_ASPECT);
   const params = normalizeParams({ ...input, aspect_ratio: aspect, duration: 6 });
   return {
     aspect_ratio: params.aspect_ratio,

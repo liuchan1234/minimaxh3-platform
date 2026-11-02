@@ -23,9 +23,10 @@ import {
 const $ = (id) => document.getElementById(id);
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
 const EDITABLE = new Set(['draft', 'paused', 'failed', 'canceled']);
+// Same strings ComfyUI's ResolutionSelector accepts; anything else is rejected.
 const DEFAULT_ASPECTS = [
-  '16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)', '4:3 (Standard)',
-  '3:4 (Portrait)', '3:2 (Landscape)', '2:3 (Portrait)', '21:9 (Cinematic)'
+  '16:9 (Widescreen)', '9:16 (Portrait Widescreen)', '1:1 (Square)', '4:3 (Standard)',
+  '3:4 (Portrait Standard)', '3:2 (Photo)', '2:3 (Portrait Photo)', '21:9 (Ultrawide)'
 ];
 // Fallbacks only: /api/config carries the real list so server and UI agree.
 const DEFAULT_PACINGS = [
@@ -534,7 +535,8 @@ function populateAspects() {
   select.innerHTML = list
     .map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`)
     .join('');
-  select.value = list.includes('9:16 (Portrait)') ? '9:16 (Portrait)' : list[0];
+  const portrait = list.find((value) => value.startsWith('9:16'));
+  select.value = portrait ?? list[0];
 }
 
 // ------------------------------------------------------------------ asset library

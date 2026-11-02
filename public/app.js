@@ -1455,7 +1455,12 @@ function applyPrefillParams(params = {}) {
     }
     el.value = text;
   };
-  setValue('aspect', params.aspect_ratio);
+  // Prefill may carry a label from an older list (`9:16 (Portrait)`). Match it
+  // to the same ratio in the current options instead of injecting a value
+  // ComfyUI would reject.
+  const wantedAspect = String(params.aspect_ratio ?? '').split(' ')[0];
+  const sameAspect = [...$('aspect').options].find((option) => option.value.split(' ')[0] === wantedAspect);
+  setValue('aspect', sameAspect?.value ?? params.aspect_ratio);
   setValue('megapixels', params.megapixels);
   setValue('duration', params.duration);
   setValue('steps', params.steps);

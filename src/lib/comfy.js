@@ -3,6 +3,17 @@ import fsp from 'node:fs/promises';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Flatten ComfyUI's `{nodeId: {class_type, errors:[{message, details}]}}`. */
+function formatNodeErrors(nodeErrors) {
+  return Object.entries(nodeErrors)
+    .map(([id, info]) => {
+      const label = info?.class_type ? `${info.class_type} ${id}` : `节点 ${id}`;
+      const messages = (info?.errors ?? []).map((e) => e?.details ?? e?.message).filter(Boolean);
+      return `${label}: ${messages.join('；') || '校验失败'}`;
+    })
+    .join('；');
+}
+
 /** Minimal ComfyUI HTTP client with small retries for proxy hiccups. */
 export class Comfy {
   constructor(baseUrl) {
@@ -93,12 +104,16 @@ export class Comfy {
       body: JSON.stringify({ prompt, client_id: clientId }),
       timeout: 120_000
     });
+    // ComfyUI can return 200 with a prompt_id *and* node_errors when only some
+    // output branches validate: the rejected branches are skipped and the run
+    // finishes instantly with empty outputs. This workflow has a single output
+    // (364), so any node error means no clip will be written — fail loudly.
+    const nodeErrors = data?.node_errors && Object.keys(data.node_errors).length ? data.node_errors : null;
     if (!data?.prompt_id) {
-      const detail = data?.node_errors && Object.keys(data.node_errors).length
-        ? JSON.stringify(data.node_errors).slice(0, 500)
-        : JSON.stringify(data).slice(0, 300);
+      const detail = nodeErrors ? JSON.stringify(nodeErrors).slice(0, 500) : JSON.stringify(data).slice(0, 300);
       throw new Error(`提交任务失败：${detail}`);
     }
+    if (nodeErrors) throw new Error(`ComfyUI 拒绝了输出节点：${formatNodeErrors(nodeErrors)}`);
     return data.prompt_id;
   }
 

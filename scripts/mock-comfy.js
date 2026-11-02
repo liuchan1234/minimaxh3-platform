@@ -117,7 +117,7 @@ const server = http.createServer(async (req, res) => {
 
   if (path === '/object_info') {
     return json(res, 200, {
-      ResolutionSelector: { input: { required: { aspect_ratio: [['16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)']] } } },
+      ResolutionSelector: { input: { required: { aspect_ratio: [['16:9 (Widescreen)', '9:16 (Portrait Widescreen)', '1:1 (Square)']] } } },
       KSamplerSelect: { input: { required: { sampler_name: [['euler', 'dpmpp_2m']] } } },
       BasicScheduler: { input: { required: { scheduler: [['simple', 'normal', 'beta']] } } }
     });

@@ -146,7 +146,8 @@ test('参数带上本镜时长与种子，其余继承项目', () => {
   const prefill = buildShotPrefill(project, shot({ duration: 9, seed: 424242 }));
   assert.equal(prefill.params.duration, 9);
   assert.equal(prefill.params.seed, 424242);
-  assert.equal(prefill.params.aspect_ratio, '9:16 (Portrait)');
+  // Legacy label is normalized to the value ComfyUI accepts.
+  assert.equal(prefill.params.aspect_ratio, '9:16 (Portrait Widescreen)');
   assert.equal(prefill.params.steps, 8);
 });
 
