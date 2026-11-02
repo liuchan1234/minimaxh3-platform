@@ -32,15 +32,19 @@ export class DramaRunner {
   async run(job, jobManager) {
     const project = this.drama.get(job.projectId);
     if (!project) throw new Error('短剧项目不存在');
+    const manualJob = job.mode === 'manual-batch' || job.mode === 'manual-shot';
 
     // Pick up voice clips or images uploaded after the project was queued.
     await this.drama.refreshAssets(project).catch((err) => {
       console.warn(`[drama] 刷新项目资产失败：${err.message}`);
     });
-    // Auto mode has no human to press 采用 before filming starts.
-    await this.drama.ensureAutoApprovals(project).catch((err) => {
-      console.warn(`[drama] 自动采用定妆图失败：${err.message}`);
-    });
+    // Auto mode has no human to press 采用 before filming starts. Manual
+    // projects already passed the approval step.
+    if (!manualJob) {
+      await this.drama.ensureAutoApprovals(project).catch((err) => {
+        console.warn(`[drama] 自动采用定妆图失败：${err.message}`);
+      });
+    }
 
     if (job.cancelRequested) {
       await this.cancelProject(project, job, jobManager);
@@ -70,12 +74,40 @@ export class DramaRunner {
         }
         await this.drama.refreshAssets(project);
         // Newly generated stills are the latest look in auto mode.
-        await this.drama.ensureAutoApprovals(project);
+        if (!manualJob) await this.drama.ensureAutoApprovals(project);
       }
     }
 
-    const pending = (project.shots ?? []).filter((shot) => shot.status !== 'done');
-    if (pending.length === 0) {
+    const sortedShots = [...(project.shots ?? [])].sort((a, b) => a.index - b.index);
+    let targets;
+    if (manualJob) {
+      if (job.shotId) {
+        const target = sortedShots.find((shot) => shot.id === job.shotId);
+        if (!target) {
+          await this.failProject(project, job, jobManager, '要重做的镜头已经不存在');
+          return;
+        }
+        targets = [target];
+      } else {
+        targets = sortedShots.filter((shot) => shot.status !== 'done');
+      }
+    } else {
+      targets = sortedShots.filter((shot) => shot.status !== 'done');
+    }
+    // Manual jobs never assemble: the human reviews every clip first.
+    const assemble = job.assemble !== false && !manualJob;
+    const jobProgress = () => (manualJob
+      ? {
+          completed: targets.filter((shot) => shot.status === 'done').length,
+          total: targets.length
+        }
+      : this.drama.progress(project));
+
+    if (targets.length === 0) {
+      if (!assemble) {
+        await this.finishWithoutAssembly(project, job, jobManager, jobProgress());
+        return;
+      }
       await this.drama.setStatus(project, 'assembling');
       await jobManager.touch(job, { status: 'downloading' });
       try {
@@ -93,8 +125,9 @@ export class DramaRunner {
     }
 
     // Beat sheets are made while the pod wakes: the director only needs the
-    // text, and a failure falls back to the template per shot.
-    await this.prepareDirections(project, pending, job);
+    // text, and a failure falls back to the template per shot. Manual jobs use
+    // the saved prompt verbatim, so they skip this step.
+    if (!manualJob) await this.prepareDirections(project, targets, job);
 
     const deadline = Date.now() + (this.dramaConfig.projectMaxRuntimeMs ?? 3 * 60 * 60 * 1000);
     await jobManager.touch(job, { status: 'waking', startedAt: Date.now() });
@@ -110,14 +143,14 @@ export class DramaRunner {
     await this.drama.setStatus(project, 'running', { startedAt: project.startedAt ?? Date.now() });
     await jobManager.touch(job, {
       status: 'generating',
-      progress: this.drama.progress(project)
+      progress: jobProgress()
     });
 
     const uploadCache = new Map();
-    const shots = [...(project.shots ?? [])].sort((a, b) => a.index - b.index);
+    const shots = manualJob ? targets : sortedShots;
 
     for (const shot of shots) {
-      if (shot.status === 'done') continue;
+      if (!manualJob && shot.status === 'done') continue;
       if (job.cancelRequested) {
         await this.cancelProject(project, job, jobManager);
         return;
@@ -135,11 +168,15 @@ export class DramaRunner {
       const ok = await this.runShot(job, jobManager, comfy, project, shot, uploadCache, deadline);
       if (!ok) return;
 
-      await jobManager.touch(job, { progress: this.drama.progress(project) });
+      await jobManager.touch(job, { progress: jobProgress() });
     }
 
     if (job.cancelRequested) {
       await this.cancelProject(project, job, jobManager);
+      return;
+    }
+    if (!assemble) {
+      await this.finishWithoutAssembly(project, job, jobManager, jobProgress());
       return;
     }
 
@@ -160,6 +197,27 @@ export class DramaRunner {
     }
     await jobManager.touch(job, { status: 'done', finishedAt: Date.now(), error: null });
     console.log(`[drama] 完成 ${project.id}，${project.shots.length} 镜`);
+  }
+
+  /** Manual job finished: keep the project editable and wait for review. */
+  async finishWithoutAssembly(project, job, jobManager, progress) {
+    if (job.cancelRequested || project.status === 'canceled') {
+      await this.cancelProject(project, job, jobManager);
+      return;
+    }
+    await this.drama.setStatus(project, 'draft', {
+      stage: 'videos',
+      jobId: null,
+      error: null,
+      finishedAt: null
+    });
+    await jobManager.touch(job, {
+      status: 'done',
+      progress,
+      finishedAt: Date.now(),
+      error: null
+    });
+    console.log(`[drama] 完成 ${project.id} 的手动生成，等待检查视频`);
   }
 
   /**
@@ -291,11 +349,17 @@ export class DramaRunner {
 
   /** Returns true on success, false when the whole project stopped. */
   async runShot(job, jobManager, comfy, project, shot, uploadCache, deadline) {
+    const manualJob = job.mode === 'manual-batch' || job.mode === 'manual-shot';
+    // The reviewed prompt is already fully compiled. Using it verbatim keeps
+    // this identical to the single-shot workbench, including no auto chain.
+    const verbatimPrompt = manualJob && shot.promptFinal?.trim() ? shot.promptFinal.trim() : '';
     let chain = { mode: null, previous: null };
-    try {
-      chain = await this.planChain(project, shot);
-    } catch (err) {
-      console.warn(`[drama] 第 ${shot.index} 镜衔接规划失败，按独立镜头生成：${err.message}`);
+    if (!verbatimPrompt) {
+      try {
+        chain = await this.planChain(project, shot);
+      } catch (err) {
+        console.warn(`[drama] 第 ${shot.index} 镜衔接规划失败，按独立镜头生成：${err.message}`);
+      }
     }
 
     const refs = resolveShotReferences(project, shot, {
@@ -411,7 +475,7 @@ export class DramaRunner {
           audios.push(uploaded);
         }
 
-        const prompt = composeShotPrompt(project, shot, refs, {
+        const prompt = verbatimPrompt || composeShotPrompt(project, shot, refs, {
           continuity: Boolean(video),
           anchorPicture: anchor?.picture ?? 0,
           // Validated against the refs that actually survived cropping/anchor.
@@ -465,6 +529,7 @@ export class DramaRunner {
           width: probe?.width ?? null,
           height: probe?.height ?? null,
           hasAudio: probe?.hasAudio ?? null,
+          source: 'generated',
           anchor: anchorInfo
         };
         shot.status = 'done';

@@ -87,7 +87,7 @@ test('progressSummary 处理 0 镜、部分完成和全部完成', () => {
   });
 });
 
-test('gateState 分别报告缺图、未选定妆照、空提示词和未上传视频', () => {
+test('gateState 分别报告缺图、未选定妆照、空提示词和还没有视频', () => {
   const gate = gateState(project({
     shots: [shot({ index: 1, promptFinal: '' }), shot({ id: 's2', index: 2, promptFinal: '写好了' })],
     assetPlan: {
@@ -103,6 +103,7 @@ test('gateState 分别报告缺图、未选定妆照、空提示词和未上传�
     'missing-assets', 'unapproved-characters', 'blank-prompts', 'pending-videos'
   ]);
   assert.match(gate.blockers[1].message, /林霜晚/);
+  assert.match(gate.blockers[3].message, /还没有视频/);
 });
 
 test('nextAction：镜头脚本没有镜头时拦住并解释', () => {
@@ -155,28 +156,88 @@ test('nextAction：提示词有空缺时不能确认', () => {
   assert.match(next.reason, /第 1 个镜头还没有提示词/);
 });
 
-test('nextAction：外部生成 → 上传视频 → 合成', () => {
-  const external = nextAction(project({ stage: 'external' }));
-  assert.equal(external.targetStage, 'videos');
-  assert.match(external.label, /去上传/);
+test('nextAction：外部生成阶段主操作是一次生成全部镜头', () => {
+  const external = nextAction(project({
+    stage: 'external',
+    shots: [shot({ promptFinal: '写好了' })]
+  }));
+  assert.equal(external.action, 'generate-all');
+  assert.match(external.label, /一次生成全部 1 镜/);
+  assert.equal(external.disabled, false);
 
-  const videos = nextAction(project({ stage: 'videos' }));
-  assert.equal(videos.action, 'assemble');
-  assert.equal(videos.disabled, true);
-  assert.match(videos.reason, /没有上传视频/);
+  const partial = nextAction(project({
+    stage: 'external',
+    shots: [
+      shot({ id: 's1', status: 'done', promptFinal: '写好了' }),
+      shot({ id: 's2', index: 2, promptFinal: '也写好了' })
+    ]
+  }));
+  assert.equal(partial.action, 'generate-all');
+  assert.match(partial.label, /继续生成未完成 1 镜/);
+
+  const blank = nextAction(project({ stage: 'external' }));
+  assert.equal(blank.action, 'generate-all');
+  assert.equal(blank.disabled, true);
+  assert.match(blank.reason, /还没有提示词/);
+
+  const noFfmpeg = nextAction(project({
+    stage: 'external',
+    shots: [shot({ promptFinal: '写好了' })]
+  }), { ffmpeg: false });
+  assert.equal(noFfmpeg.disabled, true);
+  assert.match(noFfmpeg.reason, /不能生成视频/);
+});
+
+test('nextAction：检查视频阶段可补生成，全部完成才合成', () => {
+  const pending = nextAction(project({
+    stage: 'videos',
+    shots: [shot({ promptFinal: '写好了' })]
+  }));
+  assert.equal(pending.action, 'generate-all');
+  assert.match(pending.label, /一次生成剩余 1 镜/);
+  assert.match(pending.reason, /上传本地视频/);
+
+  for (const status of ['failed', 'canceled', 'paused']) {
+    const retry = nextAction(project({
+      status,
+      error: '第 1 镜生成失败：显存不足',
+      stage: 'videos',
+      shots: [shot({ promptFinal: '写好了' })]
+    }));
+    assert.equal(retry.action, 'generate-all', status);
+    assert.match(retry.label, /继续生成剩余 1 镜/, status);
+  }
+
+  const blank = nextAction(project({
+    stage: 'videos',
+    shots: [shot({ promptFinal: '' })]
+  }));
+  assert.equal(blank.action, 'generate-all');
+  assert.equal(blank.disabled, true);
+  assert.match(blank.reason, /还没有提示词/);
 
   const doneShot = nextAction(project({
     stage: 'videos',
-    shots: [shot({ status: 'done', promptFinal: 'x' })]
+    shots: [shot({ status: 'done', promptFinal: '写好了' })]
   }));
+  assert.equal(doneShot.action, 'assemble');
   assert.equal(doneShot.disabled, false);
 
-  const noFfmpeg = nextAction(project({
+  const noFfmpegPending = nextAction(project({
     stage: 'videos',
-    shots: [shot({ status: 'done' })]
+    shots: [shot({ promptFinal: '写好了' })]
   }), { ffmpeg: false });
-  assert.equal(noFfmpeg.disabled, true);
-  assert.match(noFfmpeg.reason, /不能合成视频/);
+  assert.equal(noFfmpegPending.action, 'generate-all');
+  assert.equal(noFfmpegPending.disabled, true);
+  assert.match(noFfmpegPending.reason, /不能生成视频/);
+
+  const noFfmpegDone = nextAction(project({
+    stage: 'videos',
+    shots: [shot({ status: 'done', promptFinal: '写好了' })]
+  }), { ffmpeg: false });
+  assert.equal(noFfmpegDone.action, 'assemble');
+  assert.equal(noFfmpegDone.disabled, true);
+  assert.match(noFfmpegDone.reason, /不能合成视频/);
 });
 
 test('nextAction：自动模式的开始、运行、继续和完成', () => {

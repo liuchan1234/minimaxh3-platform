@@ -348,6 +348,84 @@ const manualStart = await json(`/api/drama/projects/${manual.id}/start`, { metho
 check('手动模式拒绝自动生成', manualStart.status === 400 && /手动模式/.test(manualStart.data.error ?? ''),
   `status=${manualStart.status} error=${manualStart.data.error ?? ''}`);
 
+// ---------------------------------------------------------------- 平台批量生成 / 单镜重做
+//
+// Manual projects can now film on the platform. Batch generation must not
+// assemble, and a single-shot regeneration must touch only its target.
+
+if (!capabilities.ffmpeg) {
+  console.log('SKIP  没有 ffmpeg，跳过平台批量生成与单镜重做');
+} else {
+  const generate = await json(`/api/drama/projects/${manual.id}/generate`, {
+    method: 'POST',
+    headers
+  });
+  check('精细项目可以一次生成全部镜头',
+    generate.status === 202
+    && generate.data.project?.stage === 'videos'
+    && generate.data.project?.status === 'queued',
+    `status=${generate.status} stage=${generate.data.project?.stage} project=${generate.data.project?.status}`);
+
+  const waitForIdle = async (initial) => {
+    const deadline = Date.now() + 120_000;
+    let view = initial;
+    while (Date.now() < deadline) {
+      if (!['queued', 'running'].includes(view?.status)) break;
+      await sleep(500);
+      view = (await json(`/api/drama/projects/${manual.id}`)).data;
+    }
+    return view;
+  };
+
+  const generatedView = await waitForIdle(generate.data.project);
+  check('平台批量生成完成并进入检查视频',
+    generatedView?.stage === 'videos'
+    && generatedView?.status === 'draft'
+    && generatedView?.shots?.every((shot) => shot.status === 'done' && shot.result?.source === 'generated')
+    && generatedView?.progress?.completed === generatedView?.progress?.total
+    && !generatedView?.result,
+    `stage=${generatedView?.stage} project=${generatedView?.status} shots=${(generatedView?.shots ?? []).map((shot) => `${shot.status}/${shot.result?.source}`).join(',')}`);
+
+  const targetShot = generatedView?.shots?.[0];
+  const siblingShot = generatedView?.shots?.[1];
+  const targetSeed = targetShot?.seed;
+  const siblingResult = JSON.stringify(siblingShot?.result ?? null);
+
+  const regenerate = await json(
+    `/api/drama/projects/${manual.id}/shots/${targetShot?.id}/regenerate`,
+    { method: 'POST', headers }
+  );
+  check('单镜重新生成入队',
+    regenerate.status === 202 && regenerate.data.project?.status === 'queued',
+    `status=${regenerate.status} project=${regenerate.data.project?.status} error=${regenerate.data.error ?? ''}`);
+
+  const regeneratedView = await waitForIdle(regenerate.data.project);
+  const regeneratedTarget = regeneratedView?.shots?.find((shot) => shot.id === targetShot?.id);
+  const regeneratedSibling = regeneratedView?.shots?.find((shot) => shot.id === siblingShot?.id);
+  check('单镜重新生成只改目标镜头',
+    regeneratedView?.stage === 'videos'
+    && regeneratedView?.status === 'draft'
+    && regeneratedTarget?.status === 'done'
+    && regeneratedTarget?.result?.source === 'generated'
+    && regeneratedTarget?.seed !== targetSeed
+    && JSON.stringify(regeneratedSibling?.result ?? null) === siblingResult
+    && !regeneratedView?.result,
+    `targetSeed=${targetSeed}->${regeneratedTarget?.seed} stage=${regeneratedView?.stage} project=${regeneratedView?.status}`);
+
+  let cleanupOk = true;
+  for (const shot of regeneratedView?.shots ?? []) {
+    const removed = await json(`/api/drama/projects/${manual.id}/shots/${shot.id}/video`, {
+      method: 'DELETE'
+    });
+    if (removed.status !== 200) cleanupOk = false;
+  }
+  const afterCleanup = await json(`/api/drama/projects/${manual.id}`);
+  check('清理平台生成的测试视频',
+    cleanupOk && afterCleanup.data.stage === 'videos'
+    && afterCleanup.data.shots?.every((shot) => shot.status === 'pending'),
+    `stage=${afterCleanup.data.stage} pending=${afterCleanup.data.shots?.filter((shot) => shot.status === 'pending').length}`);
+}
+
 const manualBack = await json(`/api/drama/projects/${manual.id}/confirm`, {
   method: 'POST',
   headers,

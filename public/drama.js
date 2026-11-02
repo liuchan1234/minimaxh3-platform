@@ -227,7 +227,7 @@ function stageIndex(stage) {
 function stageLabel(stage) {
   if (stage === 'assembling') return '合成成片';
   const step = displayStepOf(stage);
-  if (step.key === 'generate') return stage === 'external' ? '生成视频 · 去 AI 工具' : '生成视频 · 上传';
+  if (step.key === 'generate') return stage === 'external' ? '生成视频 · 平台 / AI 工具' : '生成视频 · 检查视频';
   return step.label;
 }
 
@@ -1199,19 +1199,26 @@ function renderPromptsStage(project, readOnly) {
 
 function renderExternalStage(project, readOnly) {
   const checked = project.shots.filter((shot) => state.externalChecked.has(shot.id)).length;
+  const done = project.shots.filter((shot) => shot.status === 'done').length;
   const total = project.shots.length;
   const steps = `
     <div class="external-steps">
-      <div class="external-step"><b>1 复制</b>逐镜复制提示词，连同参考图一起放进 AI 视频工具。</div>
-      <div class="external-step"><b>2 生成</b>沿用同一画幅与时长，尽量保持角色一致。</div>
-      <div class="external-step"><b>3 标记</b>生成完一镜就勾上「已生成」，方便核对。</div>
+      <div class="external-step"><b>1 平台生成</b>点底部「一次生成全部镜头」，平台逐镜生成后进入检查视频。</div>
+      <div class="external-step"><b>2 外部工具</b>也可以逐镜复制提示词，连同参考图放进 AI 视频工具。</div>
+      <div class="external-step"><b>3 标记</b>外部生成一镜就勾上「外部工具已生成」，方便核对。</div>
     </div>
   `;
   const cards = project.shots.map((shot) => shotCard(project, shot, 'external', { readOnly })).join('');
   showPanel('detail-shots', viewBanner(project) + stageIntro(project, 'external', {
-    title: '去 AI 工具生成',
-    instruction: '逐条复制到 AI 视频工具生成。「已生成」只是本机进度记录，不会改变项目阶段。',
-    chips: [{ label: `已标记 ${checked}/${total}`, tone: checked === total ? 'ok' : '' }],
+    title: '生成视频',
+    instruction: readOnly
+      ? '这是之前的生成记录，只能查看。'
+      : '可以直接在平台一次生成全部镜头；也可以复制提示词到外部 AI 工具，生成后把视频传回来。',
+    chips: [
+      `${total} 个镜头`,
+      done ? { label: `已有视频 ${done}/${total}`, tone: done === total ? 'ok' : 'warn' } : '',
+      { label: `外部工具已标记 ${checked}/${total}`, tone: checked === total && total ? 'ok' : '' }
+    ].filter(Boolean),
     extra: '<button class="btn ghost sm" type="button" data-action="export-prompts">导出提示词 .md</button>'
   }) + steps + cards);
 }
@@ -1219,14 +1226,32 @@ function renderExternalStage(project, readOnly) {
 function renderVideosStage(project, readOnly) {
   const done = project.shots.filter((shot) => shot.status === 'done').length;
   const total = project.shots.length;
+  const generated = project.shots.filter((shot) => shot.status === 'done' && shot.result?.source !== 'upload').length;
+  const uploaded = project.shots.filter((shot) => shot.status === 'done' && shot.result?.source === 'upload').length;
+  const pending = Math.max(0, total - done);
+  const active = ACTIVE.has(project.status);
+  let instruction;
+  if (readOnly) {
+    instruction = '这是之前的视频记录，只能查看。回到当前步骤才能重新生成或替换。';
+  } else if (active) {
+    instruction = '平台正在逐镜生成视频，完成后回到这里检查。可以离开页面，进度会保留。';
+  } else if (done) {
+    instruction = `已有 ${done}/${total} 镜视频${generated ? `，其中平台生成 ${generated} 镜` : ''}。展开预览，有问题的那一镜可以重新生成；也可以换成本地视频。全部满意后合成。`;
+  } else {
+    instruction = '展开每个镜头，可以直接在平台生成这一镜，或把 mp4 拖进去/点「选择视频」；全部到齐后合成。';
+  }
   const cards = project.shots.map((shot) => shotCard(project, shot, 'videos', { readOnly })).join('');
+  const progress = active && !readOnly ? progressBlock(project, project.status === 'queued' ? '排队中，等待 GPU…' : '正在逐镜生成视频…') : '';
   showPanel('detail-shots', viewBanner(project) + stageIntro(project, 'videos', {
-    title: '上传视频',
-    instruction: readOnly
-      ? '这是已上传的视频，只能查看。回到当前步骤才能替换或删除。'
-      : '展开每个镜头，把 mp4 拖进去或点「选择视频」。平台会检查音轨、时长和画幅；全部到齐后合成。',
-    chips: [{ label: `已上传 ${done}/${total}`, tone: done === total ? 'ok' : 'warn' }]
-  }) + cards);
+    title: '检查视频',
+    instruction,
+    chips: [
+      { label: `已有视频 ${done}/${total}`, tone: done === total ? 'ok' : 'warn' },
+      generated ? { label: `平台生成 ${generated}` } : '',
+      uploaded ? { label: `本地上传 ${uploaded}` } : '',
+      pending ? { label: `待补 ${pending}`, tone: 'warn' } : ''
+    ].filter(Boolean)
+  }) + progress + cards);
 }
 
 function renderDoneStage(project) {
@@ -1452,6 +1477,11 @@ function actionPlan(project) {
     ));
   } else if (next.action === 'start' || next.action === 'resume') {
     buttons.push(primary('data-action="start"', next.label, next.disabled));
+  } else if (next.action === 'generate-all') {
+    buttons.push(primary('data-action="generate-all"', next.label, next.disabled));
+    if (project.mode === 'manual' && actualStage(project) === 'external') {
+      buttons.push(ghost('data-action="stage" data-stage="videos"', '视频已经生成好了，去上传'));
+    }
   } else if (next.action === 'assemble') {
     buttons.push(primary('data-action="assemble"', next.label, next.disabled));
   } else if (next.action === 'download') {
@@ -1748,7 +1778,7 @@ function promptBlock(project, shot, locked = false) {
   return `
     <div class="prompt-final">
       <div class="prompt-final-head">
-        <span class="muted tiny">画面提示词 · ${source}${locked ? ' · 已上传视频，删除视频后可改' : ''}</span>
+        <span class="muted tiny">画面提示词 · ${source}${locked ? ' · 已有视频，删除视频后可改' : ''}</span>
         ${stale}
         <button class="btn ghost sm" type="button" data-shot-prompt${canEdit ? '' : ' disabled'}>重新生成这一镜</button>
         <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
@@ -1906,8 +1936,14 @@ function shotVideoDropzone(project, shot, readOnly) {
   const result = shot.result;
   const busy = state.videoBusy === shot.id;
   const error = state.videoErrors.get(shot.id);
+  const shotError = shot.error ? plainError(shot.error) : '';
+  const generated = result && result.source !== 'upload';
+  const canRegenerate = !readOnly
+    && Boolean(configCaps().ffmpeg)
+    && !busy
+    && state.busy.size === 0;
   const info = result
-    ? `已上传 ${formatDuration(result.duration)} · ${result.width}×${result.height} · ${result.hasAudio ? '有音轨' : '无音轨'}${result.originalName ? ` · ${escapeHtml(result.originalName)}` : ''}`
+    ? `${generated ? '平台生成' : '已上传'} ${formatDuration(result.duration)} · ${result.width}×${result.height} · ${result.hasAudio ? '有音轨' : '无音轨'}${result.originalName ? ` · ${escapeHtml(result.originalName)}` : ''}`
     : 'mp4，必须带音轨；时长接近镜头脚本，画幅与项目一致';
   const controls = readOnly ? '' : `
     <div class="row wrap">
@@ -1915,6 +1951,7 @@ function shotVideoDropzone(project, shot, readOnly) {
         <input type="file" accept="video/mp4,.mp4" hidden data-shot-video="${escapeHtml(shot.id)}"${busy ? ' disabled' : ''}>
       </label>
       ${result ? '<button class="btn ghost sm danger" type="button" data-shot-video-remove>删除视频</button>' : ''}
+      ${canRegenerate ? `<button class="btn ghost sm" type="button" data-shot-regenerate>${result ? '重新生成视频' : '在平台生成这一镜'}</button>` : ''}
     </div>
   `;
   const preview = result && shot.streamUrl
@@ -1923,10 +1960,11 @@ function shotVideoDropzone(project, shot, readOnly) {
   return `
     <div class="dropzone${result ? ' has-file' : ''}${busy ? ' is-busy' : ''}" data-drop-shot="${escapeHtml(shot.id)}">
       <div class="dropzone-main">
-        <b>${busy ? '上传并校验中…' : result ? '已上传' : '拖入或选择这一镜的 mp4'}</b>
+        <b>${busy ? '上传并校验中…' : result ? (generated ? '平台生成' : '已上传') : '拖入或选择这一镜的 mp4'}</b>
         <span class="muted tiny">${busy ? '正在检查音轨、时长与画幅' : info}</span>
         ${controls}
         ${error ? `<p class="error">${escapeHtml(plainError(error))}</p>` : ''}
+        ${shotError ? `<p class="error">${escapeHtml(shotError)}</p>` : ''}
       </div>
       ${preview}
     </div>
@@ -2027,10 +2065,13 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
   const expanded = state.expandedShots.has(shot.id);
 
   const externalCheck = stage === 'external'
-    ? `<label class="check"><input type="checkbox" data-external-check="${escapeHtml(shot.id)}" ${state.externalChecked.has(shot.id) ? 'checked' : ''}>已生成</label>`
+    ? `<label class="check"><input type="checkbox" data-external-check="${escapeHtml(shot.id)}" ${state.externalChecked.has(shot.id) ? 'checked' : ''}>外部工具已生成</label>`
     : '';
+  const shotWorking = ['uploading', 'submitting', 'generating', 'downloading'].includes(shot.status);
   const uploadedLabel = stage === 'videos'
-    ? (shot.status === 'done' ? '<span class="status-chip ok">已上传</span>' : '<span class="status-chip warn">待上传</span>')
+    ? (shot.status === 'done'
+      ? `<span class="status-chip ok">${shot.result?.source === 'upload' ? '已上传' : '平台生成'}</span>`
+      : shotWorking ? '' : '<span class="status-chip warn">待补视频</span>')
     : '';
   const badges = [
     stage === 'prompts' && shot.promptStale ? '<span class="prompt-stale">可能过期</span>' : '',
@@ -2189,7 +2230,7 @@ async function confirmStage(stage, force = false) {
       applyProject(project);
       const message = stage === 'external'
         ? '提示词已确认，逐镜复制到 AI 视频工具生成即可'
-        : stage === 'videos' ? '可以逐镜上传视频了' : '';
+        : stage === 'videos' ? '可以逐镜上传或生成视频了' : '';
       if (message) toast(message);
       await reloadProjectsOnly();
     } catch (err) {
@@ -2210,6 +2251,56 @@ async function startProject() {
       await reloadProjectsOnly();
     } catch (err) {
       showDetailError(err.message);
+    }
+  });
+}
+
+async function generateAllProject() {
+  if (!state.current) return;
+  if (!state.config?.drama?.ffmpeg) return showDetailError('服务器暂时不能生成视频，请联系管理员');
+  if (!editable(state.current)) return;
+  await withBusy('generate-all', async () => {
+    if (state.dirty && !(await saveProject({ silent: true }))) return;
+    showDetailError('');
+    try {
+      const data = await api(`/api/drama/projects/${state.current.id}/generate`, { method: 'POST' });
+      applyProject(data.project);
+      await reloadProjectsOnly();
+      toast('已开始逐镜生成，完成后会进入检查视频');
+    } catch (err) {
+      showDetailError(err.message);
+    }
+  });
+}
+
+async function regenerateShotVideo(shot) {
+  if (!state.current || !shot) return;
+  if (!state.config?.drama?.ffmpeg) return showDetailError('服务器暂时不能生成视频，请联系管理员');
+  if (!editable(state.current)) return;
+  if (state.busy.size) return;
+  const message = shot.result
+    ? `重新生成第 ${shot.index} 镜？当前视频会被覆盖，并换一个新的随机种子；成片需要重新合成。同场景后面的镜头可能也要一起重做。要改提示词，请先删除视频回第 3 步。`
+    : `在平台生成第 ${shot.index} 镜？生成后可以和其他镜头一起合成。要改提示词，请先回第 3 步。`;
+  if (!confirm(message)) return;
+  await withBusy('regen', async () => {
+    if (state.dirty && !(await saveProject({ silent: true }))) return;
+    showDetailError('');
+    state.panelSig = '';
+    renderStage(state.current, { force: true });
+    try {
+      const data = await api(`/api/drama/projects/${state.current.id}/shots/${shot.id}/regenerate`, {
+        method: 'POST'
+      });
+      applyProject(data.project);
+      await reloadProjectsOnly();
+      toast(`已开始生成第 ${shot.index} 镜`);
+    } catch (err) {
+      showDetailError(err.message);
+    } finally {
+      if (state.current && state.screen === 'project') {
+        state.panelSig = '';
+        renderStage(state.current, { force: true });
+      }
     }
   });
 }
@@ -2846,6 +2937,7 @@ function bind() {
     if (action === 'gen-prompts') return generatePrompts();
     if (action === 'gen-prompts-all') return generatePrompts();
     if (action === 'start') return startProject();
+    if (action === 'generate-all') return generateAllProject();
     if (action === 'cancel') return cancelProject();
     if (action === 'assemble') return assembleProject();
     if (action === 'reopen') return reopenProject();
@@ -2942,6 +3034,10 @@ function bind() {
       return;
     }
     if (!editable(state.current)) return;
+    if (event.target.closest('[data-shot-regenerate]')) {
+      await regenerateShotVideo(shot);
+      return;
+    }
     if (event.target.closest('[data-dialogue-add]')) {
       const lines = shot.dialogueLines ?? (shot.dialogueLines = []);
       if (lines.length >= 4) return;

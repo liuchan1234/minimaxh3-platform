@@ -1624,6 +1624,36 @@ app.delete('/api/drama/projects/:id/shots/:sid/video', requireAuth, async (req, 
   }
 });
 
+app.post('/api/drama/projects/:id/generate', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    if (!ffmpegAvailable) {
+      return res.status(503).json({ error: '服务器未安装 ffmpeg，无法生成视频' });
+    }
+    const job = await drama.generateAll(project, jobs);
+    res.status(202).json({ project: drama.publicView(project), jobId: job.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/drama/projects/:id/shots/:sid/regenerate', requireAuth, async (req, res, next) => {
+  try {
+    const project = projectOr404(req, res);
+    if (!project) return;
+    const shot = shotOr404(project, req, res);
+    if (!shot) return;
+    if (!ffmpegAvailable) {
+      return res.status(503).json({ error: '服务器未安装 ffmpeg，无法生成视频' });
+    }
+    const job = await drama.regenerateShot(project, shot, jobs, { seed: req.body?.seed });
+    res.status(202).json({ project: drama.publicView(project), jobId: job.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.post('/api/drama/projects/:id/start', requireAuth, async (req, res, next) => {
   try {
     const project = projectOr404(req, res);

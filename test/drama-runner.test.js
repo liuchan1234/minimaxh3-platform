@@ -132,6 +132,20 @@ function makeJob(project, extra = {}) {
   };
 }
 
+async function manualProject(drama, count = 2) {
+  const project = await drama.create({
+    story: '故事',
+    mode: 'manual',
+    storyboard: storyboard(count)
+  });
+  project.stage = 'videos';
+  for (const item of project.shots) {
+    item.promptFinal = `用户确认的最终提示词 ${item.index}`;
+  }
+  await drama.persist();
+  return project;
+}
+
 test('逐镜生成并拼接成片', async () => {
   const { drama, runner, jobManager, calls, cleanup } = await setup();
   const project = await drama.create({ story: '故事', storyboard: storyboard(2) });
@@ -688,5 +702,125 @@ test('一镜多句台词：每个说话人的音频各上传一次并按顺序�
   assert.match(calls.generates[0].prompt, /<Audio 2>/);
   assert.match(calls.generates[0].prompt, /第一句。/);
   assert.match(calls.generates[0].prompt, /第二句。/);
+  await cleanup();
+});
+
+test('manual-batch 生成全部镜头但不自动合成，提示词原样使用', async () => {
+  let assembles = 0;
+  const { drama, runner, jobManager, calls, cleanup } = await setup({
+    assemble: async ({ outPath }) => {
+      assembles += 1;
+      await fsp.writeFile(outPath, Buffer.from('should-not-exist'));
+      return { duration: 8, width: 720, height: 1280, hasAudio: true };
+    }
+  });
+  const project = await manualProject(drama, 2);
+  const job = makeJob(project, { mode: 'manual-batch', assemble: false });
+
+  await runner.run(job, jobManager);
+
+  assert.equal(assembles, 0);
+  assert.equal(project.stage, 'videos');
+  assert.equal(project.status, 'draft');
+  assert.equal(project.jobId, null);
+  assert.equal(project.result, null);
+  assert.equal(project.shots.every((shot) => shot.status === 'done'), true);
+  assert.equal(project.shots.every((shot) => shot.result.source === 'generated'), true);
+  assert.equal(job.status, 'done');
+  assert.deepEqual(job.progress, { completed: 2, total: 2 });
+  assert.equal(calls.generates.length, 2);
+  assert.equal(calls.generates[1].prompt, project.shots[1].promptFinal);
+  assert.equal(calls.generates[1].video, null);
+  await assert.rejects(() => fsp.access(drama.finalPath(project.id)), /ENOENT/);
+  await cleanup();
+});
+
+test('manual-shot 只生成目标镜头，兄弟镜头和成片都不受影响', async () => {
+  let assembles = 0;
+  const { drama, runner, jobManager, calls, cleanup } = await setup({
+    assemble: async ({ outPath }) => {
+      assembles += 1;
+      await fsp.writeFile(outPath, Buffer.from('should-not-exist'));
+      return { duration: 8, width: 720, height: 1280, hasAudio: true };
+    }
+  });
+  const project = await manualProject(drama, 2);
+  Object.assign(project.shots[0], {
+    status: 'done',
+    attempts: 1,
+    seed: 111,
+    result: { source: 'upload', duration: 4, storedName: 'keep.mp4' }
+  });
+  Object.assign(project.shots[1], {
+    status: 'pending',
+    attempts: 0,
+    seed: 333,
+    result: null
+  });
+  await drama.persist();
+
+  const job = makeJob(project, {
+    mode: 'manual-shot',
+    shotId: project.shots[1].id,
+    assemble: false,
+    progress: { completed: 0, total: 1 }
+  });
+  await runner.run(job, jobManager);
+
+  assert.equal(assembles, 0);
+  assert.equal(calls.generates.length, 1);
+  assert.equal(calls.generates[0].params.seed, 333);
+  assert.equal(calls.generates[0].prompt, project.shots[1].promptFinal);
+  assert.equal(calls.generates[0].video, null);
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[0].seed, 111);
+  assert.deepEqual(project.shots[0].result, {
+    source: 'upload', duration: 4, storedName: 'keep.mp4'
+  });
+  assert.equal(project.shots[1].status, 'done');
+  assert.equal(project.shots[1].result.source, 'generated');
+  assert.equal(project.status, 'draft');
+  assert.equal(project.stage, 'videos');
+  assert.deepEqual(job.progress, { completed: 1, total: 1 });
+  await assert.rejects(() => fsp.access(drama.finalPath(project.id)), /ENOENT/);
+  await cleanup();
+});
+
+test('manual-batch 失败保留已完成镜头，之后可以用单镜任务补', async () => {
+  let attempts = 0;
+  const { drama, runner, jobManager, calls, cleanup } = await setup({
+    generateClip: async (args) => {
+      attempts += 1;
+      if (attempts === 2 || attempts === 3) throw new Error('显存不足');
+      return { buffer: Buffer.from('ok'), params: args.params };
+    }
+  });
+  const project = await manualProject(drama, 2);
+  const firstJob = makeJob(project, { mode: 'manual-batch', assemble: false });
+  await runner.run(firstJob, jobManager);
+
+  assert.equal(project.status, 'failed');
+  assert.match(project.error, /第 2 镜生成失败/);
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[0].result.source, 'generated');
+  assert.equal(project.shots[1].status, 'failed');
+  assert.equal(firstJob.status, 'failed');
+
+  const secondJob = makeJob(project, {
+    id: 'job-2',
+    mode: 'manual-shot',
+    shotId: project.shots[1].id,
+    assemble: false,
+    progress: { completed: 0, total: 1 }
+  });
+  await runner.run(secondJob, jobManager);
+
+  assert.equal(attempts, 4);
+  assert.equal(project.status, 'draft');
+  assert.equal(project.stage, 'videos');
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[1].status, 'done');
+  assert.equal(secondJob.status, 'done');
+  assert.equal(calls.generates.length, 4);
   await cleanup();
 });

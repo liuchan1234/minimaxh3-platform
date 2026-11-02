@@ -1111,6 +1111,153 @@ export class DramaManager {
     }
   }
 
+  /**
+   * Queue a manual generation job. Only `targets` are reset, the project moves
+   * into the backend `videos` stage, and every touched field is restored if the
+   * queue refuses the job.
+   */
+  async queueManualJob(project, jobs, { mode, targets, shotId = null, seeds = null } = {}) {
+    const previous = {
+      status: project.status,
+      stage: project.stage,
+      jobId: project.jobId ?? null,
+      error: project.error ?? null,
+      finishedAt: project.finishedAt ?? null,
+      startedAt: project.startedAt ?? null,
+      runNumber: project.runNumber ?? 0,
+      estimate: project.estimate ?? null,
+      result: project.result ?? null,
+      shots: targets.map((shot) => ({
+        shot,
+        state: {
+          status: shot.status,
+          attempts: shot.attempts,
+          comfyPromptId: shot.comfyPromptId ?? null,
+          error: shot.error ?? null,
+          result: shot.result ?? null,
+          startedAt: shot.startedAt ?? null,
+          finishedAt: shot.finishedAt ?? null,
+          seed: shot.seed
+        }
+      }))
+    };
+
+    await this.confirmStage(project, 'videos');
+    if (project.result) {
+      project.result = null;
+      await fsp.rm(this.finalPath(project.id), { force: true }).catch(() => {});
+    }
+    for (const shot of targets) {
+      Object.assign(shot, {
+        status: 'pending',
+        attempts: 0,
+        comfyPromptId: null,
+        error: null,
+        result: null,
+        startedAt: null,
+        finishedAt: null
+      });
+      if (seeds?.has(shot.id)) shot.seed = seeds.get(shot.id);
+    }
+    project.status = 'queued';
+    project.jobId = null;
+    project.error = null;
+    project.finishedAt = null;
+    project.startedAt = Date.now();
+    project.runNumber = (project.runNumber ?? 0) + 1;
+    project.updatedAt = Date.now();
+    project.estimate = this.estimate(project);
+    await this.persist();
+
+    try {
+      const job = await jobs.createDrama({
+        projectId: project.id,
+        title: project.title,
+        total: targets.length,
+        mode,
+        shotId,
+        assemble: false
+      });
+      project.jobId = job.id;
+      project.updatedAt = Date.now();
+      await this.persist();
+      return job;
+    } catch (err) {
+      Object.assign(project, {
+        status: previous.status,
+        stage: previous.stage,
+        jobId: previous.jobId,
+        error: previous.error,
+        finishedAt: previous.finishedAt,
+        startedAt: previous.startedAt,
+        runNumber: previous.runNumber,
+        estimate: previous.estimate,
+        result: previous.result,
+        updatedAt: Date.now()
+      });
+      for (const { shot, state } of previous.shots) Object.assign(shot, state);
+      await this.persist();
+      throw err;
+    }
+  }
+
+  /** Manual project: generate every shot that does not have a video yet. */
+  async generateAll(project, jobs) {
+    if (project.mode !== 'manual') throw bad(400, '只有精细审核项目可以在平台批量生成');
+    const stage = this.stageOf(project);
+    if (!['external', 'videos'].includes(stage)) {
+      throw bad(409, '请先确认提示词，进入「生成视频」这一步');
+    }
+    await this.refreshAssets(project);
+    const error = this.validate(project);
+    if (error) throw bad(400, error);
+
+    const targets = (project.shots ?? []).filter((shot) => shot.status !== 'done');
+    if (!targets.length) {
+      throw bad(409, '所有镜头都已经有视频，要重做请用每镜的「重新生成视频」');
+    }
+    const blank = targets.filter((shot) => !shot.promptFinal?.trim());
+    if (blank.length) {
+      throw bad(400, `第 ${blank.map((shot) => shot.index).join('、')} 镜还没有生成提示词`);
+    }
+    return this.queueManualJob(project, jobs, {
+      mode: 'manual-batch',
+      targets,
+      shotId: null
+    });
+  }
+
+  /**
+   * Manual project: regenerate exactly one shot, with a fresh seed by default.
+   * Siblings keep their clips and are not queued.
+   */
+  async regenerateShot(project, shot, jobs, { seed } = {}) {
+    if (project.mode !== 'manual') throw bad(400, '只有精细审核项目可以单镜重新生成');
+    if (this.stageOf(project) !== 'videos') throw bad(409, '请先进入「检查视频」这一步');
+    await this.refreshAssets(project);
+    const error = this.validate(project);
+    if (error) throw bad(400, error);
+    if (!shot?.id || !(project.shots ?? []).some((item) => item.id === shot.id)) {
+      throw bad(404, '镜头不存在');
+    }
+    if (!shot.promptFinal?.trim()) {
+      throw bad(400, `第 ${shot.index} 镜还没有生成提示词`);
+    }
+
+    let nextSeed = randomSeed();
+    if (seed !== undefined && seed !== null && seed !== '') {
+      const value = Number(seed);
+      if (!Number.isInteger(value) || value < 0) throw bad(400, '种子必须是非负整数');
+      nextSeed = Math.min(value, 2 ** 48);
+    }
+    return this.queueManualJob(project, jobs, {
+      mode: 'manual-shot',
+      targets: [shot],
+      shotId: shot.id,
+      seeds: new Map([[shot.id, nextSeed]])
+    });
+  }
+
   async cancel(project, jobs) {
     if (project.jobId) {
       try {

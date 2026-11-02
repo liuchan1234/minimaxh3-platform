@@ -26,7 +26,7 @@ export const DISPLAY_STEPS = [
   {
     key: 'generate',
     label: '生成视频',
-    instruction: '去 AI 工具生成视频，再把生成好的视频传回来。',
+    instruction: '可以在平台批量生成，也可以复制提示词去 AI 工具；生成后逐镜检查，有问题的单独重做。',
     stages: ['external', 'videos']
   },
   {
@@ -123,7 +123,7 @@ export function gateState(project) {
   if (pendingVideos.length) {
     blockers.push({
       code: 'pending-videos',
-      message: `还有 ${pendingVideos.length} 个镜头没有上传视频`
+      message: `还有 ${pendingVideos.length} 个镜头还没有视频`
     });
   }
 
@@ -240,30 +240,61 @@ export function nextAction(project, { ffmpeg = true, imageGen = true } = {}) {
     });
   }
   if (stage === 'external') {
+    const pending = Math.max(0, summary.total - summary.completed);
+    if (!summary.total) {
+      return action({
+        action: 'generate-all',
+        label: '一次生成全部镜头',
+        disabled: true,
+        reason: '还没有镜头'
+      });
+    }
+    if (!pending) {
+      return action({
+        action: 'generate-all',
+        label: '全部镜头都已有视频',
+        disabled: true,
+        reason: '去「检查视频」逐镜查看，然后合成'
+      });
+    }
+    const blank = blocker('blank-prompts');
     return action({
-      action: 'confirm',
-      label: '视频生成好了，去上传',
-      nextLabel: '接着把拍好的视频逐个上传',
-      targetStage: 'videos'
+      action: 'generate-all',
+      label: summary.completed ? `继续生成未完成 ${pending} 镜` : `一次生成全部 ${pending} 镜`,
+      nextLabel: '平台逐镜生成，完成后逐镜检查',
+      disabled: Boolean(blank || !ffmpeg),
+      reason: blank || (ffmpeg ? '' : '服务器暂时不能生成视频，可以复制提示词去 AI 工具')
     });
   }
   if (stage === 'videos') {
-    const pending = blocker('pending-videos');
-    if (!ffmpeg) {
+    const pendingCount = Math.max(0, summary.total - summary.completed);
+    if (!pendingCount) {
+      if (!ffmpeg) {
+        return action({
+          action: 'assemble',
+          label: '合成成片',
+          nextLabel: '全部镜头到齐后合成整片',
+          disabled: true,
+          reason: '服务器暂时不能合成视频，请联系管理员'
+        });
+      }
       return action({
         action: 'assemble',
         label: '合成成片',
-        nextLabel: '全部上传后合成整片',
-        disabled: true,
-        reason: '服务器暂时不能合成视频，请联系管理员'
+        nextLabel: '全部镜头到齐后合成整片'
       });
     }
+    const retry = ['failed', 'canceled', 'paused'].includes(project.status);
+    const blank = blocker('blank-prompts');
     return action({
-      action: 'assemble',
-      label: '合成成片',
-      nextLabel: '全部上传后合成整片',
-      disabled: Boolean(pending),
-      reason: pending
+      action: 'generate-all',
+      label: retry ? `继续生成剩余 ${pendingCount} 镜` : `一次生成剩余 ${pendingCount} 镜`,
+      nextLabel: '只补还没有视频的镜头，完成后逐镜检查',
+      disabled: Boolean(blank || !ffmpeg),
+      reason: blank
+        || (ffmpeg
+          ? (retry ? plainError(project.error) || '接着生成剩下的镜头' : '也可以直接在每镜卡片上传本地视频')
+          : '服务器暂时不能生成视频，请联系管理员')
     });
   }
   if (summary.hasFinal) {
@@ -277,6 +308,11 @@ const STATUS_LABEL = {
   draft: '待开始',
   queued: '排队中',
   running: '生成中',
+  uploading: '准备参考图',
+  submitting: '提交生成',
+  generating: '生成中',
+  downloading: '取回视频',
+  interrupted: '已中断',
   assembling: '合成中',
   paused: '已暂停',
   failed: '出错了',

@@ -190,8 +190,12 @@ export class JobManager {
     return job;
   }
 
-  /** One queue slot for a whole episode. Prompt/media limits do not apply. */
-  async createDrama({ projectId, title, total, mode = 'full' }) {
+  /**
+   * One queue slot for a whole episode. Prompt/media limits do not apply.
+   * `shotId` narrows a manual job to one shot; `assemble: false` keeps the
+   * runner from composing the final video on its own.
+   */
+  async createDrama({ projectId, title, total, mode = 'full', shotId = null, assemble = true }) {
     if (this.queueDepth() >= this.config.maxQueue + 1) {
       throw Object.assign(new Error('队列已满，等前面的任务跑完再提交'), { status: 429 });
     }
@@ -213,6 +217,8 @@ export class JobManager {
       result: null,
       error: null
     };
+    if (shotId) job.shotId = shotId;
+    if (assemble === false) job.assemble = false;
     this.jobs.unshift(job);
     await this.persist();
     this.pump();

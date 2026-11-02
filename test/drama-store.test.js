@@ -301,6 +301,249 @@ test('手动模式不能自动开始', async () => {
   await cleanup();
 });
 
+test('generateAll 只重置未完成镜头并进入检查视频', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot(), shot()]),
+    mode: 'manual'
+  });
+  project.shots[0].promptFinal = '第一镜最终提示词';
+  project.shots[1].promptFinal = '第二镜最终提示词';
+  Object.assign(project.shots[0], {
+    status: 'done',
+    attempts: 1,
+    seed: 111,
+    result: { source: 'upload', duration: 6 }
+  });
+  Object.assign(project.shots[1], {
+    status: 'failed',
+    attempts: 2,
+    seed: 222,
+    error: '显存不足',
+    result: { source: 'generated', duration: 6 }
+  });
+  project.stage = 'external';
+  await drama.persist();
+
+  let created = null;
+  const jobs = {
+    createDrama: async (args) => {
+      created = args;
+      return { id: 'job-batch' };
+    }
+  };
+  await drama.generateAll(project, jobs);
+
+  assert.equal(project.stage, 'videos');
+  assert.equal(project.status, 'queued');
+  assert.equal(project.jobId, 'job-batch');
+  assert.equal(project.runNumber, 1);
+  assert.equal(project.error, null);
+
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[0].attempts, 1);
+  assert.equal(project.shots[0].seed, 111);
+  assert.equal(project.shots[0].result.source, 'upload');
+
+  assert.equal(project.shots[1].status, 'pending');
+  assert.equal(project.shots[1].attempts, 0);
+  assert.equal(project.shots[1].seed, 222);
+  assert.equal(project.shots[1].error, null);
+  assert.equal(project.shots[1].result, null);
+
+  assert.deepEqual(created, {
+    projectId: project.id,
+    title: '测试短剧',
+    total: 1,
+    mode: 'manual-batch',
+    shotId: null,
+    assemble: false
+  });
+  await cleanup();
+});
+
+test('generateAll 队列失败时回滚阶段和镜头快照', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot(), shot()]),
+    mode: 'manual'
+  });
+  project.shots[0].promptFinal = '第一镜';
+  project.shots[1].promptFinal = '第二镜';
+  project.shots[0].status = 'done';
+  project.shots[0].result = { source: 'upload' };
+  Object.assign(project.shots[1], {
+    status: 'failed',
+    attempts: 2,
+    seed: 222,
+    error: '显存不足',
+    result: { source: 'generated' }
+  });
+  project.stage = 'external';
+  project.status = 'failed';
+  project.error = '之前失败';
+  await drama.persist();
+
+  await assert.rejects(
+    () => drama.generateAll(project, {
+      createDrama: async () => {
+        throw Object.assign(new Error('队列已满'), { status: 429 });
+      }
+    }),
+    (err) => err.status === 429
+  );
+
+  assert.equal(project.stage, 'external');
+  assert.equal(project.status, 'failed');
+  assert.equal(project.jobId, null);
+  assert.equal(project.error, '之前失败');
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[0].result.source, 'upload');
+  assert.equal(project.shots[1].status, 'failed');
+  assert.equal(project.shots[1].attempts, 2);
+  assert.equal(project.shots[1].seed, 222);
+  assert.equal(project.shots[1].error, '显存不足');
+  assert.equal(project.shots[1].result.source, 'generated');
+  await cleanup();
+});
+
+test('generateAll 没有待生成镜头时拒绝', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  project.shots[0].promptFinal = '写好了';
+  project.shots[0].status = 'done';
+  project.stage = 'videos';
+  await drama.persist();
+
+  await assert.rejects(
+    () => drama.generateAll(project, {}),
+    (err) => err.status === 409 && /都已经有视频/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('regenerateShot 只重置目标镜并默认换种子', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot(), shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  for (const item of project.shots) item.promptFinal = `第 ${item.index} 镜提示词`;
+  Object.assign(project.shots[0], {
+    status: 'done',
+    seed: 111,
+    attempts: 1,
+    result: { source: 'upload', duration: 6 }
+  });
+  Object.assign(project.shots[1], {
+    status: 'done',
+    seed: 222,
+    attempts: 1,
+    result: { source: 'generated', duration: 6 }
+  });
+  await drama.persist();
+
+  let created = null;
+  const jobs = {
+    createDrama: async (args) => {
+      created = args;
+      return { id: 'job-shot' };
+    }
+  };
+  await drama.regenerateShot(project, project.shots[1], jobs);
+
+  assert.equal(project.status, 'queued');
+  assert.equal(project.stage, 'videos');
+  assert.equal(project.jobId, 'job-shot');
+  assert.equal(project.shots[0].status, 'done');
+  assert.equal(project.shots[0].seed, 111);
+  assert.equal(project.shots[0].result.source, 'upload');
+  assert.equal(project.shots[1].status, 'pending');
+  assert.equal(project.shots[1].attempts, 0);
+  assert.equal(project.shots[1].result, null);
+  assert.notEqual(project.shots[1].seed, 222);
+
+  assert.deepEqual(created, {
+    projectId: project.id,
+    title: '测试短剧',
+    total: 1,
+    mode: 'manual-shot',
+    shotId: project.shots[1].id,
+    assemble: false
+  });
+  await cleanup();
+});
+
+test('regenerateShot 显式种子时保留该值', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  project.shots[0].promptFinal = '写好了';
+  project.shots[0].status = 'done';
+  project.shots[0].seed = 222;
+  project.shots[0].result = { source: 'generated' };
+  await drama.persist();
+
+  await drama.regenerateShot(project, project.shots[0], {
+    createDrama: async () => ({ id: 'job-shot-2' })
+  }, { seed: 12345 });
+
+  assert.equal(project.shots[0].seed, 12345);
+  assert.equal(project.shots[0].status, 'pending');
+  assert.equal(project.status, 'queued');
+  await cleanup();
+});
+
+test('regenerateShot 队列失败时回滚目标镜', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  project.status = 'failed';
+  project.error = '生成失败';
+  project.shots[0].promptFinal = '写好了';
+  project.shots[0].status = 'failed';
+  project.shots[0].seed = 222;
+  project.shots[0].attempts = 2;
+  project.shots[0].error = '显存不足';
+  project.shots[0].result = { source: 'generated' };
+  await drama.persist();
+
+  await assert.rejects(
+    () => drama.regenerateShot(project, project.shots[0], {
+      createDrama: async () => {
+        throw Object.assign(new Error('队列已满'), { status: 429 });
+      }
+    }),
+    (err) => err.status === 429
+  );
+
+  assert.equal(project.status, 'failed');
+  assert.equal(project.stage, 'videos');
+  assert.equal(project.error, '生成失败');
+  assert.equal(project.shots[0].status, 'failed');
+  assert.equal(project.shots[0].seed, 222);
+  assert.equal(project.shots[0].attempts, 2);
+  assert.equal(project.shots[0].error, '显存不足');
+  assert.equal(project.shots[0].result.source, 'generated');
+  await cleanup();
+});
+
 test('取消会重置进行中的镜头并保留已完成镜头', async () => {
   const { drama, cleanup } = await setup();
   const project = await drama.create({ story: '故事', storyboard: storyboard([shot(), shot()]) });
