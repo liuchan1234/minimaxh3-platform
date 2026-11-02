@@ -27,6 +27,27 @@ const VIEW_TEXT = {
 const clean = (value) => String(value ?? '').trim();
 
 /**
+ * Asset order: characters first, and each used character must be 采用 before
+ * any scene/prop is generated. Returns the characters still waiting for a
+ * still or for the user to accept one.
+ */
+export function pendingCharacterSubjects(plan) {
+  return (plan?.subjects ?? []).filter((subject) => (
+    subject.kind === 'character'
+    && subject.used
+    && (!subject.hasImage || (subject.approvalRequired && !subject.approved))
+  ));
+}
+
+function characterGateError(pending) {
+  const names = pending.slice(0, 4).map((subject) => `「${subject.name}」`).join('、');
+  return Object.assign(new Error(
+    `还有 ${pending.length} 个角色没有完成定妆图核验：${names}${pending.length > 4 ? '…' : ''}。`
+    + '先生成并采用角色定妆图，再生成场景/道具。'
+  ), { status: 400 });
+}
+
+/**
  * One Chinese prompt per subject kind. Qwen-Image reads Chinese natively, so the
  * description the storyboard LLM already wrote can be reused verbatim; the
  * framed boilerplate only pins the layout the platform expects (one sheet for
@@ -139,9 +160,23 @@ export class AssetImageRunner {
   start(project, { subjectKeys = null, force = false } = {}) {
     if (!this.enabled) throw Object.assign(new Error('生图未配置（需要 IMAGE_POD_ID 或 IMAGE_COMFY_URL）'), { status: 503 });
     const plan = this.drama.assetPlanView(project);
-    const wanted = Array.isArray(subjectKeys) && subjectKeys.length
+    const explicit = Array.isArray(subjectKeys) && subjectKeys.length > 0;
+    let wanted = explicit
       ? plan.subjects.filter((subject) => subjectKeys.includes(subject.key))
       : plan.subjects.filter((subject) => subject.missing || (force && !subject.hasImage));
+
+    // Characters are generated and verified first: scenes/props wait for every
+    // used character to have an adopted still, and an unfiltered request only
+    // ever starts the character batch until that gate clears.
+    const pendingCharacters = pendingCharacterSubjects(plan);
+    if (pendingCharacters.length) {
+      if (explicit) {
+        if (wanted.some((subject) => subject.kind !== 'character')) throw characterGateError(pendingCharacters);
+      } else {
+        wanted = wanted.filter((subject) => subject.kind === 'character');
+        if (!wanted.length) throw characterGateError(pendingCharacters);
+      }
+    }
 
     if (!wanted.length) {
       throw Object.assign(new Error('没有需要生图的资产'), { status: 400 });
@@ -193,19 +228,46 @@ export class AssetImageRunner {
    */
   async fillMissing(project, { onProgress = () => {} } = {}) {
     if (!this.enabled) return [];
-    const missing = this.drama.assetPlanView(project).missing;
+    const plan = this.drama.assetPlanView(project);
+    const missing = plan.missing;
     if (!missing.length) return [];
 
-    const tasks = this.start(project, { subjectKeys: missing.map((subject) => subject.key) });
-    const ids = new Set(tasks.map((task) => task.id));
-    while (true) {
-      const pending = this.tasks.filter((task) => ids.has(task.id) && ['queued', 'running'].includes(task.status));
-      const done = this.tasks.filter((task) => ids.has(task.id) && task.status === 'done').length;
-      onProgress({ done, total: ids.size, pending: pending.length });
-      if (!pending.length) break;
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+    const characters = missing.filter((subject) => subject.kind === 'character');
+    const others = missing.filter((subject) => subject.kind !== 'character');
+    const total = missing.length;
+    let doneBase = 0;
+    const finished = [];
+
+    const runBatch = async (subjects) => {
+      if (!subjects.length) return true;
+      const queued = this.start(project, { subjectKeys: subjects.map((subject) => subject.key) });
+      const ids = new Set(queued.map((task) => task.id));
+      while (true) {
+        const pending = this.tasks.filter((task) => ids.has(task.id) && ['queued', 'running'].includes(task.status));
+        const done = this.tasks.filter((task) => ids.has(task.id) && task.status === 'done').length;
+        onProgress({ done: doneBase + done, total, pending: pending.length });
+        if (!pending.length) break;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      const batch = this.tasks.filter((task) => ids.has(task.id));
+      finished.push(...batch);
+      doneBase += subjects.length;
+      return batch.every((task) => task.status === 'done');
+    };
+
+    // Same order as the manual flow: character sheets, auto-采用, then the rest.
+    if (!(await runBatch(characters))) return finished;
+    if (characters.length) {
+      await this.drama.ensureAutoApprovals(project).catch((err) => {
+        console.warn(`[image] 自动采用角色定妆图失败：${err.message}`);
+      });
     }
-    return this.tasks.filter((task) => ids.has(task.id));
+    if (pendingCharacterSubjects(this.drama.assetPlanView(project)).length) {
+      console.warn('[image] 角色定妆图尚未全部采用，暂不生成场景/道具');
+      return finished;
+    }
+    await runBatch(others);
+    return finished;
   }
 
   cancel(id) {

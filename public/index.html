@@ -207,165 +207,130 @@
   </main>
 
   <main id="view-drama" class="hidden">
-    <section id="drama-list-view" class="drama-index">
-      <div class="drama-index-grid">
-        <div class="column">
-          <section class="card">
-            <div class="card-head">
-              <h2>资产库</h2>
-              <span id="char-count" class="muted tiny"></span>
-            </div>
-            <p class="muted tiny">角色建议一张六视图板；场景和道具至少一张参考图。每集从这里挑选要用的资产。</p>
-            <div id="characters" class="character-grid">
-              <p class="muted">还没有资产，先添加角色 / 场景 / 道具。</p>
-            </div>
-            <form id="character-form" class="character-form">
-              <div class="row wrap">
-                <select id="char-kind" class="char-kind" aria-label="资产类型">
-                  <option value="character">角色</option>
-                  <option value="scene">场景</option>
-                  <option value="prop">道具</option>
-                </select>
-                <input id="char-name" type="text" maxlength="40" required placeholder="名称（必填）">
-                <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（文字描述）">
-              </div>
-              <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形 / 环境 / 材质描述：年龄发型服装，或空间布局、陈设、光线……"></textarea>
-              <label class="row wrap sheet-row" id="char-sheet-row">
-                <span class="muted tiny">角色图形式</span>
-                <select id="char-sheet" class="char-kind">
-                  <option value="2x3">六视图角色板（一张图）</option>
-                  <option value="">单张定妆照</option>
-                </select>
-                <span class="muted tiny">六视图：头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</span>
-              </label>
-              <div class="row wrap" id="char-audio-row">
-                <label class="upload-btn">＋ 参考音频<input id="char-audio-files" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac" hidden></label>
-                <span id="char-audio-hint" class="muted tiny">每个角色 1 条，5–15 秒单人干声；重新上传会替换</span>
-              </div>
-              <div class="row wrap">
-                <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
-                <span id="char-file-hint" class="muted tiny"></span>
-                <button id="char-submit" class="btn primary sm" type="submit">添加资产</button>
-                <button id="char-cancel" class="btn ghost sm hidden" type="button">取消编辑</button>
-              </div>
-              <p id="char-error" class="error"></p>
-            </form>
-          </section>
-
-          <section class="card">
-            <div class="card-head">
-              <h2>新建短剧</h2>
-              <span id="drama-config-hint" class="muted tiny"></span>
-            </div>
-            <textarea id="drama-story" rows="7" maxlength="12000" placeholder="粘贴一段故事原文（≤12000 字）。模型会按剧情需要拆镜，并列出这一集需要的角色 / 场景 / 道具。"></textarea>
-            <div class="row wrap">
-              <span class="muted tiny">本集资产</span>
-              <span id="drama-char-picker" class="checklist"></span>
-            </div>
-            <p class="muted tiny">不选也可以：模型会从故事里识别角色并自动建资产；资产阶段必须给每个用到的角色采用一张定妆图，镜头只引用这一张。</p>
-            <div class="param-grid">
-              <label class="field">
-                <span>工作方式</span>
-                <select id="drama-mode">
-                  <option value="manual" selected>手动工作台（推荐）</option>
-                  <option value="auto">自动逐镜生成 + 拼接</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>目标总时长（秒，0 = 不限）</span>
-                <input id="drama-target" type="number" min="0" max="60" step="1" value="60">
-              </label>
-              <label class="field">
-                <span>画幅比例</span>
-                <select id="drama-aspect"></select>
-              </label>
-              <label class="field">
-                <span>画面风格（全片统一）</span>
-                <select id="drama-style"></select>
-              </label>
-              <label class="field">
-                <span>风格补充（可选）</span>
-                <input id="drama-style-extra" type="text" maxlength="120" placeholder="例如：冷色调、雨夜、颗粒感">
-              </label>
-              <label class="field">
-                <span>分辨率倍率 <b id="drama-mp-value">0.6</b></span>
-                <input id="drama-megapixels" type="range" min="0.2" max="1" step="0.05" value="0.6">
-              </label>
-              <label class="field">
-                <span>步数（4–40）</span>
-                <input id="drama-steps" type="number" min="4" max="40" step="1" value="12">
-              </label>
-            </div>
-            <div class="row wrap">
-              <button id="drama-create" class="btn primary" type="button">生成分镜</button>
-              <span id="drama-create-hint" class="muted tiny">DeepSeek 拆镜约 10 秒</span>
-            </div>
-            <p id="drama-error" class="error"></p>
-          </section>
+    <section id="drama-list-view" class="drama-landing">
+      <header class="landing-head">
+        <div>
+          <h1>短剧工坊</h1>
+          <p class="muted">从一个故事开始，平台帮你拆分镜头、准备角色与场景图、生成视频。</p>
         </div>
-
-        <div class="column">
-          <section class="card">
-            <div class="card-head">
-              <h2>项目</h2>
-              <span id="drama-projects-count" class="muted tiny"></span>
-            </div>
-            <div id="drama-projects" class="project-list">
-              <p class="muted">还没有项目</p>
-            </div>
-          </section>
-
-          <section class="card tip">
-            <div class="card-head"><h2>制作流程</h2></div>
-            <ol class="flow-list">
-              <li><b>① 分镜</b>：模型拆镜，人工调整镜头与时长。</li>
-              <li><b>② 资产</b>：补齐角色 / 场景 / 道具参考图。</li>
-              <li><b>③ 提示词</b>：逐镜生成最终提示词并复看。</li>
-              <li><b>④ 外部生成</b>：复制提示词，在外部工具里逐镜生成视频。</li>
-              <li><b>⑤ 回传视频</b>：把 mp4 传回对应镜头，平台自动校验。</li>
-              <li><b>⑥ 合成成片</b>：平台用 ffmpeg 拼成一集并支持下载。</li>
-            </ol>
-            <p class="muted tiny">每个阶段都可以回看；只有当前阶段能编辑，确认后才会进入下一步。</p>
-          </section>
+        <div class="landing-actions">
+          <button id="drama-open-library" class="btn ghost" type="button">角色与素材库 <span id="char-count" class="muted tiny"></span></button>
+          <button id="drama-open-create" class="btn primary" type="button">＋ 新建短剧</button>
         </div>
+      </header>
+      <div id="drama-projects" class="project-groups">
+        <p class="muted">还没有项目</p>
       </div>
+      <details class="card flow-help">
+        <summary>制作流程说明</summary>
+        <ol class="flow-list">
+          <li><b>① 镜头脚本</b>：AI 拆出镜头，你检查顺序、时长和台词。</li>
+          <li><b>② 角色与场景图</b>：先给角色选定妆照，再补场景和道具图。</li>
+          <li><b>③ 画面提示词</b>：逐镜生成画面描述，可以直接修改。</li>
+          <li><b>④ 生成视频</b>：去 AI 工具生成，再把视频传回来。</li>
+          <li><b>⑤ 合成成片</b>：平台把镜头拼成一集，可以播放和下载。</li>
+        </ol>
+        <p class="muted tiny">自动生成会先拆好镜头脚本，确认后再开始。精细审核则每一步都由你确认。</p>
+      </details>
+    </section>
+
+    <section id="drama-library-view" class="drama-landing hidden">
+      <header class="landing-head">
+        <div>
+          <h1>角色与素材库</h1>
+          <p class="muted">这里管理全站共用的角色、场景和道具。每个项目会自动引用这里的数据。</p>
+        </div>
+        <button id="characters-back" class="btn ghost" type="button">← 返回短剧</button>
+      </header>
+      <section class="card">
+        <div class="card-head">
+          <h2>全部素材</h2>
+          <span id="library-char-count" class="muted tiny"></span>
+        </div>
+        <p class="muted tiny">角色建议一张六视图板；场景和道具至少一张参考图。每集从这里挑选要用的素材。</p>
+        <div id="characters" class="character-grid">
+          <p class="muted">还没有素材，先添加角色 / 场景 / 道具。</p>
+        </div>
+        <form id="character-form" class="character-form">
+          <div class="row wrap">
+            <select id="char-kind" class="char-kind" aria-label="素材类型">
+              <option value="character">角色</option>
+              <option value="scene">场景</option>
+              <option value="prop">道具</option>
+            </select>
+            <input id="char-name" type="text" maxlength="40" required placeholder="名称（必填）">
+            <input id="char-voice" type="text" maxlength="200" placeholder="声音特点（文字描述）">
+          </div>
+          <textarea id="char-desc" rows="2" maxlength="600" placeholder="外形 / 环境 / 材质描述：年龄发型服装，或空间布局、陈设、光线……"></textarea>
+          <label class="row wrap sheet-row" id="char-sheet-row">
+            <span class="muted tiny">角色图形式</span>
+            <select id="char-sheet" class="char-kind">
+              <option value="2x3">六视图角色板（一张图）</option>
+              <option value="">单张定妆照</option>
+            </select>
+            <span class="muted tiny">六视图：头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</span>
+          </label>
+          <div class="row wrap" id="char-audio-row">
+            <label class="upload-btn">＋ 参考音频<input id="char-audio-files" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac" hidden></label>
+            <span id="char-audio-hint" class="muted tiny">每个角色 1 条，5–15 秒单人干声；重新上传会替换</span>
+          </div>
+          <div class="row wrap">
+            <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
+            <span id="char-file-hint" class="muted tiny"></span>
+            <button id="char-submit" class="btn primary sm" type="submit">添加素材</button>
+            <button id="char-cancel" class="btn ghost sm hidden" type="button">取消编辑</button>
+          </div>
+          <p id="char-error" class="error"></p>
+        </form>
+      </section>
     </section>
 
     <section id="drama-detail" class="workspace hidden">
       <header class="workspace-header">
         <div class="workspace-top">
-          <button id="detail-back" class="btn ghost sm" type="button">← 项目列表</button>
+          <button id="detail-back" class="btn ghost sm" type="button">← 短剧列表</button>
           <div class="workspace-titlebar">
-            <h1 id="detail-title">项目</h1>
-            <span id="detail-status" class="pill"></span>
+            <h1 id="detail-title" tabindex="-1">项目</h1>
+            <span id="detail-status" class="pill" aria-live="polite"></span>
           </div>
+          <details id="detail-more" class="more-menu">
+            <summary class="btn ghost sm">更多</summary>
+            <div id="detail-actions-extra" class="more-menu-list"></div>
+          </details>
         </div>
         <p id="detail-meta" class="muted tiny"></p>
-        <div class="row wrap style-row">
-          <label class="field inline">
-            <span>画面风格</span>
-            <select id="detail-style"></select>
-          </label>
-          <input id="detail-style-extra" type="text" maxlength="120" placeholder="风格补充（可选）">
-          <span id="detail-style-hint" class="muted tiny"></span>
-        </div>
+        <details class="project-settings">
+          <summary>项目设置（画面风格与画质）</summary>
+          <div class="row wrap style-row">
+            <label class="field inline">
+              <span>画面风格</span>
+              <select id="detail-style"></select>
+            </label>
+            <input id="detail-style-extra" type="text" maxlength="120" placeholder="风格补充（可选）">
+            <span id="detail-style-hint" class="muted tiny"></span>
+          </div>
+        </details>
       </header>
 
-      <nav id="detail-stepper" class="stepper" aria-label="制作阶段"></nav>
+      <nav id="detail-stepper" class="stepper" aria-label="制作步骤"></nav>
+      <p id="detail-step-context" class="step-context"></p>
+      <div id="detail-next" class="next-banner hidden"></div>
 
       <div class="workspace-stage">
         <div id="detail-progress" class="stage-panel hidden"></div>
         <div id="detail-final" class="stage-panel hidden"></div>
-        <div id="detail-assets" class="stage-panel hidden"></div>
         <div id="detail-shots" class="stage-panel shot-list"></div>
+        <div id="detail-assets" class="stage-panel hidden"></div>
       </div>
 
       <footer id="detail-actions" class="actionbar detail-actionbar">
-        <p id="detail-error" class="error"></p>
+        <p id="detail-error" class="error" role="alert"></p>
         <p id="detail-action-reason" class="actionbar-reason"></p>
         <div class="actionbar-inner">
-          <div id="detail-actions-primary" class="actionbar-primary"></div>
-          <div id="detail-actions-extra" class="actionbar-extra"></div>
+          <div class="actionbar-primary">
+            <button id="detail-prev" class="btn ghost" type="button">← 上一步</button>
+            <div id="detail-actions-primary" class="actionbar-cta"></div>
+          </div>
           <div class="actionbar-secondary">
             <span id="detail-duration" class="muted tiny"></span>
             <span id="detail-save-hint" class="muted tiny"></span>
@@ -433,6 +398,91 @@
       <span id="drama-pick-count" class="muted tiny"></span>
       <button id="drama-pick-cancel" class="btn ghost" type="button">取消</button>
       <button id="drama-pick-confirm" class="btn primary" type="button">使用所选</button>
+    </div>
+  </div>
+</div>
+
+<div id="drama-create-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="新建短剧">
+  <div class="modal-box create-box">
+    <div class="card-head">
+      <h3>新建短剧</h3>
+      <button id="drama-create-close" class="btn ghost sm" type="button">关闭</button>
+    </div>
+    <label class="field">
+      <span>短剧名称（可选，留空自动起名）</span>
+      <input id="drama-title" type="text" maxlength="60" placeholder="例如：牢房风云">
+    </label>
+    <label class="field">
+      <span>故事原文（必填）</span>
+      <textarea id="drama-story" rows="7" maxlength="12000" placeholder="粘贴一段故事原文（≤12000 字）。AI 会按剧情拆出镜头，并列出这一集需要的角色、场景和道具。"></textarea>
+    </label>
+    <p id="drama-config-hint" class="muted tiny"></p>
+
+    <div class="mode-cards" role="radiogroup" aria-label="制作方式">
+      <label class="mode-card">
+        <input id="drama-mode-auto" type="radio" name="drama-mode" value="auto" checked>
+        <span class="mode-body">
+          <strong>自动生成</strong>
+          <span class="muted tiny">拆完镜头脚本先给你看，点「开始自动生成」后全自动生成视频并合成整片。推荐。</span>
+        </span>
+      </label>
+      <label class="mode-card">
+        <input id="drama-mode-manual" type="radio" name="drama-mode" value="manual">
+        <span class="mode-body">
+          <strong>精细审核</strong>
+          <span class="muted tiny">每一步都由你检查、确认后再继续，适合正式制作前把关。</span>
+        </span>
+      </label>
+    </div>
+
+    <details class="advanced">
+      <summary>本集要用到的角色与场景（可选）</summary>
+      <div class="row wrap">
+        <span id="drama-char-picker" class="checklist"></span>
+      </div>
+      <p class="muted tiny">不选也可以，AI 会从故事里识别角色。选中的素材会优先使用。</p>
+    </details>
+
+    <details class="advanced">
+      <summary>高级设置（一般不用改）</summary>
+      <div class="param-grid">
+        <label class="field">
+          <span>目标总时长（秒，0 = 不限）</span>
+          <input id="drama-target" type="number" min="0" max="60" step="1" value="60">
+        </label>
+        <label class="field">
+          <span>画幅比例</span>
+          <select id="drama-aspect"></select>
+        </label>
+        <label class="field">
+          <span>画面风格（全片统一）</span>
+          <select id="drama-style"></select>
+        </label>
+        <label class="field">
+          <span>风格补充（可选）</span>
+          <input id="drama-style-extra" type="text" maxlength="120" placeholder="例如：冷色调、雨夜、颗粒感">
+        </label>
+      </div>
+      <details class="advanced">
+        <summary>画面参数</summary>
+        <div class="param-grid">
+          <label class="field">
+            <span>分辨率倍率 <b id="drama-mp-value">0.6</b></span>
+            <input id="drama-megapixels" type="range" min="0.2" max="1" step="0.05" value="0.6">
+          </label>
+          <label class="field">
+            <span>步数（4–40）</span>
+            <input id="drama-steps" type="number" min="4" max="40" step="1" value="12">
+          </label>
+        </div>
+      </details>
+    </details>
+
+    <p id="drama-error" class="error" role="alert"></p>
+    <div class="modal-actions create-actions">
+      <span id="drama-create-hint" class="muted tiny"></span>
+      <button id="drama-create-cancel" class="btn ghost" type="button">取消</button>
+      <button id="drama-create" class="btn primary" type="button">拆解镜头脚本</button>
     </div>
   </div>
 </div>

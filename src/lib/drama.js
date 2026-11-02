@@ -15,7 +15,7 @@ const DEFAULT_ASPECT = '9:16 (Portrait)';
 
 /** Manual workbench stages, in order. Nothing advances without a click. */
 export const STAGES = ['storyboard', 'assets', 'prompts', 'external', 'videos', 'assembling', 'done'];
-export const MANUAL_START_ERROR = '手动模式不会自动生成：请复制提示词到外部生成后，再把视频传回项目';
+export const MANUAL_START_ERROR = '手动模式不会自动生成：请复制提示词到 AI 视频工具生成后，再把视频上传到项目';
 const STAGE_INDEX = new Map(STAGES.map((stage, index) => [stage, index]));
 
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
@@ -472,6 +472,7 @@ export class DramaManager {
 
   async create({
     story,
+    title = '',
     characterIds = [],
     params = {},
     storyboard,
@@ -538,9 +539,10 @@ export class DramaManager {
       updatedAt: now
     }));
 
+    const wantedTitle = String(title ?? '').trim().slice(0, 60);
     const project = {
       id: crypto.randomUUID(),
-      title: storyboard?.title || text.slice(0, 60) || '未命名短剧',
+      title: wantedTitle || storyboard?.title || text.slice(0, 60) || '未命名短剧',
       story: text,
       synopsis: storyboard?.synopsis ?? '',
       style: style.text || String(storyboard?.style ?? '').slice(0, 1000),
@@ -822,7 +824,7 @@ export class DramaManager {
       const { unapproved } = this.assetPlanView(project);
       if (unapproved.length) {
         const names = unapproved.slice(0, 4).map((subject) => `角色「${subject.name}」`).join('、');
-        throw bad(400, `还有 ${unapproved.length} 个角色没有采用定妆图：${names}。先在资产阶段点「采用」，或强制生成`);
+        throw bad(400, `还有 ${unapproved.length} 个角色没有采用定妆图：${names}。先回到「角色与场景图」，点图片下的「用这张」`);
       }
     }
 
@@ -910,13 +912,13 @@ export class DramaManager {
         const names = missing.slice(0, 4)
           .map((subject) => `${KIND_LABEL[subject.kind] ?? '资产'}「${subject.name}」`)
           .join('、');
-        throw bad(400, `还有 ${missing.length} 个资产没有图片：${names}。补齐后再确认，或强制继续`);
+        throw bad(400, `还有 ${missing.length} 个资产没有图片：${names}。补齐后再确认`);
       }
       if (plan.unapproved.length) {
         const names = plan.unapproved.slice(0, 4)
           .map((subject) => `角色「${subject.name}」`)
           .join('、');
-        throw bad(400, `还有 ${plan.unapproved.length} 个角色没有采用定妆图：${names}。先在资产阶段点「采用」，或强制继续`);
+        throw bad(400, `还有 ${plan.unapproved.length} 个角色没有采用定妆图：${names}。先回到「角色与场景图」，点图片下的「用这张」`);
       }
     }
     if (target >= STAGE_INDEX.get('external') && !force) {
@@ -932,15 +934,15 @@ export class DramaManager {
     return project;
   }
 
-  /** Uploads/removals are only meaningful in the manual 回传视频 stage. */
+  /** Uploads/removals are only meaningful in the manual upload-video stage. */
   assertVideoEditable(project) {
-    if (project.mode !== 'manual') throw bad(400, '只有手动工作台可以回传视频');
+    if (project.mode !== 'manual') throw bad(400, '只有精细审核项目可以上传视频');
     if (project.status === 'assembling') throw bad(409, '正在合成，请稍候');
     if (!EDITABLE.has(project.status)) {
-      throw bad(409, '当前状态不能回传视频；已合成的项目请先点「重新编辑视频」');
+      throw bad(409, '当前状态不能上传视频；已合成的项目请先点「重新剪辑视频」');
     }
     if (this.stageOf(project) !== 'videos') {
-      throw bad(409, '请先确认提示词并进入「回传视频」阶段');
+      throw bad(409, '请先确认提示词并进入「上传视频」这一步');
     }
   }
 
@@ -993,8 +995,8 @@ export class DramaManager {
 
   /** Finished project -> back to the upload stage; keeps every uploaded clip. */
   async reopen(project) {
-    if (project.mode !== 'manual') throw bad(400, '只有手动工作台需要重新编辑视频');
-    if (project.status !== 'done') throw bad(409, '只有已合成完成的项目可以重新编辑视频');
+    if (project.mode !== 'manual') throw bad(400, '只有精细审核项目需要重新剪辑视频');
+    if (project.status !== 'done') throw bad(409, '只有已合成完成的项目可以重新剪辑视频');
     project.status = 'draft';
     project.stage = 'videos';
     project.result = null;

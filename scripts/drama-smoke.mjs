@@ -206,6 +206,25 @@ check('故事里的角色都在资产库里有记录', usedChars.length >= 2
   && usedChars.every((subject) => subject.libraryId !== null),
   JSON.stringify(usedChars.map((subject) => [subject.name, subject.hasImage])));
 
+// Ordering gate: scenes/props may not start while a used character still lacks
+// a still or an accepted one. Needs a live image generator; skipped otherwise.
+if (capabilities.imageGen) {
+  const waiting = usedChars.filter((subject) => (
+    !subject.hasImage || (subject.approvalRequired && !subject.approved)
+  ));
+  const outsider = (toAssets.data.assetPlan?.subjects ?? [])
+    .find((subject) => subject.kind !== 'character');
+  if (waiting.length && outsider) {
+    const gate = await json(`/api/drama/projects/${manual.id}/asset-images`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ subjectKeys: [outsider.key] })
+    });
+    check(`角色定妆图未核验时不生成${outsider.kind === 'scene' ? '场景' : '道具'}`,
+      gate.status === 400, `status=${gate.status} ${gate.data.error ?? ''}`.trim());
+  }
+}
+
 const blocked = await json(`/api/drama/projects/${manual.id}/prompts`, {
   method: 'POST',
   headers,
@@ -391,8 +410,8 @@ if (!videos) {
     };
 
     const early = await upload(manualShots[0].id, clips[0]);
-    check('外部生成阶段不能回传视频',
-      early.status === 409 && /回传/.test(early.data.error ?? ''),
+    check('外部生成阶段不能上传视频',
+      early.status === 409 && /上传视频/.test(early.data.error ?? ''),
       `status=${early.status} error=${early.data.error ?? ''}`);
 
     const toVideos = await json(`/api/drama/projects/${manual.id}/confirm`, {

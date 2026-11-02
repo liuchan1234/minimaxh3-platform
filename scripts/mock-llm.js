@@ -10,8 +10,20 @@ function namesFrom(messages) {
   const text = (messages ?? []).map((message) => message.content).join('\n');
   const names = [...text.matchAll(/"name"\s*:\s*"([^"]+)"/g)]
     .map((match) => match[1])
-    .filter((name) => name !== '角色名');
-  return [...new Set(names)].slice(0, 3);
+    // The system prompt's JSON example is not part of the cast.
+    .filter((name) => !name.startsWith('角色名'));
+  // Dialogue lines in the story ("苏晚：…") name the cast even when the
+  // caller did not pick characters from the library. Only the <story> block
+  // is dialogue: the surrounding instructions also contain "label：" lines.
+  const userText = (messages ?? [])
+    .filter((message) => message.role === 'user')
+    .map((message) => String(message.content ?? ''))
+    .join('\n');
+  const storyBlocks = [...userText.matchAll(/<story>\n?([\s\S]*?)<\/story>/g)].map((match) => match[1]);
+  const storyText = storyBlocks.length ? storyBlocks.join('\n') : '';
+  const speakers = [...storyText.matchAll(/^[\s　]*([一-龥A-Za-z0-9·]{1,12})\s*[：:]/gm)]
+    .map((match) => match[1]);
+  return [...new Set([...names, ...speakers])].slice(0, 4);
 }
 
 /** Deterministic director pass so the six-section prompt works offline. */

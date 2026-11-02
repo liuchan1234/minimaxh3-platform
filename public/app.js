@@ -1,4 +1,4 @@
-import { closeDramaModal, initDrama, refreshDrama, setDramaVisible } from './drama.js';
+import { closeDramaCreateDialog, closeDramaModal, initDrama, refreshDrama, setDramaVisible } from './drama.js';
 import { api, closeModal, escapeHtml, fmtTime, openModal, toast, topModal, trapFocus } from './lib.js';
 
 const $ = (id) => document.getElementById(id);
@@ -674,6 +674,7 @@ document.addEventListener('keydown', (event) => {
     if (modal.id === 'view-dialog') closeViewer();
     else if (modal.id === 'library-dialog') closeLibraryPicker();
     else if (modal.id === 'drama-asset-dialog') closeDramaModal();
+    else if (modal.id === 'drama-create-dialog') closeDramaCreateDialog();
     else if (modal.id === 'settings-dialog') closeSettings();
     else modal.classList.add('hidden');
     return;
@@ -1471,6 +1472,12 @@ function applyPrefillParams(params = {}) {
 window.addEventListener('h3:prefill', (event) => {
   // The drama module dispatches this after fetching the read-only prefill.
   prefillSingleShot(event.detail).catch((err) => toast(err.message, { type: 'error' }));
+});
+
+window.addEventListener('h3:preview', (event) => {
+  // Opening a still from the drama workspace reuses the shared viewer.
+  const detail = event.detail ?? {};
+  if (detail.url) openViewer({ url: detail.url, name: detail.name, kind: detail.kind ?? 'image' });
 });
 
 // ------------------------------------------------------------------ boot

@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { AssetImageRunner, pendingCharacterSubjects } from '../src/lib/asset-images.js';
+
+const subject = (patch) => ({
+  key: 'character:甲',
+  kind: 'character',
+  name: '甲',
+  used: true,
+  missing: false,
+  hasImage: false,
+  approvalRequired: true,
+  approved: false,
+  ...patch
+});
+
+const planOf = (subjects) => ({ subjects, missing: subjects.filter((item) => item.missing) });
+
+function runnerWith(plan) {
+  const runner = new AssetImageRunner({
+    drama: { assetPlanView: () => plan, get: () => null },
+    characters: {},
+    imageGen: { enabled: true },
+    store: {}
+  });
+  // The gate is queue-time behaviour; keep the drain loop out of the test.
+  runner.schedule = () => {};
+  return runner;
+}
+
+test('pendingCharacterSubjects 只算已用、缺图或待采用的角色', () => {
+  const plan = planOf([
+    subject({ key: 'character:缺图', missing: true }),
+    subject({ key: 'character:待采用', hasImage: true }),
+    subject({ key: 'character:已采用', hasImage: true, approved: true }),
+    subject({ key: 'character:未用', used: false, missing: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true, approvalRequired: false }),
+    subject({ key: 'character:老项目', hasImage: true, approvalRequired: false })
+  ]);
+  assert.deepEqual(
+    pendingCharacterSubjects(plan).map((item) => item.key),
+    ['character:缺图', 'character:待采用']
+  );
+  assert.deepEqual(pendingCharacterSubjects(null), []);
+});
+
+test('角色未核验时，单独生成场景被 400 拦住', () => {
+  const plan = planOf([
+    subject({ key: 'character:林霜晚', name: '林霜晚', missing: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true })
+  ]);
+  const runner = runnerWith(plan);
+  assert.throws(
+    () => runner.start({ id: 'p1', title: '牢房' }, { subjectKeys: ['scene:牢房'] }),
+    (err) => err.status === 400 && /林霜晚/.test(err.message) && /定妆图/.test(err.message)
+  );
+  assert.equal(runner.tasks.length, 0);
+});
+
+test('角色未核验时，单独生成角色仍然允许', () => {
+  const plan = planOf([
+    subject({ key: 'character:林霜晚', name: '林霜晚', missing: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true })
+  ]);
+  const runner = runnerWith(plan);
+  const tasks = runner.start({ id: 'p1', title: '牢房' }, { subjectKeys: ['character:林霜晚'] });
+  assert.deepEqual(tasks.map((task) => task.subjectKey), ['character:林霜晚']);
+});
+
+test('不指定 subjectKeys 时只排角色，场景/道具等核验后再来', () => {
+  const plan = planOf([
+    subject({ key: 'character:林霜晚', name: '林霜晚', missing: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true }),
+    subject({ key: 'prop:枷锁', kind: 'prop', name: '枷锁', missing: true })
+  ]);
+  const runner = runnerWith(plan);
+  const tasks = runner.start({ id: 'p1', title: '牢房' });
+  assert.deepEqual(tasks.map((task) => task.subjectKey), ['character:林霜晚']);
+});
+
+test('只有待采用、没有缺图角色时，拒绝生成场景并提示先采用', () => {
+  const plan = planOf([
+    subject({ key: 'character:林霜晚', name: '林霜晚', hasImage: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true })
+  ]);
+  const runner = runnerWith(plan);
+  assert.throws(
+    () => runner.start({ id: 'p1', title: '牢房' }),
+    (err) => err.status === 400 && /林霜晚/.test(err.message)
+  );
+});
+
+test('角色全部采用后，场景/道具恢复生成', () => {
+  const plan = planOf([
+    subject({ key: 'character:林霜晚', name: '林霜晚', hasImage: true, approved: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true }),
+    subject({ key: 'prop:枷锁', kind: 'prop', name: '枷锁', missing: true })
+  ]);
+  const runner = runnerWith(plan);
+  const tasks = runner.start({ id: 'p1', title: '牢房' });
+  assert.deepEqual(tasks.map((task) => task.subjectKey), ['scene:牢房', 'prop:枷锁']);
+  const explicit = runner.start({ id: 'p1', title: '牢房' }, { subjectKeys: ['prop:枷锁'] });
+  assert.equal(explicit.length, 1);
+  assert.equal(explicit[0].subjectKey, 'prop:枷锁');
+});
+
+/** fillMissing: fake start() completes synchronously and mutates the plan. */
+function fillHarness({ characterApproved = true, characterFails = false } = {}) {
+  let plan = planOf([
+    subject({ key: 'character:林霜晚', name: '林霜晚', missing: true }),
+    subject({ key: 'character:妇人', name: '妇人', missing: true }),
+    subject({ key: 'scene:牢房', kind: 'scene', name: '牢房', missing: true }),
+    subject({ key: 'prop:枷锁', kind: 'prop', name: '枷锁', missing: true })
+  ]);
+  const calls = [];
+  const progress = [];
+  const pushTask = (key, status) => {
+    const item = plan.subjects.find((entry) => entry.key === key);
+    const task = {
+      id: `t-${key}`,
+      projectId: 'p1',
+      subjectKey: key,
+      kind: item.kind,
+      name: item.name,
+      status
+    };
+    runner.tasks.push(task);
+    return task;
+  };
+  const drama = {
+    assetPlanView: () => plan,
+    get: () => null,
+    ensureAutoApprovals: async () => {
+      calls.push('approve');
+      if (!characterApproved) return;
+      for (const item of plan.subjects) {
+        if (item.kind === 'character') item.approved = true;
+      }
+    }
+  };
+  const runner = new AssetImageRunner({
+    drama,
+    characters: {},
+    imageGen: { enabled: true },
+    store: {}
+  });
+  runner.start = (project, { subjectKeys }) => {
+    const tasks = subjectKeys.map((key) => pushTask(key, key.startsWith('character:') && characterFails ? 'failed' : 'done'));
+    calls.push(...subjectKeys);
+    // A finished character gets a still; auto mode then adopts it.
+    for (const key of subjectKeys) {
+      const item = plan.subjects.find((entry) => entry.key === key);
+      if (item.kind === 'character' && !characterFails) {
+        item.hasImage = true;
+        item.missing = false;
+        item.approved = false;
+      }
+    }
+    return tasks;
+  };
+  return { runner, calls, progress, plan: () => plan };
+}
+
+const project = { id: 'p1', title: '牢房', mode: 'auto' };
+
+test('fillMissing 先角色、自动采用，再场景/道具', async () => {
+  const { runner, calls, progress } = fillHarness();
+  const tasks = await runner.fillMissing(project, {
+    onProgress: (update) => progress.push(update)
+  });
+  assert.deepEqual(calls, [
+    'character:林霜晚',
+    'character:妇人',
+    'approve',
+    'scene:牢房',
+    'prop:枷锁'
+  ]);
+  assert.deepEqual(tasks.map((task) => task.subjectKey).sort(), [
+    'character:妇人',
+    'character:林霜晚',
+    'prop:枷锁',
+    'scene:牢房'
+  ]);
+  assert.deepEqual(progress.at(-1), { done: 4, total: 4, pending: 0 });
+});
+
+test('角色生图失败时不继续场景/道具，也不自动采用', async () => {
+  const { runner, calls } = fillHarness({ characterFails: true });
+  const tasks = await runner.fillMissing(project);
+  assert.deepEqual(calls, ['character:林霜晚', 'character:妇人']);
+  assert.equal(tasks.every((task) => task.status === 'failed'), true);
+});
+
+test('角色没有被自动采用时停在角色阶段', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const { runner, calls } = fillHarness({ characterApproved: false });
+  const tasks = await runner.fillMissing(project);
+  assert.deepEqual(calls, ['character:林霜晚', 'character:妇人', 'approve']);
+  assert.equal(tasks.length, 2);
+  assert.equal(warn.mock.callCount() > 0, true);
+});
+
+test('没有缺图时不排队', async () => {
+  const { runner, calls } = fillHarness();
+  runner.drama = { assetPlanView: () => planOf([]), get: () => null };
+  assert.deepEqual(await runner.fillMissing(project), []);
+  assert.deepEqual(calls, []);
+});
+
+test('生图未启用时 fillMissing 直接返回空', async () => {
+  const { runner } = fillHarness();
+  runner.imageGen = { enabled: false };
+  assert.deepEqual(await runner.fillMissing(project), []);
+});

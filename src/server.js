@@ -1336,6 +1336,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
 
     const project = await drama.create({
       story,
+      title: String(body.title ?? '').trim(),
       characterIds: allCharacterIds,
       params: body.params ?? {},
       storyboard,
@@ -1748,7 +1749,9 @@ app.get('/api/drama/projects/:id/final/download', requireAuth, async (req, res) 
 // ---------------------------------------------------------------- static
 
 app.get('/assets', (req, res) => res.sendFile(path.join(config.publicDir, 'assets.html')));
-app.use(express.static(config.publicDir, { index: 'index.html', maxAge: '1h' }));
+// The UI files have no content hashes, so a one-hour max-age kept operators on
+// the previous build after a deploy. Revalidate instead (ETag → 304 is cheap).
+app.use(express.static(config.publicDir, { index: 'index.html', maxAge: 0, etag: true }));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
   return res.sendFile(path.join(config.publicDir, 'index.html'));

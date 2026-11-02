@@ -1,7 +1,23 @@
 // Short-drama workbench: asset library, LLM storyboard + asset plan, per-shot
 // prompt records, and explicit stage confirmations. Nothing auto-advances in
 // manual mode; external generation happens outside the platform.
-import { api, closeModal, escapeHtml, fmtTime, formatDuration, openModal, statusLabel, toast } from './lib.js';
+import { api, closeModal, escapeHtml, fmtTime, formatDuration, openModal, toast } from './lib.js';
+import {
+  BACKEND_STAGES,
+  DISPLAY_STEPS,
+  displayStepIndex,
+  displayStepOf,
+  gateState,
+  groupProjects,
+  groupSubjects,
+  nextAction,
+  plainError,
+  plainPromptSource,
+  plainShotState,
+  plainStatus,
+  progressSummary,
+  stageForDisplayStep
+} from './drama-flow.js';
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
@@ -9,14 +25,6 @@ const EDITABLE = new Set(['draft', 'paused', 'failed', 'canceled']);
 const DEFAULT_ASPECTS = [
   '16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)', '4:3 (Standard)',
   '3:4 (Portrait)', '3:2 (Landscape)', '2:3 (Portrait)', '21:9 (Cinematic)'
-];
-const MANUAL_STAGES = [
-  { key: 'storyboard', label: '① 分镜' },
-  { key: 'assets', label: '② 资产' },
-  { key: 'prompts', label: '③ 提示词' },
-  { key: 'external', label: '④ 外部生成' },
-  { key: 'videos', label: '⑤ 回传视频' },
-  { key: 'done', label: '⑥ 合成成片' }
 ];
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
 const AUDIO_ACCEPT = 'audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac';
@@ -41,7 +49,7 @@ const VIEW_LABEL = {
 const state = {
   bound: false,
   visible: false,
-  screen: 'list', // list | project
+  screen: 'list', // list | library | project
   config: null,
   characters: [],
   projects: [],
@@ -110,16 +118,37 @@ const detailSig = (project) => [
 ].join('|');
 
 function showError(message) {
-  $('drama-error').textContent = message ?? '';
+  $('drama-error').textContent = plainError(message);
 }
 
 function showDetailError(message) {
-  state.detailError = message ?? '';
+  state.detailError = plainError(message);
   $('detail-error').textContent = state.detailError;
 }
 
 function showCharError(message) {
-  $('char-error').textContent = message ?? '';
+  $('char-error').textContent = plainError(message);
+}
+
+const externalKey = (projectId) => `h3-drama-external:${projectId}`;
+
+function loadExternalChecked(projectId) {
+  try {
+    const raw = localStorage.getItem(externalKey(projectId));
+    const list = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(list) ? list : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function persistExternalChecked() {
+  if (!state.currentId) return;
+  try {
+    localStorage.setItem(externalKey(state.currentId), JSON.stringify([...state.externalChecked]));
+  } catch {
+    // Private mode: the checklist is a convenience, not project data.
+  }
 }
 
 /** Legacy call sites now surface feedback as toasts; the save hint stays status-only. */
@@ -182,14 +211,20 @@ function allDone(project) {
 }
 
 function stageIndex(stage) {
-  if (stage === 'assembling') return MANUAL_STAGES.length - 1;
-  const index = MANUAL_STAGES.findIndex((item) => item.key === stage);
+  if (stage === 'assembling') return BACKEND_STAGES.length - 1;
+  const index = BACKEND_STAGES.indexOf(stage);
   return index === -1 ? 0 : index;
 }
 
 function stageLabel(stage) {
-  if (stage === 'assembling') return '⑥ 合成中';
-  return MANUAL_STAGES.find((item) => item.key === stage)?.label ?? stage;
+  if (stage === 'assembling') return '合成成片';
+  const step = displayStepOf(stage);
+  if (step.key === 'generate') return stage === 'external' ? '生成视频 · 去 AI 工具' : '生成视频 · 上传';
+  return step.label;
+}
+
+function isAuto(project) {
+  return project?.mode === 'auto';
 }
 
 // ------------------------------------------------------------------ init
@@ -269,6 +304,26 @@ export async function refreshDrama() {
   }
 }
 
+function showScreen(screen) {
+  state.screen = screen;
+  $('drama-list-view').classList.toggle('hidden', screen !== 'list');
+  $('drama-library-view').classList.toggle('hidden', screen !== 'library');
+  $('drama-detail').classList.toggle('hidden', screen !== 'project');
+  window.scrollTo(0, 0);
+}
+
+function openLibrary() {
+  showScreen('library');
+  renderCharacters();
+  $('characters-back').focus();
+}
+
+function closeLibrary() {
+  showScreen('list');
+  renderProjects();
+  $('drama-open-library').focus();
+}
+
 function openWorkspace(project) {
   state.screen = 'project';
   state.currentId = project.id;
@@ -276,7 +331,7 @@ function openWorkspace(project) {
   state.viewStage = null;
   state.actualStage = actualStage(project);
   state.expandedShots.clear();
-  state.externalChecked.clear();
+  state.externalChecked = loadExternalChecked(project.id);
   state.videoErrors.clear();
   state.imageTasks = [];
   state.imageSig = '';
@@ -286,16 +341,14 @@ function openWorkspace(project) {
   state.detailSig = '';
   state.dirty = false;
   state.editing = false;
-  $('drama-list-view').classList.add('hidden');
-  $('drama-detail').classList.remove('hidden');
+  showScreen('project');
   applyDetail(project, { force: true });
   renderProjects();
-  window.scrollTo(0, 0);
+  $('detail-title').focus({ preventScroll: true });
 }
 
 function closeWorkspace({ skipConfirm = false } = {}) {
   if (!skipConfirm && state.dirty && !confirm('有未保存的修改，返回列表会丢失，继续？')) return false;
-  state.screen = 'list';
   state.current = null;
   state.currentId = null;
   state.dirty = false;
@@ -311,10 +364,8 @@ function closeWorkspace({ skipConfirm = false } = {}) {
   state.videoErrors.clear();
   state.imageTasks = [];
   state.imageSig = '';
-  $('drama-detail').classList.add('hidden');
-  $('drama-list-view').classList.remove('hidden');
+  showScreen('list');
   renderProjects();
-  window.scrollTo(0, 0);
   return true;
 }
 
@@ -327,30 +378,57 @@ export function closeDramaModal() {
 function applyConfig() {
   const drama = state.config?.drama ?? {};
   const hints = [];
-  if (!drama.llm) hints.push('未配置 DeepSeek，自动拆镜不可用');
-  if (!drama.ffmpeg) hints.push('ffmpeg 不可用，无法合成成片');
-  $('drama-config-hint').textContent = hints.join(' · ') || `单集 ≤${drama.maxProjectSeconds ?? 60} 秒`;
-
-  const create = $('drama-create');
-  create.disabled = !drama.llm;
-  $('drama-create-hint').textContent = drama.llm
-    ? `DeepSeek 拆镜约 10 秒，自动列出资产清单`
-    : '先配置 DEEPSEEK_API_KEY';
+  if (!drama.llm) hints.push('未配置 DeepSeek，暂时不能创建短剧');
+  else if (!drama.ffmpeg) hints.push('服务器暂时不能合成视频，自动生成暂不可用');
+  $('drama-config-hint').textContent = hints.join(' · ') || `单集最长 ${drama.maxProjectSeconds ?? 60} 秒`;
 
   $('char-file-hint').textContent = imageHint();
   populateStyles();
+  syncCreateMode();
+}
+
+function selectedMode() {
+  return $('drama-mode-auto')?.checked ? 'auto' : 'manual';
+}
+
+function syncCreateMode() {
+  const drama = state.config?.drama ?? {};
+  const auto = $('drama-mode-auto');
+  const manual = $('drama-mode-manual');
+  if (!auto || !manual) return;
+  const autoDisabled = !drama.llm || !drama.ffmpeg;
+  auto.disabled = autoDisabled;
+  auto.closest('.mode-card')?.classList.toggle('is-disabled', autoDisabled);
+  manual.disabled = !drama.llm;
+  manual.closest('.mode-card')?.classList.toggle('is-disabled', !drama.llm);
+  if (autoDisabled && auto.checked) manual.checked = true;
+
+  const mode = selectedMode();
+  const create = $('drama-create');
+  if (create) create.disabled = !drama.llm || state.busy.has('create');
+  const hint = $('drama-create-hint');
+  if (!hint) return;
+  if (!drama.llm) {
+    hint.textContent = '先配置 DEEPSEEK_API_KEY';
+  } else if (mode === 'auto') {
+    hint.textContent = drama.imageGen
+      ? '拆完镜头脚本先停一下，确认后才开始生成'
+      : '拆完镜头脚本先停一下；生图未启用，缺图的角色需要手动上传';
+  } else {
+    hint.textContent = 'DeepSeek 拆解约 10 秒，之后每一步都由你确认';
+  }
 }
 
 function imageHint() {
   const max = state.config?.drama?.characterImagesMax ?? 6;
-  return `每个资产最多 ${max} 张；角色建议 1 张六视图板`;
+  return `每个素材最多 ${max} 张；角色建议 1 张六视图板`;
 }
 
 // ------------------------------------------------------------------ style presets
 
 function styleList() {
   const list = state.config?.drama?.styles;
-  return Array.isArray(list) && list.length ? list : [{ id: '', label: '智能（由分镜决定）' }];
+  return Array.isArray(list) && list.length ? list : [{ id: '', label: '智能（由镜头脚本决定）' }];
 }
 
 function fillStyleSelect(select) {
@@ -393,7 +471,7 @@ async function saveStyle() {
     });
     applyProject(updated);
     renderStyleHint();
-    toast('画面风格已更新；已生成的资产图需要重新生成才会换成新风格');
+    toast('画面风格已更新；已生成的素材图需要重新生成才会换成新风格');
     await reloadProjectsOnly();
   } catch (err) {
     showDetailError(err.message);
@@ -428,11 +506,15 @@ function setCharacters(list) {
 
 function renderCharacters() {
   const container = $('characters');
-  $('char-count').textContent = state.characters.length
+  const count = state.characters.length
     ? `${state.characters.length} / ${state.config?.drama?.maxCharacters ?? 12}`
     : '';
+  for (const id of ['char-count', 'library-char-count']) {
+    const node = $(id);
+    if (node) node.textContent = count;
+  }
   if (!state.characters.length) {
-    container.innerHTML = '<p class="muted">还没有资产，先添加角色 / 场景 / 道具。</p>';
+    container.innerHTML = '<p class="muted">还没有素材，先添加角色 / 场景 / 道具。</p>';
     return;
   }
   const max = state.config?.drama?.characterImagesMax ?? 6;
@@ -492,7 +574,7 @@ function renderCharacters() {
 function renderCharPicker() {
   const container = $('drama-char-picker');
   if (!state.characters.length) {
-    container.innerHTML = '<span class="muted tiny">先添加角色 / 场景 / 道具（每镜需要参考图保持一致性）</span>';
+    container.innerHTML = '<span class="muted tiny">还没有素材；也可以不选，AI 会从故事里识别</span>';
     return;
   }
   const groups = ['character', 'scene', 'prop'].map((kind) => {
@@ -530,7 +612,7 @@ function resetCharacterForm() {
   $('char-sheet').value = '2x3';
   syncCharKind();
   $('char-audio-hint').textContent = audioHint();
-  $('char-submit').textContent = '添加资产';
+  $('char-submit').textContent = '添加素材';
   $('char-cancel').classList.add('hidden');
   $('char-file-hint').textContent = imageHint();
   showCharError('');
@@ -546,7 +628,7 @@ async function uploadCharacterImages(id, files) {
   const character = state.characters.find((item) => item.id === id);
   const max = state.config?.drama?.characterImagesMax ?? 6;
   if (character && character.images.length + files.length > max) {
-    throw new Error(`每个资产最多 ${max} 张图`);
+    throw new Error(`每个素材最多 ${max} 张图`);
   }
   const body = new FormData();
   for (const file of files) body.append('files', file);
@@ -586,7 +668,7 @@ async function onCharacterSubmit(event) {
       })).character;
     } else {
       if (!files.length) {
-        const ok = confirm('还没有图片，这个资产暂时不能用于生成。仍然添加吗？');
+        const ok = confirm('还没有图片，这个素材暂时不能用于生成。仍然添加吗？');
         if (!ok) return;
       }
       character = (await api('/api/characters', {
@@ -624,7 +706,7 @@ function editCharacter(id) {
   $('char-audio-hint').textContent = audioCount
     ? `已有 ${audioCount} 条参考音频，重新选择会替换`
     : audioHint();
-  $('char-submit').textContent = '保存资产';
+  $('char-submit').textContent = '保存素材';
   $('char-cancel').classList.remove('hidden');
   $('char-name').focus();
   $('character-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -633,7 +715,7 @@ function editCharacter(id) {
 async function deleteCharacter(id) {
   const character = state.characters.find((item) => item.id === id);
   if (!character) return;
-  if (!confirm(`删除${KIND_LABEL[character.kind] ?? '资产'}「${character.name}」？`)) return;
+  if (!confirm(`删除${KIND_LABEL[character.kind] ?? '素材'}「${character.name}」？`)) return;
   try {
     await api(`/api/characters/${id}`, { method: 'DELETE' });
     state.selected.delete(id);
@@ -671,34 +753,49 @@ async function removeCharacterAudio(characterId, audioId) {
 
 function renderProjects() {
   const container = $('drama-projects');
-  $('drama-projects-count').textContent = state.projects.length ? `${state.projects.length} 个` : '';
+  const count = $('drama-projects-count');
+  if (count) count.textContent = state.projects.length ? `${state.projects.length} 个` : '';
   if (!state.projects.length) {
     container.innerHTML = `
       <div class="empty">
-        <b>还没有项目</b>
-        <span>先在左侧粘贴故事，模型会拆成镜头并列出资产。</span>
-        <button class="btn ghost sm" type="button" data-focus-story>写段故事</button>
+        <b>还没有短剧项目</b>
+        <span>写一段故事，AI 会拆成镜头，再按步骤做成成片。</span>
+        <button class="btn primary sm" type="button" data-open-create>＋ 新建短剧</button>
       </div>
     `;
     return;
   }
-  container.innerHTML = state.projects.map((project) => {
-    const active = project.id === state.currentId ? ' active' : '';
-    const stage = project.stage === 'assembling' ? 'done' : project.stage;
-    const mode = project.mode === 'auto' ? '自动逐镜' : stageLabel(stage);
-    return `
-      <button type="button" class="project-item${active}" data-project="${escapeHtml(project.id)}">
-        <span class="project-row">
-          <b>${escapeHtml(project.title)}</b>
-          <span class="pill ${escapeHtml(project.status)}">${escapeHtml(statusLabel(project.status))}</span>
-        </span>
-        <span class="project-row muted tiny">
-          <span>${escapeHtml(mode)} · ${project.shots?.length ?? project.progress.total} 镜 · ${project.totalDuration} 秒${project.hasFinal ? ' · 有成片' : ''}</span>
-          <span>${fmtTime(project.updatedAt)}</span>
-        </span>
-      </button>
-    `;
-  }).join('');
+
+  const groups = groupProjects(state.projects);
+  container.innerHTML = groups.map((group) => `
+    <section class="project-group">
+      <div class="project-group-head">
+        <h2>${escapeHtml(group.title)}</h2>
+        <span class="muted tiny">${group.items.length}</span>
+      </div>
+      <div class="project-cards">
+        ${group.items.map(({ project, view }) => {
+          const active = project.id === state.currentId ? ' active' : '';
+          const total = project.shots?.length ?? project.progress?.total ?? 0;
+          const bar = total
+            ? `<progress class="project-progress" max="100" value="${view.progress.percent}">${view.progress.percent}%</progress>`
+            : '';
+          return `
+            <button type="button" class="project-card${active}" data-project="${escapeHtml(project.id)}">
+              <span class="project-card-top">
+                <b>${escapeHtml(project.title)}</b>
+                <span class="pill ${escapeHtml(project.status)}">${escapeHtml(view.statusLabel)}</span>
+              </span>
+              <span class="project-card-step">${escapeHtml(view.modeLabel)} · ${escapeHtml(view.stepText)}</span>
+              <span class="project-card-next">${escapeHtml(view.nextText)}</span>
+              ${bar}
+              <span class="project-card-meta">${total} 个镜头 · ${project.totalDuration ?? 0} 秒 · ${fmtTime(project.updatedAt)}</span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+    </section>
+  `).join('');
 }
 
 async function openProject(id, { force = false } = {}) {
@@ -747,8 +844,7 @@ function setImageTasks(tasks) {
   state.imageSig = sig;
   if (!state.current || state.screen !== 'project') return;
   if (state.dirty || state.editing || state.busy.size) return;
-  const viewed = state.current.mode === 'manual' ? viewedStage(state.current) : 'auto';
-  if (viewed !== 'assets') return;
+  if (state.current.mode === 'manual' && viewedStage(state.current) !== 'assets') return;
   state.panelSig = '';
   renderStage(state.current, { force: true });
 }
@@ -780,9 +876,9 @@ async function startAssetImages(subjectKeys = null) {
     state.imageTasks = res.tasks ?? [];
     state.imageSig = imageTaskSig(state.imageTasks);
     renderStage(state.current, { force: true });
-    toast(`已排队 ${res.tasks?.length ?? 0} 张图；生图 GPU 启动后开始，完成后自动进资产库`, { timeout: 5000 });
+    toast(`已排队 ${res.tasks?.length ?? 0} 张图；生图服务启动后开始，完成后会自动刷新`, { timeout: 5000 });
   } catch (err) {
-    showError(err.message);
+    showDetailError(err.message);
   }
 }
 
@@ -832,6 +928,7 @@ function renderDetail({ force = false } = {}) {
   $('drama-detail').classList.remove('hidden');
   renderWorkspaceHeader(project);
   renderStepper(project);
+  renderNextBanner(project);
   renderStage(project, { force });
   renderActionBar(project);
   syncDetailChrome(project);
@@ -839,12 +936,9 @@ function renderDetail({ force = false } = {}) {
 
 function renderWorkspaceHeader(project) {
   $('detail-title').textContent = project.title;
-  const manualDraft = project.mode === 'manual' && project.status === 'draft';
   $('detail-status').className = `pill ${project.status}`;
-  $('detail-status').textContent = manualDraft
-    ? stageLabel(actualStage(project))
-    : statusLabel(project.status);
-  $('detail-error').textContent = state.detailError || project.error || '';
+  $('detail-status').textContent = plainStatus(project);
+  $('detail-error').textContent = state.detailError || plainError(project.error) || '';
   $('detail-meta').textContent = metaLine(project);
 
   const styleSelect = $('detail-style');
@@ -872,22 +966,43 @@ function showPanel(id, html) {
   panel.innerHTML = html;
 }
 
-function stageHeading(title, hint, extra = '') {
+function chipHtml(chip) {
+  const item = typeof chip === 'string' ? { label: chip } : chip;
+  const tone = item.tone ? ` ${item.tone}` : '';
+  return `<span class="status-chip${tone}">${escapeHtml(item.label)}</span>`;
+}
+
+function stageIntro(project, stage, { title, instruction = '', chips = [], extra = '', auto = false } = {}) {
+  const step = displayStepOf(stage);
+  const index = displayStepIndex(stage);
+  const eyebrow = auto ? '自动生成' : `第 ${index + 1} 步 / 共 ${DISPLAY_STEPS.length} 步`;
   return `
-    <div class="stage-head"><h2>${escapeHtml(title)}</h2>${extra}</div>
-    ${hint ? `<p class="stage-hint">${escapeHtml(hint)}</p>` : ''}
+    <div class="stage-intro">
+      <div class="stage-intro-head">
+        <span class="stage-eyebrow">${escapeHtml(eyebrow)}</span>
+        ${extra ? `<div class="stage-head-actions">${extra}</div>` : ''}
+      </div>
+      <h2>${escapeHtml(title ?? step.label)}</h2>
+      ${instruction ? `<p class="stage-instruction">${escapeHtml(instruction)}</p>` : ''}
+      ${chips.length ? `<div class="stage-checklist">${chips.map(chipHtml).join('')}</div>` : ''}
+    </div>
   `;
 }
 
+function viewBanner(project) {
+  if (!isViewing(project)) return '';
+  const index = displayStepIndex(viewingStage(project));
+  return `<div class="view-banner"><b>第 ${index + 1} 步（只读）</b><span>这是已完成的步骤，只能查看。点底部「回到当前步骤」继续制作。</span></div>`;
+}
+
 function progressBlock(project, title) {
-  const total = project.progress?.total ?? project.shots.length;
-  const done = project.progress?.completed ?? 0;
+  const summary = progressSummary(project);
   return `
     <div class="assemble-progress">
       <span class="spinner" aria-hidden="true"></span>
       <div>
         <b>${escapeHtml(title)}</b>
-        <p class="muted tiny">${done}/${total} 镜完成${project.status === 'assembling' ? ' · ffmpeg 正在拼接' : ''}</p>
+        <p class="muted tiny">已完成 ${summary.completed}/${summary.total || '?'} 个镜头${project.status === 'assembling' ? ' · 正在拼接' : ''}</p>
       </div>
     </div>
   `;
@@ -917,135 +1032,247 @@ function renderStage(project, { force = false } = {}) {
   else if (key === 'prompts') renderPromptsStage(project, readOnly);
   else if (key === 'external') renderExternalStage(project, readOnly);
   else if (key === 'videos') renderVideosStage(project, readOnly);
-  else renderDoneStage(project);
+  else renderDoneStage(project, readOnly);
 }
 
 function renderStoryboardStage(project, readOnly) {
   const max = state.config?.drama?.maxProjectSeconds ?? 60;
   const canEdit = editable(project) && !readOnly;
-  const hint = `调整顺序、时长与画面描述。总时长 ${project.totalDuration} 秒${project.totalDuration > max ? `，超过 ${max} 秒上限` : `（上限 ${max} 秒）`}。`;
+  const dialogue = project.shots.reduce((sum, shot) => sum + (shot.dialogueLines ?? []).length, 0);
+  const chips = [
+    `${project.shots.length} 个镜头`,
+    { label: `总时长 ${project.totalDuration} / ${max} 秒`, tone: project.totalDuration > max ? 'warn' : '' },
+    `${dialogue} 句台词`
+  ];
   const extra = canEdit && canReanalyze(project)
-    ? '<button class="btn ghost sm" type="button" data-action="reanalyze">重新拆镜</button>'
+    ? '<button class="btn ghost sm" type="button" data-action="reanalyze">重新拆解故事</button>'
     : '';
   const cards = project.shots.length
     ? project.shots.map((shot) => shotCard(project, shot, 'storyboard', { readOnly })).join('')
-    : '<div class="empty"><b>还没有镜头</b><span>点底部「＋ 镜头」手动添加，或重新拆镜。</span></div>';
-  showPanel('detail-shots', stageHeading('分镜', hint, extra) + cards);
+    : '<div class="empty"><b>还没有镜头</b><span>可以重新拆解故事，或在「更多」里添加一个镜头。</span></div>';
+  showPanel('detail-shots', viewBanner(project) + stageIntro(project, 'storyboard', {
+    title: '镜头脚本',
+    instruction: DISPLAY_STEPS[0].instruction,
+    chips,
+    extra
+  }) + cards);
+}
+
+function pendingCharactersOf(project) {
+  return (project.assetPlan?.subjects ?? []).filter((subject) => (
+    subject.kind === 'character'
+    && subject.used
+    && (!subject.hasImage || (subject.approvalRequired && !subject.approved))
+  ));
 }
 
 function renderAssetsStage(project, readOnly) {
-  const missing = project.assetPlan?.missing ?? [];
-  const unapproved = project.assetPlan?.unapproved ?? [];
+  const plan = project.assetPlan ?? {};
+  const subjects = plan.subjects ?? [];
+  const characters = subjects.filter((subject) => (subject.kind ?? 'character') === 'character');
+  const others = subjects.filter((subject) => (subject.kind ?? 'character') !== 'character');
+  const approvedCharacters = characters.filter((subject) => (
+    subject.approvalRequired ? subject.approved : subject.hasImage
+  ));
+  const imagedOthers = others.filter((subject) => subject.hasImage);
+  const missing = plan.missing ?? [];
   const missingCharacters = missing.filter((subject) => subject.kind === 'character');
-  const hint = missing.length
-    ? `还有 ${missing.length} 个资产缺图。补图后才能在镜头里绑定并生成提示词。`
-    : unapproved.length
-      ? `还有 ${unapproved.length} 个角色没有采用定妆图。点缩略图下的「采用」，每镜只引用采用的那一张。`
-      : '资产图片齐了。确认后进入逐镜提示词阶段。';
+  const otherMissing = missing.filter((subject) => subject.kind !== 'character');
+  const pendingCharacters = pendingCharactersOf(project);
+  const instruction = pendingCharacters.length
+    ? '先确认每个角色的长相：点「用这张」。角色确认完，才能生成场景和道具。'
+    : missing.length
+      ? '还有角色或场景缺图。可以上传，也可以让 AI 生成。'
+      : '图片齐了，可以进入下一步。';
+  const chips = [
+    { label: `角色定妆照 ${approvedCharacters.length}/${characters.length} 已确认`, tone: approvedCharacters.length < characters.length ? 'warn' : 'ok' },
+    { label: `场景与道具 ${imagedOthers.length}/${others.length} 有图`, tone: imagedOthers.length < others.length ? 'warn' : 'ok' }
+  ];
   const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
   const extra = [
     canGen && missingCharacters.length
-      ? `<button class="btn ghost sm" type="button" data-action="gen-assets-characters">AI 生成角色定妆图（${missingCharacters.length}）</button>`
+      ? `<button class="btn ghost sm" type="button" data-action="gen-assets-characters">AI 生成角色定妆照（${missingCharacters.length}）</button>`
       : '',
-    canGen && missing.length > missingCharacters.length
-      ? `<button class="btn ghost sm" type="button" data-action="gen-assets-missing">AI 补齐 ${missing.length} 项缺图</button>`
-      : '',
-    canGen
-      ? '<span class="muted tiny">生图 GPU 在右上角 GPU 状态里启停；第一次生图会自动启动</span>'
+    canGen && !pendingCharacters.length && otherMissing.length
+      ? `<button class="btn ghost sm" type="button" data-action="gen-assets-others">AI 生成场景/道具（${otherMissing.length}）</button>`
       : ''
   ].join('');
-  showPanel('detail-assets', stageHeading('资产', hint, extra) + assetPlanBlock(project, { readOnly }));
+  const noGenHint = !state.config?.drama?.imageGen && !readOnly
+    ? '<p class="stage-note">服务器没有开启 AI 生图，可以手动上传图片。</p>'
+    : '';
+  showPanel('detail-assets', viewBanner(project) + stageIntro(project, 'assets', {
+    title: '角色与场景图',
+    instruction,
+    chips,
+    extra
+  }) + noGenHint + assetPlanBlock(project, { readOnly }));
 }
 
 function renderPromptsStage(project, readOnly) {
   const blank = project.shots.filter((shot) => !String(shot.promptFinal ?? '').trim());
-  const hint = blank.length
-    ? `还有 ${blank.length} 镜没有最终提示词：第 ${blank.map((shot) => shot.index).join('、')} 镜。`
-    : '提示词已齐。展开逐镜检查，确认后进入外部生成。';
+  const edited = project.shots.filter((shot) => shot.promptSource === 'edited').length;
+  const generated = project.shots.length - blank.length;
   const cards = project.shots.map((shot) => shotCard(project, shot, 'prompts', { readOnly })).join('');
-  showPanel('detail-shots', stageHeading('最终提示词', hint) + cards);
+  // Generation lives in the primary slot while prompts are blank (and in the
+  // footer afterwards), so the stage header has no duplicate button.
+  showPanel('detail-shots', viewBanner(project) + stageIntro(project, 'prompts', {
+    title: '画面提示词',
+    instruction: DISPLAY_STEPS[2].instruction,
+    chips: [
+      `${project.shots.length} 个镜头`,
+      generated
+        ? { label: `${generated} 镜已生成` }
+        : { label: '还没生成提示词', tone: 'warn' },
+      // "0 镜你改过" is noise; only show the count once something was edited.
+      edited ? { label: `${edited} 镜你改过` } : ''
+    ].filter(Boolean)
+  }) + cards);
 }
 
 function renderExternalStage(project, readOnly) {
   const checked = project.shots.filter((shot) => state.externalChecked.has(shot.id)).length;
   const total = project.shots.length;
-  const hint = '逐条复制到外部工具生成视频。「已生成」只是本机进度记录，不影响平台阶段。';
-  const extra = `
-    <span class="muted tiny">已标记 ${checked}/${total}</span>
-    <button class="btn ghost sm" type="button" data-action="export-prompts">导出 .md</button>
-  `;
   const steps = `
     <div class="external-steps">
-      <div class="external-step"><b>1 复制</b>逐镜复制最终提示词，连同参考图一起放进外部工具。</div>
+      <div class="external-step"><b>1 复制</b>逐镜复制提示词，连同参考图一起放进 AI 视频工具。</div>
       <div class="external-step"><b>2 生成</b>沿用同一画幅与时长，尽量保持角色一致。</div>
-      <div class="external-step"><b>3 标记</b>生成完一镜就勾上「已生成」，便于核对。</div>
+      <div class="external-step"><b>3 标记</b>生成完一镜就勾上「已生成」，方便核对。</div>
     </div>
   `;
   const cards = project.shots.map((shot) => shotCard(project, shot, 'external', { readOnly })).join('');
-  showPanel('detail-shots', stageHeading('外部生成', hint, extra) + steps + cards);
+  showPanel('detail-shots', viewBanner(project) + stageIntro(project, 'external', {
+    title: '去 AI 工具生成',
+    instruction: '逐条复制到 AI 视频工具生成。「已生成」只是本机进度记录，不会改变项目阶段。',
+    chips: [{ label: `已标记 ${checked}/${total}`, tone: checked === total ? 'ok' : '' }],
+    extra: '<button class="btn ghost sm" type="button" data-action="export-prompts">导出提示词 .md</button>'
+  }) + steps + cards);
 }
 
 function renderVideosStage(project, readOnly) {
   const done = project.shots.filter((shot) => shot.status === 'done').length;
   const total = project.shots.length;
-  const hint = readOnly
-    ? '回看已回传的视频。回到当前阶段才能替换或删除。'
-    : '把 mp4 拖进对应卡片或点选择。平台会校验音轨、时长与画幅；全部到位后合成。';
-  const extra = `<span class="muted tiny">已回传 ${done}/${total}</span>`;
   const cards = project.shots.map((shot) => shotCard(project, shot, 'videos', { readOnly })).join('');
-  showPanel('detail-shots', stageHeading('回传视频', hint, extra) + cards);
+  showPanel('detail-shots', viewBanner(project) + stageIntro(project, 'videos', {
+    title: '上传视频',
+    instruction: readOnly
+      ? '这是已上传的视频，只能查看。回到当前步骤才能替换或删除。'
+      : '展开每个镜头，把 mp4 拖进去或点「选择视频」。平台会检查音轨、时长和画幅；全部到齐后合成。',
+    chips: [{ label: `已上传 ${done}/${total}`, tone: done === total ? 'ok' : 'warn' }]
+  }) + cards);
 }
 
 function renderDoneStage(project) {
   if (project.status === 'assembling') {
-    showPanel('detail-progress', progressBlock(project, '正在合成成片…'));
+    showPanel('detail-progress', stageIntro(project, 'done', {
+      title: '合成成片',
+      instruction: DISPLAY_STEPS[4].instruction
+    }) + progressBlock(project, '正在合成成片…'));
     return;
   }
   if (project.result) {
-    showPanel('detail-final', finalBlock(project));
+    showPanel('detail-final', stageIntro(project, 'done', {
+      title: '合成成片',
+      instruction: '成片已经好了，可以播放或下载。'
+    }) + finalBlock(project));
     return;
   }
-  showPanel('detail-final', '<div class="empty"><b>还没有成片</b><span>回到视频阶段检查回传后再合成。</span></div>');
+  showPanel('detail-final', stageIntro(project, 'done', {
+    title: '合成成片',
+    instruction: DISPLAY_STEPS[4].instruction
+  }) + '<div class="empty"><b>还没有成片</b><span>回到第 4 步，确认每个镜头都上传了视频，再合成。</span></div>');
 }
 
 function renderAutoStage(project) {
-  const total = project.shots.length;
-  const done = project.progress?.completed ?? 0;
-  const cards = project.shots.map((shot) => autoShotCard(project, shot)).join('')
-    || '<div class="empty"><b>还没有镜头</b><span>模型没有拆出镜头，检查故事文本。</span></div>';
-  showPanel('detail-shots', stageHeading('镜头', `${done}/${total} 镜完成 · 自动逐镜生成并拼接`, '') + cards);
+  const summary = progressSummary(project);
+
   if (project.status === 'assembling') {
-    showPanel('detail-progress', progressBlock(project, '正在合成成片…'));
-  } else if (project.result) {
-    showPanel('detail-final', finalBlock(project));
+    showPanel('detail-progress', stageIntro(project, 'done', {
+      title: '合成成片', instruction: DISPLAY_STEPS[4].instruction, auto: true
+    }) + progressBlock(project, '正在合成成片…'));
+    return;
   }
+  if (project.result || project.status === 'done') {
+    showPanel('detail-final', stageIntro(project, 'done', {
+      title: '合成成片', instruction: '成片已经好了，可以播放或下载。', auto: true
+    }) + finalBlock(project));
+    return;
+  }
+
+  const cards = project.shots.map((shot) => autoShotCard(project, shot)).join('')
+    || '<div class="empty"><b>还没有镜头</b><span>AI 没有拆出镜头，可以重新拆解故事。</span></div>';
+
+  if (project.status === 'draft') {
+    showPanel('detail-shots', stageIntro(project, 'storyboard', {
+      title: '开始前检查',
+      instruction: '这是 AI 拆好的镜头脚本。确认没问题后，点底部「开始自动生成」；之后平台会自动生成全部镜头并合成。',
+      chips: [`${project.shots.length} 个镜头`, `总时长 ${project.totalDuration} 秒`],
+      auto: true
+    }) + cards);
+    const plan = project.assetPlan ?? {};
+    const subjects = plan.subjects ?? [];
+    const characters = subjects.filter((subject) => (subject.kind ?? 'character') === 'character');
+    const imaged = characters.filter((subject) => subject.hasImage);
+    const canGenerateImages = Boolean(state.config?.drama?.imageGen);
+    showPanel('detail-assets', stageIntro(project, 'assets', {
+      title: '角色与场景图',
+      instruction: canGenerateImages
+        ? '可以先补图；没图的角色，开始后会自动生成。'
+        : '没有图的角色请先上传，否则自动生成会失败。',
+      chips: [{
+        label: `角色图 ${imaged.length}/${characters.length} 有图`,
+        tone: imaged.length < characters.length ? 'warn' : 'ok'
+      }],
+      auto: true
+    }) + assetPlanBlock(project, { approval: false }));
+    return;
+  }
+
+  const paused = ['paused', 'failed', 'canceled'].includes(project.status);
+  showPanel('detail-shots', stageIntro(project, 'generate', {
+    title: paused ? '自动生成已暂停' : '正在自动生成',
+    instruction: paused
+      ? '下面是已经完成和还没完成的镜头。点底部「继续生成」接着做。'
+      : '平台正在逐镜生成视频，完成后会自动合成。可以离开页面，进度会保留。',
+    chips: [
+      { label: `完成 ${summary.completed}/${summary.total || '?'} 个镜头`, tone: summary.completed === summary.total ? 'ok' : '' },
+      { label: `${summary.percent}%` }
+    ],
+    auto: true
+  }) + cards);
 }
 
 function autoShotCard(project, shot) {
   const preview = shot.status === 'done' && shot.streamUrl
     ? `<div class="shot-body"><video controls preload="none" src="${escapeHtml(shot.streamUrl)}"></video></div>`
     : '';
+  const error = shot.error
+    ? `<div class="shot-body"><p class="error">${escapeHtml(plainError(shot.error))}</p></div>`
+    : '';
   return `
     <div class="shot-card" data-shot-id="${escapeHtml(shot.id)}">
       <div class="shot-summary">
         <div class="shot-summary-main">
-          <span class="shot-index">#${shot.index}</span>
-          <span class="pill ${escapeHtml(shot.status)}">${escapeHtml(statusLabel(shot.status))}</span>
+          <span class="shot-index">第 ${shot.index} 镜</span>
+          <span class="pill ${escapeHtml(shot.status)}">${escapeHtml(plainShotState(shot.status))}</span>
           <span class="shot-excerpt">${escapeHtml(shotExcerpt(shot))}</span>
           <span class="muted tiny">${shot.duration} 秒</span>
-          ${shot.error ? '<span class="prompt-stale">有错误</span>' : ''}
         </div>
       </div>
+      ${error}
       ${preview}
     </div>
   `;
 }
 
 function metaLine(project) {
+  const summary = progressSummary(project);
   const bits = [];
-  if (project.mode === 'manual') bits.push(`手动工作台 · ${stageLabel(project.stage)}`);
-  else bits.push('自动生成');
-  bits.push(`${project.progress.completed}/${project.progress.total} 镜`);
+  if (project.mode === 'manual') {
+    bits.push(`精细审核 · 第 ${displayStepIndex(project.stage) + 1}/${DISPLAY_STEPS.length} 步 · ${displayStepOf(project.stage).label}`);
+  } else {
+    bits.push('自动生成');
+  }
+  bits.push(`${summary.completed}/${summary.total || '?'} 镜`);
   bits.push(`总时长 ${project.totalDuration} 秒`);
   if (project.targetSeconds) bits.push(`目标 ${project.targetSeconds} 秒`);
   if (project.mode !== 'manual' && !['done', 'canceled'].includes(project.status) && project.estimate) {
@@ -1058,14 +1285,11 @@ function metaLine(project) {
 
 function renderStepper(project) {
   const container = $('detail-stepper');
-  if (project.mode !== 'manual') {
-    container.innerHTML = '';
-    return;
-  }
-  const actual = currentStageIndex(project);
+  const actual = displayStepIndex(project.stage);
   const view = viewingStage(project);
-  const viewIndex = view ? stageIndex(view) : actual;
-  const steps = MANUAL_STAGES.map((item, index) => {
+  const viewIndex = view ? displayStepIndex(view) : actual;
+  const interactive = project.mode === 'manual' && !ACTIVE.has(project.status);
+  const steps = DISPLAY_STEPS.map((item, index) => {
     const classes = ['step'];
     if (index < actual) classes.push('done');
     if (index === actual) classes.push('current');
@@ -1073,9 +1297,37 @@ function renderStepper(project) {
     if (index > actual) classes.push('locked');
     const locked = index > actual;
     const current = index === actual ? ' aria-current="step"' : '';
-    return `<button class="${classes.join(' ')}" type="button" data-action="view-stage" data-stage="${item.key}"${locked ? ' disabled' : ''}${current}>${escapeHtml(item.label)}</button>`;
+    const label = `<span class="step-no" aria-hidden="true">${index < actual ? '✓' : index + 1}</span><span class="step-label">${escapeHtml(item.label)}</span>`;
+    if (!interactive || locked) {
+      return `<span class="${classes.join(' ')}"${current}>${label}</span>`;
+    }
+    return `<button class="${classes.join(' ')}" type="button" data-action="view-stage" data-step="${item.key}"${current}>${label}</button>`;
   }).join('');
   container.innerHTML = `<div class="stagebar-track">${steps}</div>`;
+}
+
+function configCaps() {
+  return {
+    ffmpeg: Boolean(state.config?.drama?.ffmpeg),
+    imageGen: Boolean(state.config?.drama?.imageGen)
+  };
+}
+
+function renderNextBanner(project) {
+  const banner = $('detail-next');
+  if (!banner) return;
+  const summary = progressSummary(project);
+  const next = nextAction(project, configCaps());
+  const finished = project.status === 'done' || summary.hasFinal;
+  if (finished || isViewing(project) || ['none', 'download', 'wait'].includes(next.action)) {
+    banner.classList.add('hidden');
+    banner.textContent = '';
+    return;
+  }
+  const detail = next.disabled && next.reason ? next.reason : (next.nextLabel || next.label);
+  banner.innerHTML = `<b>${next.disabled ? '还差一步' : '下一步'}</b><span>${escapeHtml(detail)}</span>`;
+  banner.classList.toggle('is-blocked', Boolean(next.disabled && next.reason));
+  banner.classList.remove('hidden');
 }
 
 function canReanalyze(project) {
@@ -1087,8 +1339,8 @@ function canReanalyze(project) {
 function actionPlan(project) {
   const buttons = [];
   const extras = [];
-  let reason = '';
   const busyAny = state.busy.size > 0;
+  const caps = configCaps();
   const off = (condition) => (condition || busyAny ? ' disabled' : '');
   const primary = (attrs, label, isOff = false) =>
     `<button class="btn primary" type="button" ${attrs}${off(isOff)}>${escapeHtml(label)}</button>`;
@@ -1097,81 +1349,74 @@ function actionPlan(project) {
 
   if (isViewing(project)) {
     return {
-      buttons: ['<button class="btn primary" type="button" data-action="view-current">回到当前阶段</button>'],
+      buttons: ['<button class="btn primary" type="button" data-action="view-current">回到当前步骤</button>'],
       extras: [],
-      reason: `正在回看「${stageLabel(viewingStage(project))}」，只读；修改请回到当前阶段。`
+      reason: `正在回看第 ${displayStepIndex(viewingStage(project)) + 1} 步「${stageLabel(viewingStage(project))}」，只能查看。`,
+      prevStage: null
     };
   }
 
   const active = ACTIVE.has(project.status);
   const canEdit = editable(project);
-  const stage = actualStage(project);
+  const next = nextAction(project, caps);
+  const gate = gateState(project);
+  let reason = next.reason || '';
 
-  if (project.mode === 'manual') {
-    if (canEdit) {
-      if (stage === 'storyboard') {
-        if (!project.shots.length) reason = '还没有镜头：先新增镜头或重新拆镜';
-        buttons.push(primary('data-action="stage" data-stage="assets"', '确认分镜 → 资产', !project.shots.length));
-      } else if (stage === 'assets') {
-        const missing = project.assetPlan?.missing ?? [];
-        const unapproved = project.assetPlan?.unapproved ?? [];
-        if (missing.length) {
-          reason = `还有 ${missing.length} 个资产缺图：${missing.slice(0, 4).map((subject) => subject.name).join('、')}${missing.length > 4 ? '…' : ''}`;
-        } else if (unapproved.length) {
-          reason = `还有 ${unapproved.length} 个角色没有采用定妆图：${unapproved.slice(0, 4).map((subject) => subject.name).join('、')}${unapproved.length > 4 ? '…' : ''}。点图下的「采用」`;
-        }
-        buttons.push(primary(
-          'data-action="stage" data-stage="prompts"',
-          '确认资产 → 提示词',
-          missing.length > 0 || unapproved.length > 0
-        ));
-        if (missing.length || unapproved.length) {
-          buttons.push(ghost('data-action="stage" data-stage="prompts" data-force="1"', '跳过缺失 / 未采用'));
-        }
-      } else if (stage === 'prompts') {
-        const blank = project.shots.filter((shot) => !String(shot.promptFinal ?? '').trim());
-        if (blank.length) reason = `第 ${blank.map((shot) => shot.index).join('、')} 镜还没有最终提示词`;
-        // 补图只能在资产阶段做，所以这里必须留一条回头路；提示词会按新资产
-        // 重新编号并标「可能过期」，不会悄悄沿用旧编号。
-        buttons.push(ghost('data-action="stage" data-stage="assets"', '← 返回补图'));
-        buttons.push(primary('data-action="stage" data-stage="external"', '确认提示词 → 外部生成', blank.length > 0));
-      } else if (stage === 'external') {
-        buttons.push(ghost('data-action="stage" data-stage="prompts"', '← 返回修改提示词'));
-        buttons.push(primary('data-action="stage" data-stage="videos"', '外部生成完成 → 回传视频'));
-      } else if (stage === 'videos') {
-        const pending = project.shots.filter((shot) => shot.status !== 'done').length;
-        const noFfmpeg = !state.config?.drama?.ffmpeg;
-        const maxSeconds = state.config?.drama?.maxProjectSeconds ?? 60;
-        if (pending) reason = `还有 ${pending} 镜未回传视频`;
-        else if (noFfmpeg) reason = '服务器未安装 ffmpeg，无法合成';
-        else if ((project.uploadedDuration ?? 0) > maxSeconds) {
-          reason = `实际片段合计 ${project.uploadedDuration.toFixed(1)} 秒，超过 ${maxSeconds} 秒上限，成片也会这么长`;
-        }
-        buttons.push(ghost('data-action="stage" data-stage="prompts"', '← 返回修改提示词'));
-        buttons.push(primary('data-action="assemble"', '合成成片', pending > 0 || noFfmpeg));
-      }
-    } else if (project.status === 'assembling') {
-      reason = 'ffmpeg 正在拼接，完成后可播放与下载';
-      buttons.push('<button class="btn primary" type="button" disabled>合成中…</button>');
-    } else if (project.result) {
-      const noFfmpeg = !state.config?.drama?.ffmpeg;
-      if (noFfmpeg) reason = '服务器未安装 ffmpeg，无法重新合成';
-      buttons.push(`<a class="btn primary" href="${escapeHtml(project.result.downloadUrl)}">下载成片</a>`);
-      buttons.push(ghost('data-action="reopen"', '重新编辑视频'));
-      buttons.push(ghost('data-action="assemble"', '重新合成', '', noFfmpeg));
-    }
-  } else {
-    const done = allDone(project);
-    if (canEdit) {
-      const noFfmpeg = !state.config?.drama?.ffmpeg;
-      if (noFfmpeg) reason = '服务器未安装 ffmpeg，无法合成';
-      const label = done ? '合成成片' : project.status === 'draft' ? '开始生成' : '继续生成';
-      buttons.push(primary('data-action="start"', label, noFfmpeg));
-    }
-    if (active) buttons.push(ghost('data-action="cancel"', '取消生成', ' danger'));
+  if (next.action === 'confirm' && actualStage(project) === 'prompts' && gate.blankPrompts.length) {
+    // Before anything is written there is no point in a disabled "next": the
+    // one thing the operator has to do in this step is generate the prompts.
+    const partial = project.shots.some((shot) => shot.promptFinal);
+    buttons.push(primary('data-action="gen-prompts-all"', '生成全部提示词'));
+    reason = partial
+      ? `还有 ${gate.blankPrompts.length} 个镜头没有提示词。生成前会确认是否覆盖已经改过的内容。`
+      : `先让 AI 为 ${project.shots.length} 个镜头生成画面描述，之后可以逐个修改。`;
+  } else if (next.action === 'confirm') {
+    buttons.push(primary(
+      `data-action="stage" data-stage="${escapeHtml(next.targetStage)}"`,
+      next.label,
+      next.disabled
+    ));
+  } else if (next.action === 'start' || next.action === 'resume') {
+    buttons.push(primary('data-action="start"', next.label, next.disabled));
+  } else if (next.action === 'assemble') {
+    buttons.push(primary('data-action="assemble"', next.label, next.disabled));
+  } else if (next.action === 'download') {
     if (project.result) {
       buttons.push(`<a class="btn primary" href="${escapeHtml(project.result.downloadUrl)}">下载成片</a>`);
-      buttons.push(ghost('data-action="assemble"', '重新合成'));
+    }
+    if (project.mode === 'manual') extras.push(ghost('data-action="reopen"', '重新剪辑视频'));
+    extras.push(ghost('data-action="assemble"', '重新合成', '', !caps.ffmpeg));
+  } else if (next.label) {
+    buttons.push(`<button class="btn primary" type="button" disabled>${escapeHtml(next.label)}</button>`);
+  }
+  if (active) extras.push(ghost('data-action="cancel"', '取消生成', ' danger'));
+
+  let prevStage = null;
+  const stepIndex = displayStepIndex(project.stage);
+  if (project.mode === 'manual' && canEdit && !active && stepIndex > 0) {
+    prevStage = stageForDisplayStep(DISPLAY_STEPS[stepIndex - 1].key, project.stage);
+  }
+
+  if (canEdit) {
+    if (project.mode === 'manual') {
+      if (next.allowForce) {
+        extras.push(ghost(
+          `data-action="stage" data-stage="${escapeHtml(next.targetStage)}" data-force="1"`,
+          '仍然继续（跳过未完成的检查）',
+          ' danger'
+        ));
+      }
+      if (['prompts', 'external', 'videos'].includes(actualStage(project))) {
+        extras.push(ghost('data-action="stage" data-stage="storyboard"', '返回修改镜头脚本'));
+      }
+      if (canReanalyze(project)) extras.push(ghost('data-action="reanalyze"', '重新拆解故事'));
+      if (actualStage(project) === 'storyboard') extras.push(ghost('data-action="add-shot"', '添加一个镜头'));
+      if (['prompts', 'external'].includes(actualStage(project))) {
+        extras.push(ghost('data-action="gen-prompts-all"', '生成全部提示词'));
+      }
+      if (project.shots.some((shot) => shot.promptFinal) && ['prompts', 'external'].includes(actualStage(project))) {
+        extras.push(ghost('data-action="export-prompts"', '导出提示词 .md'));
+      }
     }
   }
 
@@ -1179,14 +1424,20 @@ function actionPlan(project) {
     extras.push(ghost('data-action="rename"', '改标题'));
     extras.push(ghost('data-action="delete"', '删除项目', ' danger'));
   }
-  return { buttons, extras, reason };
+  return { buttons, extras, reason, prevStage };
 }
 
 function renderActionBar(project) {
   const plan = actionPlan(project);
   $('detail-actions-primary').innerHTML = plan.buttons.join('');
   $('detail-actions-extra').innerHTML = plan.extras.join('');
+  $('detail-more').classList.toggle('hidden', !plan.extras.length);
   $('detail-action-reason').textContent = plan.reason || '';
+  const prev = $('detail-prev');
+  prev.classList.toggle('hidden', !plan.prevStage);
+  if (plan.prevStage) prev.dataset.stage = plan.prevStage;
+  else delete prev.dataset.stage;
+  prev.disabled = state.busy.size > 0;
 }
 
 function syncDetailChrome(project) {
@@ -1197,7 +1448,8 @@ function syncDetailChrome(project) {
   // visible made the sticky bar a wall of buttons on mobile.
   $('detail-save').classList.toggle('hidden', !(canEdit && state.dirty));
   $('detail-add-shot').classList.toggle('hidden', !(canEdit && stage === 'storyboard'));
-  $('detail-generate-prompts').classList.toggle('hidden', !(canEdit && stage === 'prompts'));
+  const blankPrompts = stage === 'prompts' && project.shots.some((shot) => !String(shot.promptFinal ?? '').trim());
+  $('detail-generate-prompts').classList.toggle('hidden', !(canEdit && stage === 'prompts' && !blankPrompts));
   $('detail-copy-prompts').classList.toggle('hidden', !(hasPrompts && (stage === 'prompts' || stage === 'external')));
   $('detail-duration').textContent = durationLine(project);
   $('detail-duration').classList.toggle(
@@ -1208,6 +1460,15 @@ function syncDetailChrome(project) {
   $('detail-save').disabled = state.busy.has('save');
   $('detail-add-shot').disabled = state.busy.size > 0;
   $('detail-generate-prompts').disabled = state.busy.size > 0;
+  $('detail-prev').disabled = state.busy.size > 0;
+  const modeNotice = $('detail-step-context');
+  if (modeNotice) {
+    const projectTip = project.mode === 'auto' && project.status === 'draft'
+      ? '拆完镜头脚本会先停一下。确认没问题，再点「开始自动生成」。'
+      : '';
+    modeNotice.textContent = projectTip;
+    modeNotice.classList.toggle('hidden', !projectTip);
+  }
 }
 
 function finalBlock(project) {
@@ -1237,110 +1498,135 @@ function planViews(subject) {
   return [];
 }
 
-function assetPlanBlock(project, { readOnly = false } = {}) {
-  const plan = project.assetPlan;
-  if (!plan?.subjects?.length) {
-    return '<p class="muted tiny">还没有资产清单。重新拆镜后会自动生成。</p>';
-  }
-  const missing = plan.missing ?? [];
-  const unapproved = plan.unapproved ?? [];
-  const warning = [
-    missing.length
-      ? `<p class="plan-warning">还有 ${missing.length} 个资产没有图片：${missing
-        .slice(0, 6).map((subject) => `${KIND_LABEL[subject.kind] ?? '资产'}「${subject.name}」`).join('、')}
-        ${missing.length > 6 ? '…' : ''}。补图后本镜提示词才能引用它们。</p>`
-      : '',
-    unapproved.length
-      ? `<p class="plan-warning">还有 ${unapproved.length} 个角色没有采用定妆图：${unapproved
-        .slice(0, 6).map((subject) => `「${subject.name}」`).join('、')}
-        ${unapproved.length > 6 ? '…' : ''}。每个用到的角色采用一张，镜头只引用这一张。</p>`
-      : ''
-  ].join('');
+/** One plan subject: big previews, "用这张" and upload/regenerate in a menu. */
+function subjectCard(subject, { readOnly, canGen, gateBlocked, approval = true }) {
+  const kind = subject.kind ?? 'character';
+  const approvalRequired = approval && Boolean(subject.approvalRequired);
+  const approvedId = subject.approvedImageId ?? '';
+  const views = planViews(subject);
+  const viewText = views.length
+    ? ` · ${views.map((view) => VIEW_LABEL[view] ?? view).join(' / ')}`
+    : '';
+  const requirement = kind === 'character'
+    ? (subject.sheet ? '六视图角色板（一张图，2×3）' : '角色参考图')
+    : kind === 'scene' ? '场景图（可按视角分张上传）' : '道具图';
+  const task = imageTaskFor(subject.key);
+  const taskRunning = Boolean(task) && ['queued', 'running'].includes(task.status);
+  const taskFailed = task?.status === 'failed';
 
-  const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
-
-  const rows = plan.subjects.map((subject) => {
-    const kind = subject.kind ?? 'character';
-    const task = imageTaskFor(subject.key);
-    const taskRunning = Boolean(task) && ['queued', 'running'].includes(task.status);
-    const views = planViews(subject);
-    const viewText = views.length
-      ? ` · ${views.map((view) => VIEW_LABEL[view] ?? view).join(' / ')}`
-      : '';
-    const requirement = kind === 'character'
-      ? (subject.sheet ? '六视图角色板（一张图，2×3）' : '角色参考图')
-      : kind === 'scene' ? '场景图（可按视角分张上传）' : '道具图';
-    const approvalRequired = Boolean(subject.approvalRequired);
-    const approvedId = subject.approvedImageId ?? '';
-    const thumbs = subject.images.map((image) => {
-      const approved = approvalRequired && approvedId === image.id;
-      const adopt = approvalRequired && !readOnly
-        ? `<button class="thumb-approve${approved ? ' is-approved' : ''}" type="button" data-approve-image="${escapeHtml(subject.key)}" data-image-id="${escapeHtml(image.id)}"${approved ? ' disabled' : ''}>${approved ? '✓ 已采用' : '采用'}</button>`
-        : approved
-          ? '<span class="thumb-approve is-approved">✓ 已采用</span>'
-          : '';
-      return `
-      <span class="plan-thumb-item${approved ? ' approved' : ''}">
-        <span class="thumb" title="${escapeHtml((image.view ? (VIEW_LABEL[image.view] ?? image.view) : '') || image.originalName || '')}">
-          <img src="${escapeHtml(image.url)}" alt="${escapeHtml(subject.name)}" loading="lazy">
-          ${approved ? '<span class="thumb-badge">已采用</span>' : ''}
-        </span>
-        ${image.view ? `<span class="plan-view">${escapeHtml(VIEW_LABEL[image.view] ?? image.view)}</span>` : ''}
-        ${adopt}
-      </span>
-    `;
-    }).join('');
-    const upload = readOnly ? '' : `
-      <label class="upload-btn small">＋ 图片
-        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-asset-upload="${escapeHtml(subject.key)}">
-      </label>
-    `;
-    const pick = !readOnly && state.config?.r2
-      ? `<button class="ghost small" type="button" data-asset-pick="${escapeHtml(subject.key)}">从我的资产选择</button>`
-      : '';
-    const viewPicker = !readOnly && kind === 'scene' && views.length
-      ? `<select class="char-kind" data-asset-view="${escapeHtml(subject.key)}" aria-label="这张图的视角">
-          <option value="">不标注视角</option>
-          ${views.map((view) => `<option value="${escapeHtml(view)}">${escapeHtml(VIEW_LABEL[view] ?? view)}</option>`).join('')}
-        </select>`
-      : '';
-    const libraryState = subject.inLibrary
-      ? '<span class="muted tiny">已在资产库</span>'
-      : '<span class="muted tiny">上传 / 选择后自动加入资产库</span>';
-    const gen = canGen
-      ? `<button class="ghost small" type="button" data-action="gen-asset" data-key="${escapeHtml(subject.key)}"${taskRunning ? ' disabled' : ''}>${subject.hasImage ? 'AI 重生' : 'AI 生图'}</button>`
-      : '';
-    const genState = taskRunning
-      ? `<span class="muted tiny">${IMAGE_STATUS[task.status] ?? task.status}</span>`
-      : task?.status === 'failed'
-        ? `<span class="prompt-stale" title="${escapeHtml(task.error ?? '')}">生图失败</span>`
-        : '';
-    const prompt = subject.imagePrompt
-      ? `<details class="plan-prompt">
-          <summary>绘图提示词</summary>
-          <pre>${escapeHtml(subject.imagePrompt)}</pre>
-          <button class="ghost small" type="button" data-copy-image-prompt="${escapeHtml(subject.key)}">复制提示词</button>
-        </details>`
+  const images = subject.images.map((image) => {
+    const approved = approvalRequired && approvedId === image.id;
+    const adopt = approvalRequired
+      ? readOnly
+        ? (approved ? '<span class="adopt-btn is-approved">✓ 已用这张</span>' : '')
+        : `<button class="btn ${approved ? 'ghost' : 'primary'} sm adopt-btn${approved ? ' is-approved' : ''}" type="button" data-approve-image="${escapeHtml(subject.key)}" data-image-id="${escapeHtml(image.id)}"${approved ? ' disabled' : ''}>${approved ? '✓ 已用这张' : '用这张'}</button>`
       : '';
     return `
-      <div class="plan-row${subject.missing ? ' missing' : ''}" data-plan-key="${escapeHtml(subject.key)}">
-        <div class="plan-main">
-          <span class="kind-badge ${escapeHtml(kind)}">${escapeHtml(KIND_LABEL[kind] ?? kind)}</span>
-          <span class="plan-name">${escapeHtml(subject.name)}</span>
-          <span class="plan-meta">${escapeHtml(requirement)}${escapeHtml(viewText)}</span>
-          ${subject.usedInShots.length ? `<span class="plan-shots">用于第 ${subject.usedInShots.join('、')} 镜</span>` : '<span class="plan-shots">未使用</span>'}
-          ${subject.missing ? '<span class="prompt-stale">缺图</span>' : ''}
-          ${approvalRequired && subject.used && subject.hasImage && !subject.approved
-            ? '<span class="prompt-stale">待采用</span>'
-            : ''}
-          ${subject.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${subject.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
-        </div>
-        <div class="plan-thumbs">${thumbs || '<span class="muted tiny">还没有图片</span>'}</div>
-        <div class="plan-actions">${upload}${viewPicker}${pick}${gen}${genState}${libraryState}</div>
-        ${prompt}
-      </div>
+      <figure class="asset-shot${approved ? ' is-approved' : ''}">
+        <button class="asset-shot-img" type="button" data-preview-src="${escapeHtml(image.url)}" data-preview-name="${escapeHtml(subject.name)}" title="点开放大">
+          <img src="${escapeHtml(image.url)}" alt="${escapeHtml(subject.name)}" loading="lazy">
+          ${approved ? '<span class="asset-badge">已用这张</span>' : ''}
+        </button>
+        ${image.view ? `<figcaption class="plan-view">${escapeHtml(VIEW_LABEL[image.view] ?? image.view)}</figcaption>` : ''}
+        ${adopt}
+      </figure>
     `;
   }).join('');
+
+  const upload = readOnly ? '' : `
+    <label class="upload-btn small">＋ 上传图片
+      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-asset-upload="${escapeHtml(subject.key)}">
+    </label>
+  `;
+  const pick = !readOnly && state.config?.r2
+    ? `<button class="btn ghost sm" type="button" data-asset-pick="${escapeHtml(subject.key)}">从素材库选择</button>`
+    : '';
+  const viewPicker = !readOnly && kind === 'scene' && views.length
+    ? `<select class="char-kind" data-asset-view="${escapeHtml(subject.key)}" aria-label="这张图的视角">
+        <option value="">不标注视角</option>
+        ${views.map((view) => `<option value="${escapeHtml(view)}">${escapeHtml(VIEW_LABEL[view] ?? view)}</option>`).join('')}
+      </select>`
+    : '';
+  const genLabel = taskFailed ? '重试生成' : (subject.hasImage ? '再生成一张' : 'AI 生成图片');
+  const gen = canGen
+    ? `<button class="btn ghost sm" type="button" data-action="gen-asset" data-key="${escapeHtml(subject.key)}"${taskRunning || gateBlocked ? ' disabled' : ''}${gateBlocked ? ' title="先把角色定妆照确认完，再生成场景和道具"' : ''}>${genLabel}</button>`
+    : '';
+  const tools = upload || pick || gen || viewPicker
+    ? `<details class="asset-more">
+        <summary class="btn ghost sm">${kind === 'character' ? '换一张' : '添加 / 更换'}</summary>
+        <div class="asset-more-body">${upload}${viewPicker}${pick}${gen}</div>
+      </details>`
+    : '';
+  const taskState = taskRunning
+    ? `<p class="plan-task"><span class="spinner" aria-hidden="true"></span>${IMAGE_STATUS[task.status] ?? task.status}…</p>`
+    : taskFailed
+      ? `<p class="plan-task error">生成失败：${escapeHtml(plainError(task.error ?? '未知原因'))}</p>`
+      : gateBlocked
+        ? '<p class="plan-task muted">先把上面的角色定妆照确认完，再生成场景和道具。</p>'
+        : '';
+  const prompt = subject.imagePrompt
+    ? `<details class="plan-prompt">
+        <summary>绘图提示词</summary>
+        <pre>${escapeHtml(subject.imagePrompt)}</pre>
+        <button class="btn ghost sm" type="button" data-copy-image-prompt="${escapeHtml(subject.key)}">复制提示词</button>
+      </details>`
+    : '';
+  const pending = approvalRequired && subject.used && subject.hasImage && !subject.approved;
+
+  return `
+    <article class="asset-card${subject.missing ? ' missing' : ''}${pending ? ' pending' : ''}" data-plan-key="${escapeHtml(subject.key)}">
+      <div class="asset-card-head">
+        <span class="kind-badge ${escapeHtml(kind)}">${escapeHtml(KIND_LABEL[kind] ?? kind)}</span>
+        <b class="asset-name">${escapeHtml(subject.name)}</b>
+        ${subject.missing ? '<span class="prompt-stale">缺图</span>' : ''}
+        ${pending ? '<span class="prompt-stale">待确认</span>' : ''}
+        ${subject.approved && approvalRequired ? '<span class="status-chip ok">已确认</span>' : ''}
+        ${subject.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${subject.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
+      </div>
+      <p class="asset-meta">${escapeHtml(requirement)}${escapeHtml(viewText)}${subject.usedInShots.length ? ` · 用于第 ${subject.usedInShots.join('、')} 镜` : ' · 未使用'}</p>
+      <div class="asset-shots">${images || '<span class="muted tiny">还没有图片</span>'}</div>
+      ${taskState}
+      <div class="asset-card-foot">
+        ${tools}
+        ${subject.inLibrary ? '<span class="muted tiny">已在素材库</span>' : '<span class="muted tiny">上传后自动加入素材库</span>'}
+      </div>
+      ${prompt}
+    </article>
+  `;
+}
+
+function assetGroup(title, note, subjects, options) {
+  if (!subjects.length) return '';
+  return `
+    <section class="asset-group">
+      <div class="asset-group-head">
+        <h3>${escapeHtml(title)}</h3>
+        ${note ? `<p class="muted tiny">${escapeHtml(note)}</p>` : ''}
+      </div>
+      <div class="asset-cards">${subjects.map((subject) => subjectCard(subject, options)).join('')}</div>
+    </section>
+  `;
+}
+
+function assetPlanBlock(project, { readOnly = false, approval = true } = {}) {
+  const plan = project.assetPlan;
+  if (!plan?.subjects?.length) {
+    return '<p class="muted tiny">还没有角色和场景清单。重新拆解故事后会生成。</p>';
+  }
+  const groups = groupSubjects(plan.subjects);
+  const characterGroup = groups.find((group) => group.kind === 'character');
+  const otherGroups = groups.filter((group) => group.kind !== 'character');
+  const characters = characterGroup?.items ?? [];
+  const others = otherGroups.flatMap((group) => group.items);
+  const approved = characters.filter((subject) => (
+    approval && subject.approvalRequired ? subject.approved : subject.hasImage
+  )).length;
+  const imaged = others.filter((subject) => subject.hasImage).length;
+  const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
+  // Auto mode adopts the latest still itself, so the manual ordering gate
+  // (confirm every character before scenes) does not apply to its preflight.
+  const gateActive = approval && pendingCharactersOf(project).length > 0;
+  const unapproved = approval ? (plan.unapproved ?? []) : [];
 
   const activeTask = state.imageTasks.find((task) => task.projectId === project.id && task.status === 'running')
     ?? state.imageTasks.find((task) => task.projectId === project.id && task.status === 'queued');
@@ -1348,17 +1634,32 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
     task.projectId === project.id && ['queued', 'running'].includes(task.status)
   )).length;
   const taskStrip = activeTask
-    ? `<p class="plan-tasks"><span class="spinner" aria-hidden="true"></span>生图队列 ${pending} 张，正在处理「${escapeHtml(activeTask.name)}」。完成后自动进资产库并刷新。</p>`
+    ? `<p class="plan-tasks"><span class="spinner" aria-hidden="true"></span>生图队列 ${pending} 张，正在处理「${escapeHtml(activeTask.name)}」。完成后会自动刷新。</p>`
     : '';
 
   return `
-    <div class="plan-head">
-      <b>资产清单</b>
-      <span class="muted tiny">${plan.summary.withImage}/${plan.summary.total} 项有图${plan.summary.missing ? ` · 缺 ${plan.summary.missing}` : ''}${unapproved.length ? ` · 待采用 ${unapproved.length}` : ''}</span>
-    </div>
     ${taskStrip}
-    ${warning}
-    ${rows}
+    ${assetGroup(
+      approval
+        ? `A. 角色定妆照（${approved}/${characters.length} 已确认）`
+        : `A. 角色定妆照（${approved}/${characters.length} 有图）`,
+      approval
+        ? '先确认每个角色的长相：点「用这张」。每镜只会引用选中的那一张。'
+        : '自动生成会用每个角色最新的图；没图的角色会在开始后自动补图。',
+      characters,
+      { readOnly, canGen, gateBlocked: false, approval }
+    )}
+    ${otherGroups.length
+      ? assetGroup(
+        `B. 场景与道具（${imaged}/${others.length} 有图）`,
+        gateActive
+          ? '先把上面的角色定妆照确认完，再来生成场景和道具。'
+          : '场景和道具不需要确认，有图就能用。',
+        others,
+        { readOnly, canGen, gateBlocked: gateActive, approval }
+      )
+      : ''}
+    ${unapproved.length && !isViewing(project) ? `<p class="plan-warning">还有 ${unapproved.length} 个角色没有选定妆照：${unapproved.slice(0, 6).map((subject) => `「${subject.name}」`).join('、')}。点图片下的「用这张」。</p>` : ''}
   `;
 }
 
@@ -1367,23 +1668,17 @@ function assetPlanBlock(project, { readOnly = false } = {}) {
 function promptBlock(project, shot, locked = false) {
   const canEdit = editable(project) && !locked;
   const ro = canEdit ? '' : ' disabled';
-  const source = shot.promptSource === 'edited'
-    ? '已手改'
-    : shot.promptSource === 'director'
-      ? '导演稿'
-      : shot.promptSource === 'auto'
-        ? '自动生成'
-        : '还没生成';
-  const stale = shot.promptStale ? '<span class="prompt-stale">分镜改过，提示词可能过期</span>' : '';
+  const source = plainPromptSource(shot.promptSource);
+  const stale = shot.promptStale ? '<span class="prompt-stale">镜头脚本改过，提示词可能过期</span>' : '';
   return `
     <div class="prompt-final">
       <div class="prompt-final-head">
-        <span class="muted tiny">最终提示词 · ${source}${locked ? ' · 已回传视频，删除视频后可改' : ''}</span>
+        <span class="muted tiny">画面提示词 · ${source}${locked ? ' · 已上传视频，删除视频后可改' : ''}</span>
         ${stale}
-        <button class="ghost small" type="button" data-shot-prompt${canEdit ? '' : ' disabled'}>重新生成</button>
-        <button class="ghost small" type="button" data-copy-shot>复制</button>
+        <button class="btn ghost sm" type="button" data-shot-prompt${canEdit ? '' : ' disabled'}>重新生成这一镜</button>
+        <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
       </div>
-      <textarea rows="8" spellcheck="false" data-field="promptFinal"${ro} placeholder="点「重新生成」或上面的「生成全部提示词」">${escapeHtml(shot.promptFinal ?? '')}</textarea>
+      <textarea rows="8" spellcheck="false" data-field="promptFinal"${ro} placeholder="点「重新生成这一镜」或上面的「生成全部提示词」">${escapeHtml(shot.promptFinal ?? '')}</textarea>
       ${shot.referenceWarnings?.length ? `<p class="muted tiny">${escapeHtml(shot.referenceWarnings.join('；'))}</p>` : ''}
     </div>
   `;
@@ -1419,7 +1714,7 @@ async function loadShotIntoWorkbench(shot) {
   try {
     const data = await api(`/api/drama/projects/${state.current.id}/shots/${shot.id}/prefill`);
     window.dispatchEvent(new CustomEvent('h3:prefill', { detail: data }));
-    flash(`已载入第 ${shot.index} 镜到单镜工作台：${data.images?.length ?? 0} 图 / ${data.audios?.length ?? 0} 音频，确认后手动点开始生成`);
+    flash(`已载入第 ${shot.index} 镜到单镜生成页：${data.images?.length ?? 0} 图 / ${data.audios?.length ?? 0} 音频，确认后点开始生成`);
   } catch (err) {
     showDetailError(err.message);
   }
@@ -1439,7 +1734,9 @@ function allPromptsText(project) {
 // ------------------------------------------------------------------ shot card
 
 function shotExcerpt(shot) {
-  const text = String(shot.promptFinal || shot.prompt || shot.dialogue || '')
+  // The card summary stays in the operator's language; the full production
+  // prompt (which may be the English H3 template) is inside the expanded body.
+  const text = String(shot.prompt || shot.promptFinal || shot.dialogue || '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return '（空镜头）';
@@ -1468,12 +1765,12 @@ function shotSubjectChecks(project, shot, ro) {
     // disabled instead of saving a binding that silently disappears.
     const unbound = !subject.libraryId;
     return `
-      <label class="check${unbound ? ' muted' : ''}"${unbound ? ' title="先在资产清单里补图，才能绑定到这一镜"' : ''}>
+      <label class="check${unbound ? ' muted' : ''}"${unbound ? ' title="先在角色与场景图里补图，才能绑定到这一镜"' : ''}>
         <input type="checkbox" data-shot-subject="${escapeHtml(key)}" data-subject-id="${escapeHtml(subject.libraryId ?? '')}" ${checked ? 'checked' : ''}${ro}${unbound ? ' disabled' : ''}>
         ${escapeHtml(subject.name)}${unbound ? '（待补图）' : ''}
       </label>
     `;
-  }).join('') || '<span class="muted tiny">还没有可绑定的资产</span>';
+  }).join('') || '<span class="muted tiny">还没有可绑定的角色或场景</span>';
 }
 
 /** Characters bound to this shot: the only legal speakers for its lines. */
@@ -1512,7 +1809,7 @@ function shotDialogueEditor(project, shot, ro) {
         <input type="text" maxlength="40" value="${escapeHtml(line.delivery ?? '')}" placeholder="表演提示（可选）" data-dialogue-delivery="${index}"${ro}>
         <button class="btn ghost sm danger" type="button" data-dialogue-remove="${index}"${ro || lines.length <= 1 ? ' disabled' : ''} title="删除这句">×</button>
       </div>
-      ${speakerId && !known ? '<p class="dialogue-warning">说话人不在本镜：保存时这句会被丢弃，先在本镜资产里勾上该角色或改说话人。</p>' : ''}
+      ${speakerId && !known ? '<p class="dialogue-warning">说话人不在本镜：保存时这句会被丢弃。先在本镜勾上该角色，或改说话人。</p>' : ''}
     `;
   }).join('');
   const add = lines.length < 4
@@ -1535,8 +1832,8 @@ function shotVideoDropzone(project, shot, readOnly) {
   const busy = state.videoBusy === shot.id;
   const error = state.videoErrors.get(shot.id);
   const info = result
-    ? `已回传 ${formatDuration(result.duration)} · ${result.width}×${result.height} · ${result.hasAudio ? '有音轨' : '无音轨'}${result.originalName ? ` · ${escapeHtml(result.originalName)}` : ''}`
-    : 'mp4，必须带音轨；时长接近分镜，画幅与项目一致';
+    ? `已上传 ${formatDuration(result.duration)} · ${result.width}×${result.height} · ${result.hasAudio ? '有音轨' : '无音轨'}${result.originalName ? ` · ${escapeHtml(result.originalName)}` : ''}`
+    : 'mp4，必须带音轨；时长接近镜头脚本，画幅与项目一致';
   const controls = readOnly ? '' : `
     <div class="row wrap">
       <label class="upload-btn">${result ? '换这段视频' : '＋ 选择视频'}
@@ -1551,10 +1848,10 @@ function shotVideoDropzone(project, shot, readOnly) {
   return `
     <div class="dropzone${result ? ' has-file' : ''}${busy ? ' is-busy' : ''}" data-drop-shot="${escapeHtml(shot.id)}">
       <div class="dropzone-main">
-        <b>${busy ? '上传并校验中…' : result ? '已回传' : '拖入或选择这一镜的 mp4'}</b>
-        <span class="muted tiny">${busy ? '校验音轨、时长与画幅' : info}</span>
+        <b>${busy ? '上传并校验中…' : result ? '已上传' : '拖入或选择这一镜的 mp4'}</b>
+        <span class="muted tiny">${busy ? '正在检查音轨、时长与画幅' : info}</span>
         ${controls}
-        ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
+        ${error ? `<p class="error">${escapeHtml(plainError(error))}</p>` : ''}
       </div>
       ${preview}
     </div>
@@ -1614,7 +1911,7 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
         <label class="field"><span>环境声</span><input type="text" maxlength="1000" value="${escapeHtml(shot.sound)}" data-field="sound"${ro}></label>
         <label class="field"><span>种子</span><input type="number" min="0" step="1" value="${shot.seed}" data-field="seed"${ro}></label>
       </div>
-      <div class="shot-chars"><span class="muted tiny">本镜资产</span>${shotSubjectChecks(project, shot, ro)}</div>
+      <div class="shot-chars"><span class="muted tiny">本镜出现</span>${shotSubjectChecks(project, shot, ro)}</div>
       ${shotDialogueEditor(project, shot, ro)}
     `;
   }
@@ -1625,9 +1922,9 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
     return `
       <div class="prompt-final">
         <div class="prompt-final-head">
-          <span class="muted tiny">最终提示词${shot.promptStale ? ' · 分镜改过，可能过期' : ''}</span>
+          <span class="muted tiny">画面提示词${shot.promptStale ? ' · 镜头脚本改过，可能过期' : ''}</span>
           <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
-          <button class="btn ghost sm" type="button" data-load-single title="把提示词、参数、参考图和角色音频载入单镜工作台，不会自动开始生成">载入单镜工作台</button>
+          <button class="btn ghost sm" type="button" data-load-single title="把提示词、参数、参考图和角色音频载入单镜生成页，不会自动开始生成">载入单镜生成页</button>
         </div>
         <textarea rows="6" readonly>${escapeHtml(shot.promptFinal ?? '')}</textarea>
       </div>
@@ -1652,15 +1949,17 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
   const stageEditable = editable(project) && !readOnly;
   const locked = shot.status === 'done';
   const ro = stageEditable && !locked ? '' : ' disabled';
-  const expanded = stage === 'videos' ? true : state.expandedShots.has(shot.id);
-  const showExpand = stage !== 'videos';
+  const expanded = state.expandedShots.has(shot.id);
 
   const externalCheck = stage === 'external'
     ? `<label class="check"><input type="checkbox" data-external-check="${escapeHtml(shot.id)}" ${state.externalChecked.has(shot.id) ? 'checked' : ''}>已生成</label>`
     : '';
+  const uploadedLabel = stage === 'videos'
+    ? (shot.status === 'done' ? '<span class="status-chip ok">已上传</span>' : '<span class="status-chip warn">待上传</span>')
+    : '';
   const badges = [
     stage === 'prompts' && shot.promptStale ? '<span class="prompt-stale">可能过期</span>' : '',
-    shot.error ? '<span class="prompt-stale">有错误</span>' : '',
+    shot.error ? '<span class="prompt-stale">生成失败</span>' : '',
     stage === 'videos' && shot.result
       ? `<span class="muted tiny">${formatDuration(shot.result.duration)} · ${shot.result.width}×${shot.result.height}</span>`
       : '',
@@ -1668,8 +1967,8 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
   ].join('');
   const tools = stage === 'storyboard' && stageEditable && !locked
     ? `<span class="shot-tools">
-        <button class="btn ghost sm" type="button" data-shot-move="up" ${shot.index === 1 ? 'disabled' : ''}>↑</button>
-        <button class="btn ghost sm" type="button" data-shot-move="down" ${shot.index === project.shots.length ? 'disabled' : ''}>↓</button>
+        <button class="btn ghost sm" type="button" data-shot-move="up" ${shot.index === 1 ? 'disabled' : ''} title="上一个">↑</button>
+        <button class="btn ghost sm" type="button" data-shot-move="down" ${shot.index === project.shots.length ? 'disabled' : ''} title="下一个">↓</button>
         <button class="btn ghost sm danger" type="button" data-shot-delete>删除</button>
       </span>`
     : '';
@@ -1679,20 +1978,19 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
     : '';
 
   return `
-    <div class="shot-card" data-shot-id="${escapeHtml(shot.id)}">
+    <div class="shot-card${expanded ? ' is-open' : ''}" data-shot-id="${escapeHtml(shot.id)}">
       <div class="shot-summary">
         <div class="shot-summary-main">
-          <span class="shot-index">#${shot.index}</span>
-          <span class="pill ${escapeHtml(shot.status)}">${escapeHtml(statusLabel(shot.status))}</span>
+          <span class="shot-index">第 ${shot.index} 镜</span>
+          <span class="pill ${escapeHtml(shot.status)}">${escapeHtml(plainShotState(shot.status))}</span>
+          ${uploadedLabel}
           <span class="shot-excerpt">${escapeHtml(shotExcerpt(shot))}</span>
           <span class="muted tiny">${shot.duration} 秒${[shot.framing, shot.angle, shot.movement].filter(Boolean).map((item) => ` · ${escapeHtml(item)}`).join('')}</span>
           ${badges}
           ${externalCheck}
         </div>
         ${tools}
-        ${showExpand
-          ? `<button class="btn ghost sm shot-expand" type="button" data-action="toggle-shot" aria-expanded="${expanded}">${expanded ? '收起' : '展开'}</button>`
-          : ''}
+        <button class="btn ghost sm shot-expand" type="button" data-action="toggle-shot" aria-expanded="${expanded}">${expanded ? '收起' : '展开'}</button>
       </div>
       ${body}
     </div>
@@ -1775,6 +2073,16 @@ async function saveProject({ silent = false } = {}) {
 
 async function generatePrompts(shotId = null) {
   if (!state.current) return;
+  const shots = state.current.shots;
+  const withPrompt = shots.filter((shot) => String(shot.promptFinal ?? '').trim());
+  const edited = withPrompt.filter((shot) => shot.promptSource === 'edited').length;
+  if (shotId) {
+    const shot = shots.find((item) => item.id === shotId);
+    if (shot?.promptFinal && !confirm(`第 ${shot.index} 镜已经有提示词，重新生成会覆盖它。继续？`)) return;
+  } else if (withPrompt.length) {
+    const detail = edited ? `，其中 ${edited} 镜是你改过的` : '';
+    if (!confirm(`会覆盖 ${withPrompt.length} 镜现有提示词${detail}。继续？`)) return;
+  }
   await withBusy('prompts', async () => {
     if (state.dirty && !(await saveProject({ silent: true }))) return;
     showDetailError('');
@@ -1805,8 +2113,8 @@ async function confirmStage(stage, force = false) {
       });
       applyProject(project);
       const message = stage === 'external'
-        ? '提示词已确认，逐条复制到外部生成即可'
-        : stage === 'videos' ? '可以逐镜回传视频了' : '';
+        ? '提示词已确认，逐镜复制到 AI 视频工具生成即可'
+        : stage === 'videos' ? '可以逐镜上传视频了' : '';
       if (message) toast(message);
       await reloadProjectsOnly();
     } catch (err) {
@@ -1867,14 +2175,14 @@ async function assembleProject() {
 
 async function reanalyzeProject() {
   if (!state.current || !canReanalyze(state.current)) return;
-  if (!confirm('重新拆镜会覆盖当前所有镜头（包括已完成的镜头），确认继续？')) return;
+  if (!confirm('重新拆解故事会覆盖当前所有镜头（包括已完成的镜头），确认继续？')) return;
   await withBusy('stage', async () => {
     showDetailError('');
     try {
       const project = await api(`/api/drama/projects/${state.current.id}/reanalyze`, { method: 'POST' });
       applyProject(project);
       await reloadProjectsOnly();
-      toast('已重新拆镜');
+      toast('已重新拆解故事');
     } catch (err) {
       showDetailError(err.message);
     }
@@ -1886,7 +2194,7 @@ function exportPrompts(project) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${String(project.title || '分镜提示词').replace(/[\\/:*?"<>|]/g, '_')}.md`;
+  link.download = `${String(project.title || '镜头提示词').replace(/[\\/:*?"<>|]/g, '_')}.md`;
   document.body.append(link);
   link.click();
   link.remove();
@@ -1896,6 +2204,8 @@ function exportPrompts(project) {
 
 async function uploadShotVideo(shotId, file) {
   if (!state.current || !file || !editable(state.current)) return;
+  const currentShot = state.current.shots.find((shot) => shot.id === shotId);
+  if (currentShot?.result && !confirm('这一镜已经上传过视频，重新上传会覆盖它。继续？')) return;
   if (!/\.mp4$/i.test(file.name)) return showDetailError('只支持 mp4 视频');
   const maxMb = state.config?.maxUploadMb ?? 100;
   if (file.size > maxMb * 1024 * 1024) {
@@ -1921,10 +2231,10 @@ async function uploadShotVideo(shotId, file) {
       applyProject(project);
       await reloadProjectsOnly();
       const index = project.shots.find((shot) => shot.id === shotId)?.index ?? '';
-      toast(`第 ${index} 镜视频已回传并校验通过`);
+      toast(`第 ${index} 镜视频已上传并通过检查`);
     } catch (err) {
       state.videoErrors.set(shotId, err.message);
-      toast(err.message, { type: 'error' });
+      toast(plainError(err.message), { type: 'error' });
     } finally {
       state.videoBusy = null;
       if (state.current) {
@@ -1938,7 +2248,7 @@ async function uploadShotVideo(shotId, file) {
 
 async function removeShotVideo(shotId) {
   if (!state.current || !editable(state.current)) return;
-  if (!confirm('删除这段回传视频？镜头会回到未回传状态，可以重新上传。')) return;
+  if (!confirm('删除这段视频？镜头会回到待上传状态，可以重新上传。')) return;
   await withBusy('upload', async () => {
     try {
       const project = await api(`/api/drama/projects/${state.current.id}/shots/${shotId}/video`, {
@@ -1956,13 +2266,13 @@ async function removeShotVideo(shotId) {
 
 async function reopenProject() {
   if (!state.current || state.current.mode !== 'manual') return;
-  if (!confirm('重新编辑视频？当前成片会被删除，已回传的镜头保留。')) return;
+  if (!confirm('重新剪辑视频？当前成片会被删除，已上传的镜头会保留。')) return;
   await withBusy('reopen', async () => {
     try {
       const project = await api(`/api/drama/projects/${state.current.id}/reopen`, { method: 'POST' });
       applyProject(project);
       await reloadProjectsOnly();
-      toast('已回到回传视频阶段');
+      toast('已回到上传视频这一步');
     } catch (err) {
       showDetailError(err.message);
     }
@@ -1998,6 +2308,17 @@ async function deleteProject() {
   }
 }
 
+function openCreateDialog() {
+  showError('');
+  openModal('drama-create-dialog');
+  syncCreateMode();
+  setTimeout(() => $('drama-story').focus(), 0);
+}
+
+export function closeDramaCreateDialog() {
+  closeModal('drama-create-dialog');
+}
+
 async function createProject() {
   showError('');
   const story = $('drama-story').value.trim();
@@ -2005,18 +2326,22 @@ async function createProject() {
   const maxStory = state.config?.drama?.maxStoryChars ?? 12_000;
   if (story.length > maxStory) return showError(`故事超过 ${maxStory} 字`);
   if (!state.config?.drama?.llm) return showError('服务端没有配置 DEEPSEEK_API_KEY');
+  if (state.busy.has('create')) return;
 
   const button = $('drama-create');
   const hint = $('drama-create-hint');
+  const mode = selectedMode();
+  state.busy.add('create');
   button.disabled = true;
-  hint.textContent = '模型拆分镜并整理资产中…';
+  hint.textContent = 'AI 正在拆解故事、整理角色和场景…';
   try {
     const project = await api('/api/drama/projects', {
       method: 'POST',
       body: {
+        title: $('drama-title').value.trim(),
         story,
         characterIds: [...state.selected],
-        mode: $('drama-mode').value,
+        mode,
         targetSeconds: Number($('drama-target').value) || 0,
         stylePreset: $('drama-style').value,
         styleExtra: $('drama-style-extra').value.trim(),
@@ -2029,17 +2354,30 @@ async function createProject() {
     });
     await reloadProjectsOnly();
     state.dirty = false;
+    closeDramaCreateDialog();
+    $('drama-story').value = '';
+    $('drama-title').value = '';
+    state.selected.clear();
+    renderCharPicker();
     openWorkspace(project);
+    toast(mode === 'auto'
+      ? '镜头脚本已拆好。检查后点「开始自动生成」'
+      : '镜头脚本已拆好，逐步确认即可', { timeout: 5000 });
     if (project.warnings?.length) {
       toast(`已生成，注意：${project.warnings.slice(0, 3).join('；')}`);
     }
   } catch (err) {
     showError(err.message);
   } finally {
+    state.busy.delete('create');
     button.disabled = !state.config?.drama?.llm;
-    hint.textContent = state.config?.drama?.llm
-      ? 'DeepSeek 拆镜约 10 秒，自动列出资产清单'
-      : '先配置 DEEPSEEK_API_KEY';
+    syncCreateMode();
+    // The workspace was rendered while `create` was still marked busy, so the
+    // primary button came out disabled. Re-render once the flag is cleared.
+    if (state.current && state.screen === 'project') {
+      renderActionBar(state.current);
+      syncDetailChrome(state.current);
+    }
   }
 }
 
@@ -2096,9 +2434,11 @@ async function uploadPlanImage(key, files, view = '') {
     if (view) body.append('view', view);
     const res = await api(`/api/characters/${asset.id}/images`, { method: 'POST', body });
     await reloadCharacters();
-    await adoptNewImage(subject, res);
+    const adopted = await adoptNewImage(subject, res);
     await reloadDetail();
-    flash(`已添加 ${files.length} 张图到「${subject.name}」`);
+    flash(adopted
+      ? `已上传并自动选用这张作为「${subject.name}」的定妆照；点其他图的「用这张」可以更换`
+      : `已添加 ${files.length} 张图到「${subject.name}」`);
   } catch (err) {
     showDetailError(err.message);
   }
@@ -2115,7 +2455,7 @@ async function approvePlanImage(key, imageId) {
     });
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === key);
     applyProject(project);
-    flash(`已采用「${subject?.name ?? ''}」的这张定妆图`);
+    flash(`已选用这张作为「${subject?.name ?? ''}」的定妆照；其他镜头会引用这一张`);
   } catch (err) {
     showDetailError(err.message);
   }
@@ -2127,10 +2467,10 @@ async function approvePlanImage(key, imageId) {
  * failing the upload.
  */
 async function adoptNewImage(subject, res) {
-  if (subject?.kind !== 'character') return;
+  if (subject?.kind !== 'character' || !subject.approvalRequired) return '';
   const addedIds = Array.isArray(res?.addedIds) ? res.addedIds : [];
   const imageId = addedIds.at(-1);
-  if (!imageId || !state.current) return;
+  if (!imageId || !state.current) return '';
   try {
     const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
       method: 'PATCH',
@@ -2138,13 +2478,15 @@ async function adoptNewImage(subject, res) {
     });
     state.current = project;
     state.detailSig = detailSig(project);
+    return imageId;
   } catch (err) {
-    console.warn('[drama] 自动采用新图失败', err);
+    console.warn('[drama] 自动选用新图失败', err);
+    return '';
   }
 }
 
 function openAssetPicker(key) {
-  if (!state.config?.r2) return showDetailError('没有配置 R2 资产库');
+  if (!state.config?.r2) return showDetailError('没有配置素材库');
   const subject = findPlanSubject(key);
   if (!subject) return;
   state.pickOpen = true;
@@ -2196,7 +2538,7 @@ function renderAssetPicker() {
   if (!state.pickAssets.length) {
     grid.innerHTML = state.pickError
       ? ''
-      : '<p class="muted pick-empty">素材库里还没有图片，可以先去「资产管理」上传。</p>';
+      : '<p class="muted pick-empty">素材库里还没有图片，可以先去「角色与素材库」上传。</p>';
     return;
   }
   grid.innerHTML = state.pickAssets.map((item) => `
@@ -2226,9 +2568,11 @@ async function confirmAssetPick() {
     });
     closeAssetPicker();
     await reloadCharacters();
-    await adoptNewImage(subject, res);
+    const adopted = await adoptNewImage(subject, res);
     await reloadDetail();
-    flash(`已把所选图片加入「${subject.name}」`);
+    flash(adopted
+      ? `已选用这张作为「${subject.name}」的定妆照`
+      : `已把所选图片加入「${subject.name}」`);
   } catch (err) {
     state.pickError = err.message;
     renderAssetPicker();
@@ -2296,7 +2640,30 @@ function bind() {
     $('drama-mp-value').textContent = Number($('drama-megapixels').value).toFixed(2);
   });
 
+  $('drama-open-library').addEventListener('click', openLibrary);
+  $('characters-back').addEventListener('click', closeLibrary);
+  $('drama-open-create').addEventListener('click', openCreateDialog);
+  $('drama-create-cancel').addEventListener('click', closeDramaCreateDialog);
+  $('drama-create-close').addEventListener('click', closeDramaCreateDialog);
+  $('drama-create-dialog').addEventListener('click', (event) => {
+    if (event.target.id === 'drama-create-dialog') closeDramaCreateDialog();
+  });
+  for (const input of document.querySelectorAll('input[name="drama-mode"]')) {
+    input.addEventListener('change', syncCreateMode);
+  }
+
   $('drama-create').addEventListener('click', createProject);
+
+  $('detail-prev').addEventListener('click', () => {
+    const stage = $('detail-prev').dataset.stage;
+    if (stage) confirmStage(stage);
+  });
+
+  window.addEventListener('beforeunload', (event) => {
+    if (!state.dirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
 
   $('detail-style').addEventListener('change', () => saveStyle());
   $('detail-style-extra').addEventListener('change', () => saveStyle());
@@ -2306,9 +2673,8 @@ function bind() {
   $('drama-style').addEventListener('change', () => renderStyleHint());
 
   $('drama-projects').addEventListener('click', (event) => {
-    if (event.target.closest('[data-focus-story]')) {
-      $('drama-story').focus();
-      $('drama-story').scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (event.target.closest('[data-open-create]')) {
+      openCreateDialog();
       return;
     }
     const button = event.target.closest('[data-project]');
@@ -2323,12 +2689,15 @@ function bind() {
     const button = event.target.closest('[data-action]');
     if (!button || !state.current) return;
     const action = button.dataset.action;
+    if (button.closest('#detail-actions-extra')) $('detail-more').open = false;
 
     if (action === 'view-stage') {
-      const index = stageIndex(button.dataset.stage);
-      const actual = currentStageIndex(state.current);
-      if (index > actual) return;
-      state.viewStage = index === actual ? null : button.dataset.stage;
+      const index = DISPLAY_STEPS.findIndex((step) => step.key === button.dataset.step);
+      const actual = displayStepIndex(state.current.stage);
+      if (index < 0 || index > actual) return;
+      state.viewStage = index === actual
+        ? null
+        : stageForDisplayStep(button.dataset.step, state.current.stage);
       state.expandedShots.clear();
       state.panelSig = '';
       renderDetail({ force: true });
@@ -2353,16 +2722,30 @@ function bind() {
     }
     if (action === 'export-prompts') return exportPrompts(state.current);
     if (action === 'reanalyze') return reanalyzeProject();
+    if (action === 'add-shot') return addShot();
     if (action === 'gen-asset') return startAssetImages([button.dataset.key]);
     if (action === 'gen-assets-missing') return startAssetImages(null);
     if (action === 'gen-assets-characters') {
+      // Only characters without a still: characters that merely await 采用 must
+      // be accepted in the thumbnails, not silently regenerated.
       const keys = (state.current?.assetPlan?.missing ?? [])
         .filter((subject) => subject.kind === 'character')
         .map((subject) => subject.key);
       return startAssetImages(keys);
     }
-    if (action === 'stage') return confirmStage(button.dataset.stage, button.dataset.force === '1');
+    if (action === 'gen-assets-others') {
+      const keys = (state.current?.assetPlan?.missing ?? [])
+        .filter((subject) => subject.kind !== 'character')
+        .map((subject) => subject.key);
+      return startAssetImages(keys);
+    }
+    if (action === 'stage') {
+      const force = button.dataset.force === '1';
+      if (force && !confirm('会跳过没有完成的检查继续。缺图或没确认的角色可能生成失败，确定继续？')) return;
+      return confirmStage(button.dataset.stage, force);
+    }
     if (action === 'gen-prompts') return generatePrompts();
+    if (action === 'gen-prompts-all') return generatePrompts();
     if (action === 'start') return startProject();
     if (action === 'cancel') return cancelProject();
     if (action === 'assemble') return assembleProject();
@@ -2417,6 +2800,7 @@ function bind() {
     if (!box || !state.current) return;
     if (box.checked) state.externalChecked.add(box.dataset.externalCheck);
     else state.externalChecked.delete(box.dataset.externalCheck);
+    persistExternalChecked();
     state.panelSig = '';
     renderStage(state.current, { force: true });
     renderActionBar(state.current);
@@ -2516,6 +2900,17 @@ function bind() {
 
   $('detail-assets').addEventListener('click', (event) => {
     if (!state.current) return;
+    const preview = event.target.closest('[data-preview-src]');
+    if (preview) {
+      window.dispatchEvent(new CustomEvent('h3:preview', {
+        detail: {
+          url: preview.dataset.previewSrc,
+          name: preview.dataset.previewName || '参考图',
+          kind: 'image'
+        }
+      }));
+      return;
+    }
     const approve = event.target.closest('[data-approve-image]');
     if (approve) return approvePlanImage(approve.dataset.approveImage, approve.dataset.imageId);
     const pick = event.target.closest('[data-asset-pick]');

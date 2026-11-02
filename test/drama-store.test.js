@@ -132,6 +132,20 @@ test('创建项目生成镜头 id/seed 并计算进度和估算', async () => {
   await cleanup();
 });
 
+test('创建项目优先使用运营填写的标题，留空时回落到故事开头', async () => {
+  const { drama, cleanup } = await setup();
+  const named = await drama.create({
+    story: '故事',
+    title: '  牢房风云  ',
+    storyboard: storyboard([shot()])
+  });
+  assert.equal(named.title, '牢房风云');
+
+  const unnamed = await drama.create({ story: '故事', title: '   ', storyboard: storyboard([shot()]) });
+  assert.equal(unnamed.title, '测试短剧');
+  await cleanup();
+});
+
 test('编辑保留已完成镜头，不能删除已完成镜头', async () => {
   const { drama, cleanup } = await setup();
   const project = await drama.create({ story: '故事', storyboard: storyboard([shot(), shot()]) });
@@ -373,7 +387,7 @@ test('回传视频只允许手动项目的回传阶段', async () => {
   auto.stage = 'videos';
   await assert.rejects(
     () => drama.setShotVideo(auto, auto.shots[0], { probe: {}, size: 1 }),
-    (err) => err.status === 400 && /手动/.test(err.message)
+    (err) => err.status === 400 && /精细审核/.test(err.message)
   );
 
   const manual = await drama.create({
@@ -384,7 +398,7 @@ test('回传视频只允许手动项目的回传阶段', async () => {
   manual.stage = 'external';
   await assert.rejects(
     () => drama.setShotVideo(manual, manual.shots[0], { probe: {}, size: 1 }),
-    (err) => err.status === 409 && /回传/.test(err.message)
+    (err) => err.status === 409 && /上传视频/.test(err.message)
   );
   await cleanup();
 });
