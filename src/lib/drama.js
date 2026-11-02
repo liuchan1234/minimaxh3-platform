@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { ASPECT_FALLBACK, normalizeParams } from './workflow.js';
-import { normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
+import { DEFAULT_PACING, normalizePacing, normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
 import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
 import { directionSignature } from './prompt-director.js';
 import { resolveStyle } from './styles.js';
@@ -200,6 +200,8 @@ export class DramaManager {
       status: project.status,
       mode: project.mode === 'auto' ? 'auto' : 'manual',
       stage: this.stageOf(project),
+      pacing: project.pacing ?? DEFAULT_PACING,
+      estimatedSeconds: project.estimatedSeconds ?? null,
       error: project.error ?? null,
       progress: this.progress(project),
       totalDuration: this.totalDuration(project),
@@ -436,6 +438,8 @@ export class DramaManager {
       error: project.error ?? null,
       warnings: project.warnings ?? [],
       params: project.params,
+      pacing: project.pacing ?? DEFAULT_PACING,
+      estimatedSeconds: project.estimatedSeconds ?? null,
       targetSeconds: project.targetSeconds ?? null,
       characterIds: project.characterIds,
       characters: project.characters,
@@ -477,6 +481,7 @@ export class DramaManager {
     params = {},
     storyboard,
     mode = 'auto',
+    pacing = DEFAULT_PACING,
     targetSeconds = 0,
     stylePreset = '',
     styleExtra = ''
@@ -553,7 +558,11 @@ export class DramaManager {
       status: 'draft',
       mode: mode === 'auto' ? 'auto' : 'manual',
       stage: 'storyboard',
-      targetSeconds: Number(targetSeconds) > 0 ? Math.min(Number(targetSeconds), this.drama.maxProjectSeconds ?? 60) : null,
+      pacing: normalizePacing(storyboard?.pacing ?? pacing),
+      estimatedSeconds: Number(storyboard?.estimatedSeconds) > 0
+        ? Math.round(Number(storyboard.estimatedSeconds))
+        : null,
+      targetSeconds: Number(targetSeconds) > 0 ? Math.min(Number(targetSeconds), this.drama.maxProjectSeconds ?? 120) : null,
       jobId: null,
       runNumber: 0,
       params: normalizeProjectParams(params),
@@ -600,6 +609,7 @@ export class DramaManager {
       if (!title) throw bad(400, '标题不能为空');
       project.title = title;
     }
+    if (patch.pacing !== undefined) project.pacing = normalizePacing(patch.pacing);
     if (patch.synopsis !== undefined) project.synopsis = String(patch.synopsis).trim().slice(0, 1000);
     if (patch.stylePreset !== undefined || patch.styleExtra !== undefined) {
       const style = resolveStyle(
@@ -1017,8 +1027,8 @@ export class DramaManager {
     const shots = project.shots ?? [];
     if (!shots.length) return '还没有分镜';
     if (shots.length > (this.drama.maxShots ?? 10)) return `镜头超过 ${this.drama.maxShots ?? 10} 个`;
-    if (this.totalDuration(project) > (this.drama.maxProjectSeconds ?? 60)) {
-      return `总时长超过 ${this.drama.maxProjectSeconds ?? 60} 秒`;
+    if (this.totalDuration(project) > (this.drama.maxProjectSeconds ?? 120)) {
+      return `总时长超过 ${this.drama.maxProjectSeconds ?? 120} 秒`;
     }
 
     const maxShotSeconds = this.drama.maxShotSeconds ?? 12;

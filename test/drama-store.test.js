@@ -132,6 +132,58 @@ test('创建项目生成镜头 id/seed 并计算进度和估算', async () => {
   await cleanup();
 });
 
+test('创建项目保存节奏和 AI 估算，并在摘要/详情中暴露', async () => {
+  const { drama, cleanup } = await setup();
+  const board = {
+    ...storyboard([shot()]),
+    pacing: '舒缓',
+    estimatedSeconds: 48
+  };
+  const project = await drama.create({ story: '一个雨夜', storyboard: board });
+  assert.equal(project.pacing, '舒缓');
+  assert.equal(project.estimatedSeconds, 48);
+
+  const summary = drama.summary(project);
+  assert.equal(summary.pacing, '舒缓');
+  assert.equal(summary.estimatedSeconds, 48);
+  const view = drama.publicView(project);
+  assert.equal(view.pacing, '舒缓');
+  assert.equal(view.estimatedSeconds, 48);
+
+  await drama.update(project, { pacing: 'fast' });
+  assert.equal(project.pacing, '紧凑');
+  assert.equal(drama.list().find((item) => item.id === project.id).pacing, '紧凑');
+  await cleanup();
+});
+
+test('没有节奏和估算的老项目按标准/空值读取', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({ story: '故事', storyboard: storyboard([shot()]) });
+  delete project.pacing;
+  delete project.estimatedSeconds;
+
+  assert.equal(drama.summary(project).pacing, '标准');
+  assert.equal(drama.summary(project).estimatedSeconds, null);
+  assert.equal(drama.publicView(project).pacing, '标准');
+  assert.equal(drama.publicView(project).estimatedSeconds, null);
+  await cleanup();
+});
+
+test('运行中的项目不能删除', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({ story: '故事', storyboard: storyboard([shot()]) });
+  project.status = 'running';
+  await assert.rejects(
+    () => drama.remove(project),
+    (err) => err.status === 409 && /运行中/.test(err.message)
+  );
+  assert.ok(drama.get(project.id));
+  project.status = 'draft';
+  await drama.remove(project);
+  assert.equal(drama.get(project.id), null);
+  await cleanup();
+});
+
 test('创建项目优先使用运营填写的标题，留空时回落到故事开头', async () => {
   const { drama, cleanup } = await setup();
   const named = await drama.create({

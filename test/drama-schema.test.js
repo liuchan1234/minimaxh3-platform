@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_PACING,
+  PACING_OPTIONS,
   extractJson,
+  normalizePacing,
   normalizeShotEdit,
   normalizeStoryboard,
+  pacingRange,
   parseStoryboard
 } from '../src/lib/drama-schema.js';
 
@@ -238,6 +242,81 @@ test('normalizeShotEdit 缺 prompt 时拒绝', () => {
     () => normalizeShotEdit({ prompt: '' }, { characters, index: 1 }),
     (err) => err.status === 400 && /第 2 个镜头/.test(err.message)
   );
+});
+
+test('节奏别名归一，未知值回落到标准', () => {
+  assert.equal(DEFAULT_PACING, '标准');
+  assert.equal(PACING_OPTIONS.length, 3);
+  assert.equal(normalizePacing('舒缓'), '舒缓');
+  assert.equal(normalizePacing('relaxed'), '舒缓');
+  assert.equal(normalizePacing('FAST'), '紧凑');
+  assert.equal(normalizePacing('standard'), '标准');
+  assert.equal(normalizePacing(''), '标准');
+  assert.equal(normalizePacing('慢速'), '标准');
+});
+
+test('节奏参考区间会被单集上限截断', () => {
+  assert.deepEqual(pacingRange('舒缓'), { key: '舒缓', minSeconds: 60, maxSeconds: 100 });
+  assert.deepEqual(pacingRange('紧凑', 120), { key: '紧凑', minSeconds: 20, maxSeconds: 40 });
+  assert.deepEqual(pacingRange('舒缓', 60), { key: '舒缓', minSeconds: 60, maxSeconds: 60 });
+  assert.deepEqual(pacingRange('标准', 30), { key: '标准', minSeconds: 30, maxSeconds: 30 });
+});
+
+test('默认单集上限是 120 秒', () => {
+  const shots = Array.from({ length: 10 }, () => shot({ duration: 12, dialogue: '' }));
+  const result = normalizeStoryboard({ shots }, { characters });
+  const total = result.shots.reduce((sum, item) => sum + item.duration, 0);
+  assert.equal(total, 120);
+  assert.equal(result.warnings.some((warning) => warning.includes('单集上限')), false);
+});
+
+test('AI 估算超上限时压缩并建议拆成多集', () => {
+  const result = normalizeStoryboard({
+    estimatedSeconds: 200,
+    shots: [shot({ duration: 6 }), shot({ duration: 6 })]
+  }, { characters });
+
+  assert.equal(result.estimatedSeconds, 120);
+  assert.equal(result.warnings.some((warning) => (
+    warning.includes('按「标准」节奏') && warning.includes('超过单集上限 120 秒')
+    && warning.includes('建议拆成多集')
+  )), true);
+});
+
+test('缺少 estimatedSeconds 时回落到镜头时长之和', () => {
+  const result = normalizeStoryboard({
+    shots: [shot({ duration: 6 }), shot({ duration: 5 })]
+  }, { characters });
+
+  assert.equal(result.estimatedSeconds, 11);
+  assert.equal(result.shots.reduce((sum, item) => sum + item.duration, 0), 11);
+});
+
+test('估算过小时仍保留每个镜头的最短时长', () => {
+  const shots = Array.from({ length: 4 }, () => shot({ duration: 2, dialogue: '' }));
+  const result = normalizeStoryboard({ estimatedSeconds: 1, shots }, { characters });
+
+  assert.equal(result.shots.length, 4);
+  assert.ok(result.shots.every((item) => item.duration >= 2));
+  assert.equal(result.estimatedSeconds, 1);
+});
+
+test('分镜记录本次节奏', () => {
+  const result = normalizeStoryboard({
+    estimatedSeconds: 30,
+    shots: [shot({ duration: 6 })]
+  }, { characters, pacing: '紧凑' });
+  assert.equal(result.pacing, '紧凑');
+});
+
+test('旧版 targetSeconds 仍作为硬上限生效', () => {
+  const result = normalizeStoryboard({
+    estimatedSeconds: 90,
+    shots: Array.from({ length: 8 }, () => shot({ duration: 12, dialogue: '' }))
+  }, { characters, targetSeconds: 40 });
+
+  const total = result.shots.reduce((sum, item) => sum + item.duration, 0);
+  assert.ok(total <= 40, `total=${total}`);
 });
 
 test('资产清单默认没有采用图，重复提到同一角色也不产生值', () => {

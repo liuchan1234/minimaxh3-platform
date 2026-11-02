@@ -203,7 +203,10 @@ export function nextAction(project, { ffmpeg = true, imageGen = true } = {}) {
   const blocker = (code) => gate.blockers.find((item) => item.code === code)?.message ?? '';
 
   if (stage === 'storyboard') {
-    const noShots = !(project.shots ?? []).length;
+    // List cards receive a summary without a `shots` array; progress.total is
+    // the reliable count there. Only a truly empty project should show the
+    // "add a shot" reason.
+    const noShots = summary.total === 0;
     return action({
       action: 'confirm',
       label: '确认镜头脚本，下一步',
@@ -301,6 +304,11 @@ export function plainShotState(status) {
 
 function isActive(project) {
   return ['queued', 'running', 'assembling'].includes(project.status);
+}
+
+/** Running projects own GPU work and files; deletion must wait until they stop. */
+export function canDeleteProject(project) {
+  return Boolean(project) && !isActive(project);
 }
 
 export function projectCardView(project, caps = {}) {

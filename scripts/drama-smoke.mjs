@@ -71,6 +71,10 @@ const config = await json('/api/config');
 check('能力上报可读', config.status === 200 && Boolean(config.data.drama), JSON.stringify(config.data.drama ?? {}).slice(0, 160));
 const capabilities = config.data.drama ?? {};
 check('自动拆镜已启用（mock DeepSeek）', capabilities.llm === true, `llm=${capabilities.llm}`);
+check('节奏三档已下发', Array.isArray(capabilities.pacings) && capabilities.pacings.length === 3
+  && capabilities.defaultPacing === '标准',
+  JSON.stringify((capabilities.pacings ?? []).map((item) => item.key)));
+check('单集默认上限 120 秒', capabilities.maxProjectSeconds === 120, `${capabilities.maxProjectSeconds}`);
 
 // ---------------------------------------------------------------- character
 
@@ -115,20 +119,30 @@ const projectRes = await json('/api/drama/projects', {
     story,
     characterIds: [character.id],
     mode: 'auto',
+    pacing: '舒缓',
     params: { aspect_ratio: '9:16 (Portrait)', megapixels: 0.3, steps: 8 }
   })
 });
 const project = projectRes.data;
 check('创建项目并拆镜', projectRes.status === 201 && project.shots?.length >= 2,
   `status=${projectRes.status} shots=${project.shots?.length}`);
+check('保存节奏与 AI 估算', project.pacing === '舒缓' && project.estimatedSeconds > 0,
+  `pacing=${project.pacing} estimated=${project.estimatedSeconds}`);
 if (!project?.id) {
   console.error('项目没有创建成功，后续测试跳过');
   process.exit(1);
 }
 check('分镜带角色快照',
   project.characters?.find((item) => item.id === character.id)?.images?.length === 2);
-check('总时长不超过上限', project.totalDuration <= (capabilities.maxProjectSeconds ?? 60),
+check('总时长不超过上限', project.totalDuration <= (capabilities.maxProjectSeconds ?? 120),
   `${project.totalDuration}s`);
+check('AI 估算与实际总时长一致（mock）', project.estimatedSeconds === project.totalDuration,
+  `estimated=${project.estimatedSeconds}s total=${project.totalDuration}s`);
+const listed = await json('/api/drama/projects');
+const listedProject = (listed.data.projects ?? []).find((item) => item.id === project.id);
+check('列表摘要带节奏与估算',
+  listedProject?.pacing === '舒缓' && listedProject?.estimatedSeconds > 0,
+  `pacing=${listedProject?.pacing} estimated=${listedProject?.estimatedSeconds}`);
 
 // Edit: keep the timing minimal for the mock and append one manual shot.
 const shots = project.shots.map((shot, index) => ({
@@ -177,13 +191,15 @@ const manualRes = await json('/api/drama/projects', {
     story,
     characterIds: [character.id],
     mode: 'manual',
-    targetSeconds: 12,
+    pacing: '紧凑',
     params: { aspect_ratio: '9:16 (Portrait)', megapixels: 0.3, steps: 8 }
   })
 });
 const manual = manualRes.data;
 check('手动项目停在分镜阶段', manualRes.status === 201 && manual.mode === 'manual' && manual.stage === 'storyboard',
   `status=${manualRes.status} mode=${manual.mode} stage=${manual.stage}`);
+check('手动项目保存节奏', manual.pacing === '紧凑' && manual.estimatedSeconds > 0,
+  `pacing=${manual.pacing} estimated=${manual.estimatedSeconds}`);
 check('资产清单包含已选角色且有图',
   manual.assetPlan?.subjects?.some((subject) => subject.kind === 'character' && subject.hasImage),
   JSON.stringify(manual.assetPlan?.summary ?? {}));
@@ -498,6 +514,24 @@ if (!videos) {
 
 const manualRemoved = await json(`/api/drama/projects/${manual.id}`, { method: 'DELETE' });
 check('删除手动项目', manualRemoved.status === 200, `status=${manualRemoved.status}`);
+
+// The list card's delete button hits this same endpoint on a project that has
+// not started; assert the summary list drops it afterwards.
+const throwawayRes = await json('/api/drama/projects', {
+  method: 'POST',
+  headers,
+  body: JSON.stringify({ story, characterIds: [character.id], mode: 'manual', pacing: '标准' })
+});
+const throwaway = throwawayRes.data;
+check('待开始项目可创建', throwawayRes.status === 201 && throwaway.status === 'draft',
+  `status=${throwawayRes.status} project=${throwaway.status}`);
+const throwawayRemoved = await json(`/api/drama/projects/${throwaway.id}`, { method: 'DELETE' });
+check('列表删除待开始项目', throwawayRemoved.status === 200, `status=${throwawayRemoved.status}`);
+const listAfterDelete = await json('/api/drama/projects');
+check('删除后项目从列表消失',
+  Array.isArray(listAfterDelete.data.projects)
+  && !listAfterDelete.data.projects.some((item) => item.id === throwaway.id),
+  `projects=${listAfterDelete.data.projects?.length}`);
 
 let finished = project;
 if (!capabilities.ffmpeg) {

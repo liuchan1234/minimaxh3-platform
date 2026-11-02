@@ -16,7 +16,8 @@ import {
   plainShotState,
   plainStatus,
   progressSummary,
-  stageForDisplayStep
+  stageForDisplayStep,
+  canDeleteProject
 } from './drama-flow.js';
 
 const $ = (id) => document.getElementById(id);
@@ -26,6 +27,13 @@ const DEFAULT_ASPECTS = [
   '16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)', '4:3 (Standard)',
   '3:4 (Portrait)', '3:2 (Landscape)', '2:3 (Portrait)', '21:9 (Cinematic)'
 ];
+// Fallbacks only: /api/config carries the real list so server and UI agree.
+const DEFAULT_PACINGS = [
+  { key: '舒缓', label: '舒缓', description: '镜头更长、留白更多，适合情绪和氛围。', minSeconds: 60, maxSeconds: 100 },
+  { key: '标准', label: '标准', description: '叙事与节奏平衡。', minSeconds: 35, maxSeconds: 65 },
+  { key: '紧凑', label: '紧凑', description: '镜头更短、信息更密，适合强情节。', minSeconds: 20, maxSeconds: 40 }
+];
+const DEFAULT_PACING = '标准';
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
 const AUDIO_ACCEPT = 'audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac';
 // Fallbacks only: the real lists come from /api/config so server and UI agree.
@@ -380,10 +388,12 @@ function applyConfig() {
   const hints = [];
   if (!drama.llm) hints.push('未配置 DeepSeek，暂时不能创建短剧');
   else if (!drama.ffmpeg) hints.push('服务器暂时不能合成视频，自动生成暂不可用');
-  $('drama-config-hint').textContent = hints.join(' · ') || `单集最长 ${drama.maxProjectSeconds ?? 60} 秒`;
+  $('drama-config-hint').textContent = hints.join(' · ')
+    || `单集最长 ${drama.maxProjectSeconds ?? 120} 秒 · AI 会按故事和节奏估算时长`;
 
   $('char-file-hint').textContent = imageHint();
   populateStyles();
+  populatePacings();
   syncCreateMode();
 }
 
@@ -453,6 +463,44 @@ function renderStyleHint() {
   if (create) create.title = list.find((item) => item.id === create.value)?.hint ?? '';
   const hint = $('detail-style-hint');
   if (hint) hint.textContent = list.find((item) => item.id === $('detail-style').value)?.hint ?? '';
+}
+
+// ------------------------------------------------------------------ pacing presets
+
+function pacingList() {
+  const list = state.config?.drama?.pacings;
+  return Array.isArray(list) && list.length ? list : DEFAULT_PACINGS;
+}
+
+function selectedPacing() {
+  const checked = document.querySelector('input[name="drama-pacing"]:checked');
+  return checked?.value || state.config?.drama?.defaultPacing || DEFAULT_PACING;
+}
+
+function populatePacings() {
+  const root = $('drama-pacing-cards');
+  if (!root) return;
+  const current = root.querySelector('input:checked')?.value
+    || state.config?.drama?.defaultPacing
+    || DEFAULT_PACING;
+  root.innerHTML = pacingList().map((item) => {
+    const key = item.key ?? item.label;
+    const range = item.minSeconds && item.maxSeconds
+      ? (item.minSeconds === item.maxSeconds
+        ? `约 ${item.minSeconds} 秒`
+        : `约 ${item.minSeconds}–${item.maxSeconds} 秒`)
+      : '';
+    return `
+      <label class="mode-card">
+        <input type="radio" name="drama-pacing" value="${escapeHtml(key)}"${key === current ? ' checked' : ''}>
+        <span class="mode-body">
+          <strong>${escapeHtml(item.label ?? key)}</strong>
+          <span class="muted tiny">${escapeHtml(item.description ?? '')}</span>
+          ${range ? `<span class="muted tiny">${escapeHtml(range)}</span>` : ''}
+        </span>
+      </label>
+    `;
+  }).join('');
 }
 
 async function saveStyle() {
@@ -777,20 +825,26 @@ function renderProjects() {
         ${group.items.map(({ project, view }) => {
           const active = project.id === state.currentId ? ' active' : '';
           const total = project.shots?.length ?? project.progress?.total ?? 0;
+          const deletable = canDeleteProject(project);
+          const deleteTitle = deletable ? '删除项目' : '运行中的项目不能删除';
           const bar = total
             ? `<progress class="project-progress" max="100" value="${view.progress.percent}">${view.progress.percent}%</progress>`
             : '';
           return `
-            <button type="button" class="project-card${active}" data-project="${escapeHtml(project.id)}">
-              <span class="project-card-top">
-                <b>${escapeHtml(project.title)}</b>
-                <span class="pill ${escapeHtml(project.status)}">${escapeHtml(view.statusLabel)}</span>
-              </span>
-              <span class="project-card-step">${escapeHtml(view.modeLabel)} · ${escapeHtml(view.stepText)}</span>
-              <span class="project-card-next">${escapeHtml(view.nextText)}</span>
-              ${bar}
-              <span class="project-card-meta">${total} 个镜头 · ${project.totalDuration ?? 0} 秒 · ${fmtTime(project.updatedAt)}</span>
-            </button>
+            <div class="project-card-wrap">
+              <button type="button" class="project-card${active}" data-project="${escapeHtml(project.id)}">
+                <span class="project-card-top">
+                  <b>${escapeHtml(project.title)}</b>
+                  <span class="pill ${escapeHtml(project.status)}">${escapeHtml(view.statusLabel)}</span>
+                </span>
+                <span class="project-card-step">${escapeHtml(view.modeLabel)} · ${escapeHtml(view.stepText)} · ${escapeHtml(project.pacing ?? '标准')}节奏</span>
+                <span class="project-card-next">${escapeHtml(view.nextText)}</span>
+                ${bar}
+                <span class="project-card-meta">${total} 个镜头 · ${project.totalDuration ?? 0} 秒${project.estimatedSeconds ? ` · AI 估算 ${project.estimatedSeconds} 秒` : ''} · ${fmtTime(project.updatedAt)}</span>
+              </button>
+              <button type="button" class="project-card-delete" data-delete-project="${escapeHtml(project.id)}"
+                title="${deleteTitle}" aria-label="删除项目「${escapeHtml(project.title)}」"${deletable ? '' : ' disabled'}>删除</button>
+            </div>
           `;
         }).join('')}
       </div>
@@ -995,6 +1049,18 @@ function viewBanner(project) {
   return `<div class="view-banner"><b>第 ${index + 1} 步（只读）</b><span>这是已完成的步骤，只能查看。点底部「回到当前步骤」继续制作。</span></div>`;
 }
 
+/** Pacing/duration warnings must survive the create toast: they change the cut. */
+function warningBlock(project) {
+  const warnings = Array.isArray(project?.warnings) ? project.warnings.filter(Boolean) : [];
+  if (!warnings.length) return '';
+  return `
+    <div class="stage-warnings" role="status">
+      <b>需要注意</b>
+      <ul>${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul>
+    </div>
+  `;
+}
+
 function progressBlock(project, title) {
   const summary = progressSummary(project);
   return `
@@ -1036,14 +1102,16 @@ function renderStage(project, { force = false } = {}) {
 }
 
 function renderStoryboardStage(project, readOnly) {
-  const max = state.config?.drama?.maxProjectSeconds ?? 60;
+  const max = state.config?.drama?.maxProjectSeconds ?? 120;
   const canEdit = editable(project) && !readOnly;
   const dialogue = project.shots.reduce((sum, shot) => sum + (shot.dialogueLines ?? []).length, 0);
   const chips = [
     `${project.shots.length} 个镜头`,
+    `${project.pacing ?? '标准'}节奏`,
+    project.estimatedSeconds ? `AI 估算 ${project.estimatedSeconds} 秒` : '',
     { label: `总时长 ${project.totalDuration} / ${max} 秒`, tone: project.totalDuration > max ? 'warn' : '' },
     `${dialogue} 句台词`
-  ];
+  ].filter(Boolean);
   const extra = canEdit && canReanalyze(project)
     ? '<button class="btn ghost sm" type="button" data-action="reanalyze">重新拆解故事</button>'
     : '';
@@ -1055,7 +1123,7 @@ function renderStoryboardStage(project, readOnly) {
     instruction: DISPLAY_STEPS[0].instruction,
     chips,
     extra
-  }) + cards);
+  }) + warningBlock(project) + cards);
 }
 
 function pendingCharactersOf(project) {
@@ -1205,9 +1273,14 @@ function renderAutoStage(project) {
     showPanel('detail-shots', stageIntro(project, 'storyboard', {
       title: '开始前检查',
       instruction: '这是 AI 拆好的镜头脚本。确认没问题后，点底部「开始自动生成」；之后平台会自动生成全部镜头并合成。',
-      chips: [`${project.shots.length} 个镜头`, `总时长 ${project.totalDuration} 秒`],
+      chips: [
+        `${project.shots.length} 个镜头`,
+        `${project.pacing ?? '标准'}节奏`,
+        project.estimatedSeconds ? `AI 估算 ${project.estimatedSeconds} 秒` : '',
+        `总时长 ${project.totalDuration} 秒`
+      ].filter(Boolean),
       auto: true
-    }) + cards);
+    }) + warningBlock(project) + cards);
     const plan = project.assetPlan ?? {};
     const subjects = plan.subjects ?? [];
     const characters = subjects.filter((subject) => (subject.kind ?? 'character') === 'character');
@@ -1274,7 +1347,8 @@ function metaLine(project) {
   }
   bits.push(`${summary.completed}/${summary.total || '?'} 镜`);
   bits.push(`总时长 ${project.totalDuration} 秒`);
-  if (project.targetSeconds) bits.push(`目标 ${project.targetSeconds} 秒`);
+  bits.push(`${project.pacing ?? '标准'}节奏`);
+  if (project.estimatedSeconds) bits.push(`AI 估算 ${project.estimatedSeconds} 秒`);
   if (project.mode !== 'manual' && !['done', 'canceled'].includes(project.status) && project.estimate) {
     bits.push(`预计 ${project.estimate.gpuMinutes} 分钟 / $${project.estimate.usd.toFixed(2)}`);
   }
@@ -1454,7 +1528,7 @@ function syncDetailChrome(project) {
   $('detail-duration').textContent = durationLine(project);
   $('detail-duration').classList.toggle(
     'over',
-    project.totalDuration > (state.config?.drama?.maxProjectSeconds ?? 60)
+    project.totalDuration > (state.config?.drama?.maxProjectSeconds ?? 120)
   );
   $('detail-save-hint').textContent = saveHint();
   $('detail-save').disabled = state.busy.has('save');
@@ -1485,7 +1559,8 @@ function finalBlock(project) {
 }
 
 function durationLine(project) {
-  return `总时长 ${project.totalDuration} / ${state.config?.drama?.maxProjectSeconds ?? 60} 秒`;
+  const max = state.config?.drama?.maxProjectSeconds ?? 120;
+  return `总时长 ${project.totalDuration} / ${max} 秒 · ${project.pacing ?? '标准'}节奏`;
 }
 
 // ------------------------------------------------------------------ asset plan
@@ -2003,7 +2078,7 @@ function updateDurationLabel() {
   $('detail-duration').textContent = durationLine(state.current);
   $('detail-duration').classList.toggle(
     'over',
-    state.current.totalDuration > (state.config?.drama?.maxProjectSeconds ?? 60)
+    state.current.totalDuration > (state.config?.drama?.maxProjectSeconds ?? 120)
   );
   $('detail-save-hint').textContent = saveHint();
 }
@@ -2308,6 +2383,25 @@ async function deleteProject() {
   }
 }
 
+/** Delete straight from the list card; the workspace stays closed. */
+async function deleteProjectFromCard(id) {
+  const project = state.projects.find((item) => item.id === id);
+  if (!project) return;
+  if (!canDeleteProject(project)) {
+    toast('运行中的项目不能删除，等它停下来再删', { type: 'error' });
+    return;
+  }
+  if (!confirm(`删除项目「${project.title}」？镜头和成片都会删除。`)) return;
+  try {
+    await api(`/api/drama/projects/${id}`, { method: 'DELETE' });
+    if (state.currentId === id) closeWorkspace({ skipConfirm: true });
+    toast('项目已删除');
+    await reloadProjectsOnly();
+  } catch (err) {
+    toast(plainError(err.message), { type: 'error' });
+  }
+}
+
 function openCreateDialog() {
   showError('');
   openModal('drama-create-dialog');
@@ -2342,7 +2436,7 @@ async function createProject() {
         story,
         characterIds: [...state.selected],
         mode,
-        targetSeconds: Number($('drama-target').value) || 0,
+        pacing: selectedPacing(),
         stylePreset: $('drama-style').value,
         styleExtra: $('drama-style-extra').value.trim(),
         params: {
@@ -2675,6 +2769,11 @@ function bind() {
   $('drama-projects').addEventListener('click', (event) => {
     if (event.target.closest('[data-open-create]')) {
       openCreateDialog();
+      return;
+    }
+    const remove = event.target.closest('[data-delete-project]');
+    if (remove) {
+      deleteProjectFromCard(remove.dataset.deleteProject);
       return;
     }
     const button = event.target.closest('[data-project]');

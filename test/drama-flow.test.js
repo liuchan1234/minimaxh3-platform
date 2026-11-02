@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DISPLAY_STEPS,
+  canDeleteProject,
   displayStepIndex,
   displayStepOf,
   gateState,
@@ -105,11 +106,29 @@ test('gateState 分别报告缺图、未选定妆照、空提示词和未上传�
 });
 
 test('nextAction：镜头脚本没有镜头时拦住并解释', () => {
-  const next = nextAction(project({ shots: [] }));
+  const next = nextAction(project({ shots: [], progress: { completed: 0, total: 0 } }));
   assert.equal(next.action, 'confirm');
   assert.equal(next.disabled, true);
   assert.match(next.reason, /还没有镜头/);
   assert.match(next.label, /镜头脚本/);
+});
+
+test('nextAction：列表摘要没有 shots 但有 progress.total 时不再误报没镜头', () => {
+  // `/api/drama/projects` returns summaries without the shots array.
+  const summary = project({ shots: undefined, progress: { completed: 3, total: 9 } });
+  const next = nextAction(summary);
+  assert.equal(next.disabled, false);
+  assert.equal(next.reason, '');
+});
+
+test('canDeleteProject 只放行不在运行的项目', () => {
+  for (const status of ['draft', 'paused', 'failed', 'canceled', 'done']) {
+    assert.equal(canDeleteProject(project({ status })), true, status);
+  }
+  for (const status of ['queued', 'running', 'assembling']) {
+    assert.equal(canDeleteProject(project({ status })), false, status);
+  }
+  assert.equal(canDeleteProject(null), false);
 });
 
 test('nextAction：资产阶段按缺图/未选定妆照拦住', () => {

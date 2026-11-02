@@ -4,10 +4,76 @@
 // The LLM is an untrusted source: names must map back to the user's character
 // library, durations are clamped, and the total episode length is enforced.
 
+/**
+ * Pacing presets: the operator picks the storytelling rhythm, and the model
+ * estimates the episode length from the story plus this preset. The ranges are
+ * guidance for the prompt, not hard limits; `maxProjectSeconds` still caps the
+ * episode.
+ */
+export const PACING_OPTIONS = [
+  {
+    key: '舒缓',
+    label: '舒缓',
+    description: '镜头更长、留白更多，适合情绪和氛围。',
+    shotsHint: '6–10 镜',
+    dialogueHint: '对白少而克制',
+    minSeconds: 60,
+    maxSeconds: 100
+  },
+  {
+    key: '标准',
+    label: '标准',
+    description: '叙事与节奏平衡。',
+    shotsHint: '4–8 镜',
+    dialogueHint: '对白适中',
+    minSeconds: 35,
+    maxSeconds: 65
+  },
+  {
+    key: '紧凑',
+    label: '紧凑',
+    description: '镜头更短、信息更密，适合强情节。',
+    shotsHint: '3–6 镜',
+    dialogueHint: '对白更密',
+    minSeconds: 20,
+    maxSeconds: 40
+  }
+];
+
+export const DEFAULT_PACING = '标准';
+
+const PACING_BY_KEY = new Map(PACING_OPTIONS.map((item) => [item.key, item]));
+const PACING_ALIASES = new Map([
+  ['舒缓', '舒缓'], ['relaxed', '舒缓'], ['slow', '舒缓'], ['loose', '舒缓'],
+  ['标准', '标准'], ['standard', '标准'], ['normal', '标准'], ['default', '标准'],
+  ['紧凑', '紧凑'], ['compact', '紧凑'], ['fast', '紧凑'], ['tight', '紧凑']
+]);
+
+export function normalizePacing(value) {
+  const key = String(value ?? '').trim().toLowerCase();
+  return PACING_ALIASES.get(key) ?? DEFAULT_PACING;
+}
+
+export function pacingOption(value) {
+  return PACING_BY_KEY.get(normalizePacing(value)) ?? PACING_BY_KEY.get(DEFAULT_PACING);
+}
+
+/** Prompt guidance range, clamped to the configured episode cap. */
+export function pacingRange(value, maxSeconds = 120) {
+  const option = pacingOption(value);
+  const cap = Number(maxSeconds) > 0 ? Number(maxSeconds) : 120;
+  return {
+    key: option.key,
+    minSeconds: Math.min(option.minSeconds, cap),
+    maxSeconds: Math.min(option.maxSeconds, cap)
+  };
+}
+
 const DEFAULT_OPTIONS = {
   maxShots: 10,
-  maxProjectSeconds: 60,
+  maxProjectSeconds: 120,
   targetSeconds: 0,
+  pacing: DEFAULT_PACING,
   minShotSeconds: 2,
   // The H3 node generates at most ~12s; going longer either truncates or fails.
   maxShotSeconds: 12,
@@ -553,9 +619,32 @@ export function normalizeStoryboard(raw, options = {}) {
     });
   }
 
-  const maxSeconds = opts.targetSeconds > 0
+  const pacing = normalizePacing(opts.pacing);
+  const cap = opts.targetSeconds > 0
     ? Math.min(opts.targetSeconds, opts.maxProjectSeconds)
     : opts.maxProjectSeconds;
+
+  // The model decides the episode length from the story and pacing; the
+  // platform only enforces the configured cap. Missing estimates fall back to
+  // the shot durations the model actually wrote.
+  const rawEstimated = clampInt(
+    raw.estimatedSeconds ?? raw.estimated_seconds,
+    0,
+    Number.MAX_SAFE_INTEGER,
+    0
+  );
+  if (rawEstimated > cap) {
+    warnings.push(
+      `内容偏长：按「${pacing}」节奏 AI 估算约 ${rawEstimated} 秒，超过单集上限 ${cap} 秒，`
+      + '已按上限压缩；建议拆成多集。'
+    );
+  }
+  const shotSum = normalizedShots.reduce((sum, shot) => sum + shot.duration, 0);
+  const estimatedSeconds = Math.min(rawEstimated > 0 ? rawEstimated : shotSum, cap);
+  // Never drop below the minimum feasible length just because the estimate is
+  // unusually small; normalizeDurations needs room for at least 2s per shot.
+  const floorSeconds = Math.min(cap, normalizedShots.length * opts.minShotSeconds);
+  const maxSeconds = Math.max(floorSeconds, estimatedSeconds);
   const shrunk = normalizeDurations(normalizedShots, maxSeconds, opts.minShotSeconds, opts.maxShotSeconds);
   warnings.push(...shrunk.warnings);
 
@@ -575,6 +664,8 @@ export function normalizeStoryboard(raw, options = {}) {
     title,
     synopsis: text(raw.synopsis ?? raw.summary, 1000),
     style: text(raw.style, 1000),
+    pacing,
+    estimatedSeconds,
     assetPlan: { subjects },
     shots: shrunk.shots,
     warnings

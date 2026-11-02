@@ -119,14 +119,27 @@ const server = http.createServer((req, res) => {
     const cast = names.length ? names : ['主角'];
     const lead = cast[0];
     const other = cast[1];
+    // The smoke run exercises all three pacings; a different shot length makes
+    // the choice visible in the UI without changing the story.
+    const userText = (parsed.messages ?? [])
+      .filter((message) => message.role === 'user')
+      .map((message) => String(message.content ?? ''))
+      .join('\n');
+    const pacingMatch = userText.match(/节奏：([^\s（(]+)/);
+    const pacing = pacingMatch?.[1] ?? '标准';
+    const shotSeconds = pacing === '舒缓' ? 6 : pacing === '紧凑' ? 3 : 4;
+    // A deliberately long story exercises the over-cap warning path.
+    const storyMatch = userText.match(/<story>\n?([\s\S]*?)<\/story>/);
+    const longStory = (storyMatch?.[1]?.length ?? 0) > 300;
     const storyboard = {
       title: '雨夜急诊',
       synopsis: '雨夜，医生在走廊里拦住准备离开的家属，逼他说出真相。',
       style: '写实电影感，冷色，手持跟拍，浅景深',
+      estimatedSeconds: longStory ? 200 : shotSeconds * 2,
       characters: cast.map((name) => ({ name, visual: '与定妆图一致', voice: '低沉、语速偏慢' })),
       shots: [
         {
-          duration: 4,
+          duration: shotSeconds,
           framing: '中景',
           angle: '平视',
           movement: '跟拍',
@@ -141,7 +154,7 @@ const server = http.createServer((req, res) => {
           sound: '雨点砸窗、远处推车轮子、灯管电流声'
         },
         {
-          duration: 4,
+          duration: shotSeconds,
           framing: '近景',
           angle: '过肩',
           movement: '手持',

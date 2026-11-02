@@ -24,11 +24,15 @@ import { DramaRunner } from './lib/drama-runner.js';
 import { DramaManager, MANUAL_START_ERROR, STAGES } from './lib/drama.js';
 import {
   ANGLES,
+  DEFAULT_PACING,
   FRAMINGS,
   MOVEMENTS,
+  PACING_OPTIONS,
   TRANSITIONS,
   extractJson,
-  normalizeStoryboard
+  normalizePacing,
+  normalizeStoryboard,
+  pacingRange
 } from './lib/drama-schema.js';
 import { buildShotPrefill } from './lib/drama-refs.js';
 import { ensureStoryboardCharacters } from './lib/drama-cast.js';
@@ -80,7 +84,7 @@ const config = {
   characterAudioMaxBytes: Number(env.CHARACTER_AUDIO_MAX_MB ?? 20) * 1024 * 1024,
   drama: {
     maxShots: Number(env.DRAMA_MAX_SHOTS ?? 10),
-    maxProjectSeconds: Number(env.DRAMA_MAX_PROJECT_SECONDS ?? 60),
+    maxProjectSeconds: Number(env.DRAMA_MAX_PROJECT_SECONDS ?? 120),
     // 12s is this H3 checkpoint's hard cap; the env var can only lower it.
     maxShotSeconds: Math.min(
       LIMITS.duration[1],
@@ -480,6 +484,11 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxShots: config.drama.maxShots,
       maxProjectSeconds: config.drama.maxProjectSeconds,
       maxShotSeconds: config.drama.maxShotSeconds,
+      defaultPacing: DEFAULT_PACING,
+      pacings: PACING_OPTIONS.map((item) => ({
+        ...item,
+        ...pacingRange(item.key, config.drama.maxProjectSeconds)
+      })),
       framings: FRAMINGS,
       angles: ANGLES,
       movements: MOVEMENTS,
@@ -1209,11 +1218,14 @@ async function prepareStoryboard(content, options, selectedIds = []) {
   return { storyboard, characterIds: cast.castIds, castWarnings: cast.warnings };
 }
 
-async function analyzeStory({ story, characterIds, params, targetSeconds = 0, style = '' }) {
+async function analyzeStory({ story, characterIds, params, pacing = DEFAULT_PACING, targetSeconds = 0, style = '' }) {
   if (!llm.enabled) {
     throw Object.assign(new Error('服务端未配置 DEEPSEEK_API_KEY，不能自动拆镜'), { status: 503 });
   }
   const snapshot = characters.snapshot(characterIds);
+  const pace = normalizePacing(pacing);
+  // `targetSeconds` is the legacy client's hard cap only; the model gets its
+  // length guidance from the pacing preset.
   const target = Number(targetSeconds) > 0
     ? Math.min(Number(targetSeconds), config.drama.maxProjectSeconds)
     : 0;
@@ -1223,6 +1235,7 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0, st
     maxShots: config.drama.maxShots,
     maxProjectSeconds: config.drama.maxProjectSeconds,
     maxShotSeconds: config.drama.maxShotSeconds,
+    pacing: pace,
     targetSeconds: target
   };
   const messages = buildStoryboardMessages({
@@ -1231,6 +1244,7 @@ async function analyzeStory({ story, characterIds, params, targetSeconds = 0, st
     maxShots: options.maxShots,
     maxSeconds: options.maxProjectSeconds,
     maxShotSeconds: options.maxShotSeconds,
+    pacing: pace,
     targetSeconds: target,
     aspectRatio: params?.aspect_ratio ?? '',
     style
@@ -1288,6 +1302,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
     const body = req.body ?? {};
     const story = String(body.story ?? '');
     const targetSeconds = Number(body.targetSeconds) > 0 ? Number(body.targetSeconds) : 0;
+    const pacing = normalizePacing(body.pacing);
     const mode = body.mode === 'auto' ? 'auto' : 'manual';
     const characterIds = [...new Set((Array.isArray(body.characterIds) ? body.characterIds : []).map(String))];
     for (const id of characterIds) {
@@ -1300,6 +1315,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
       maxShots: config.drama.maxShots,
       maxProjectSeconds: config.drama.maxProjectSeconds,
       maxShotSeconds: config.drama.maxShotSeconds,
+      pacing,
       targetSeconds
     };
     let storyboard;
@@ -1321,6 +1337,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
         story,
         characterIds,
         params: body.params ?? {},
+        pacing,
         targetSeconds,
         style: style.text
       });
@@ -1341,6 +1358,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
       params: body.params ?? {},
       storyboard,
       mode,
+      pacing,
       targetSeconds,
       stylePreset: body.stylePreset,
       styleExtra: body.styleExtra
@@ -1412,7 +1430,7 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
       story: project.story,
       characterIds: project.characterIds ?? [],
       params: project.params,
-      targetSeconds: project.targetSeconds ?? 0,
+      pacing: project.pacing ?? DEFAULT_PACING,
       style: pickedStyle.text
     });
     const storyboard = analyzed.storyboard;
@@ -1427,6 +1445,7 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
     await drama.update(project, {
       title: storyboard.title,
       synopsis: storyboard.synopsis,
+      pacing: storyboard.pacing,
       // A locked preset must survive re-analysis; only an "auto" project takes
       // the style the model just wrote.
       ...(pickedStyle.text ? {} : { style: storyboard.style }),
@@ -1444,6 +1463,7 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
       }))
     });
     project.assetPlan = { subjects: storyboard.assetPlan?.subjects ?? [] };
+    project.estimatedSeconds = storyboard.estimatedSeconds ?? null;
     project.warnings = storyboard.warnings;
     await drama.refreshAssets(project);
     await drama.touch(project);
@@ -1795,4 +1815,8 @@ app.listen(config.port, () => {
   console.log(`[server] mode ${config.comfyUrlOverride ? 'external(COMFY_URL)' : config.apiKey ? 'managed(RunPod)' : 'unconfigured'}`);
   console.log(`[server] storage ${r2Configured ? `R2 ${config.r2.bucket}/${config.r2.prefix || ''}` : 'local volume'}`);
   console.log(`[server] limits ${JSON.stringify(LIMITS)}`);
+  if (config.drama.maxProjectSeconds < 120) {
+    // Values are not secret, but only the effective cap is logged.
+    console.warn(`[drama] 单集上限 ${config.drama.maxProjectSeconds} 秒：舒缓节奏会被压到该上限`);
+  }
 });

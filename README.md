@@ -38,7 +38,7 @@
 默认新建的是**手动工作台**：每一步都要人点确认，平台不会自动开始烧 GPU。
 
 1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`）。**角色**还可以带 1 条参考音频（MP3 / WAV 最稳，5–15 秒单人干声，不要背景音乐和混响）：这是 H3 的**音色参考**，只属于这个角色，重新上传会替换旧文件；情绪、语速、语气仍由分镜的「表演情绪」和台词控制，不需要录多条。参考音频和图片一起存在资产库，做短剧时不用再单独上传。
-2. 粘贴故事原文、勾选本集资产、填写目标总时长、画幅和**画面风格** →「生成分镜」。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。生成后直接进入项目工作区。
+2. 粘贴故事原文、勾选本集资产、选**本集节奏**、画幅和**画面风格** →「生成分镜」。不再手填总时长：DeepSeek 先按故事信息量和节奏估算本集时长（`estimatedSeconds`），再按这个时长拆镜。节奏分三档——**舒缓**（约 60–100 秒，6–10 镜，留白多）、**标准**（约 35–65 秒，4–8 镜）、**紧凑**（约 20–40 秒，3–6 镜，对白密）；参考区间只用于提示模型，硬上限仍是 `DRAMA_MAX_PROJECT_SECONDS`（默认 120 秒）。故事太长时会返回常驻提示，建议拆成多集。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。生成后直接进入项目工作区。
 
    **画面风格**是全片锁定的：选「真人电影感 / 3D 国漫仙侠 / 厚涂国漫 / 日系动画」之一，风格描述会同时写进拆镜提示词、每张资产图提示词和每个镜头提示词，并配一组负向提示词（选真人就压动漫/CG，选 3D 就压真实皮肤）。「智能」表示让拆镜模型自己决定。风格可以在工作区头部随时改，但**已生成的资产图不会自动重画**，需要重新生图；直接改风格文本等于自定义风格，预设会被清掉。场景名统一用「地点-时段」（如「客厅-夜」），全片同名即复用同一张场景图。
 3. **① 分镜**：逐镜改画面描述 / 时长 / 景别 / 机位 / 运镜 / 接上一镜 / 表演情绪 / 台词 / 说话人 / 环境声 / 种子，可增删排序；总时长超上限标红。镜头默认收起，点「展开」编辑，避免一屏堆满输入框。景别、机位、运镜、接法是**受控词表**（下拉选择）；模型返回的同义词会归一（`medium close-up`→中近景、`dolly in`→推近），认不出的原文保留并标「非标准」，不会静默丢失。运镜和情绪会写进最终提示词的 `detailed_description`；接法决定下一镜是末帧开画还是用参考视频承接。
@@ -244,7 +244,7 @@ IMAGE_POD_ID=<pod-id>
 | `DEEPSEEK_MODEL` | 否 | `deepseek-chat` | 需要支持 JSON mode |
 | `DEEPSEEK_TIMEOUT_MS` | 否 | `90000` | 单次补全超时 |
 | `DRAMA_MAX_SHOTS` | 否 | `10` | 单集镜头上限 |
-| `DRAMA_MAX_PROJECT_SECONDS` | 否 | `60` | 单集成片总时长上限 |
+| `DRAMA_MAX_PROJECT_SECONDS` | 否 | `120` | 单集成片总时长硬上限（10 镜 × 12 秒）；节奏只做参考 |
 | `DRAMA_MAX_CHARACTERS` | 否 | `12` | 单个项目可选资产上限（角色 / 场景 / 道具） |
 | `DRAMA_SHOT_MAX_RUNTIME_MS` | 否 | `1200000` | 单镜生成超时 |
 | `DRAMA_PROJECT_MAX_RUNTIME_MS` | 否 | `10800000` | 整集生成超时 |
@@ -401,8 +401,8 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | POST | `/api/characters/:id/audios` | multipart `files`（MP3/WAV/FLAC/M4A/OGG/AAC，仅角色；重新上传替换旧音频）或 `{uploadId}` / `{assetId}` |
 | DELETE | `/api/characters/:id/audios/:audioId` | 删参考音频与文件 |
 | GET | `/api/characters/:id/audios/:file` | 参考音频试听（需登录，按扩展名设 `Content-Type`） |
-| GET | `/api/drama/projects` | 项目摘要列表（含 `mode` / `stage`） |
-| POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, targetSeconds?, storyboard?}`；不带 `storyboard` 时同步调 DeepSeek |
+| GET | `/api/drama/projects` | 项目摘要列表（含 `mode` / `stage` / `pacing` / `estimatedSeconds`）；摘要不含镜头数组，镜头数看 `progress.total` |
+| POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, pacing?, storyboard?}`；`pacing` 为 `舒缓` / `标准` / `紧凑`（默认标准）。`targetSeconds` 仅为旧版兼容硬上限，不再作为提示词目标 |
 | GET | `/api/drama/projects/:id` | 完整项目、镜头、资产清单、提示词记录、进度 |
 | PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled） |
 | PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId}` 把资产清单项映射到资产库记录 |
