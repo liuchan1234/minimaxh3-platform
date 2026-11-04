@@ -1926,12 +1926,42 @@ app.post('/api/novels/:id/generate', requireAuth, async (req, res, next) => {
   // A 3000-character chapter with reasoning can outlive Node's default
   // request timeout; this one route opts out instead of raising it globally.
   req.setTimeout(0);
+
+  // A generation can stay silent for two minutes, and the browser→Railway
+  // hop drops idle requests at ~50s (HTTP 499). Whitespace is legal before a
+  // JSON body, so a periodic space keeps every hop alive without changing
+  // the response shape. Set the type up front: once the first beat is written
+  // the headers are gone and res.json() can no longer add Content-Length.
+  res.set('Content-Type', 'application/json; charset=utf-8');
+  let heartbeat = setInterval(() => {
+    if (res.writable && !res.writableEnded && !res.destroyed) res.write(' ');
+  }, 10_000);
+  const stopHeartbeat = () => {
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
+  };
+  // The browser may have walked away; the work is saved either way.
+  const finish = (body) => {
+    if (!res.writableEnded && !res.destroyed) res.end(body);
+  };
+
   try {
     const result = await novels.generate(req.params.id, req.body ?? {});
+    stopHeartbeat();
     console.log(`[novel] ${result.project.id.slice(0, 8)} ${req.body?.node ?? '?'} ${result.elapsedMs}ms`);
-    res.json(result);
+    finish(JSON.stringify(result));
   } catch (err) {
-    next(err);
+    stopHeartbeat();
+    if (!res.headersSent) {
+      next(err);
+      return;
+    }
+    // Headers are already on the wire, so report the failure in-band and let
+    // the client rethrow it.
+    finish(JSON.stringify({
+      error: err.message || '生成失败',
+      status: err.status ?? 500
+    }));
   }
 });
 

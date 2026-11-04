@@ -618,6 +618,18 @@ function endBusy() {
   if (chapterButton) chapterButton.disabled = Boolean(prereqReason('chapter', state.activeChapter));
 }
 
+// The generate route holds the connection open with whitespace heartbeats, so
+// headers are already flushed when the model fails. Such failures arrive as a
+// normal 200 body of the form { error, status } instead of an HTTP error.
+function unwrapGeneration(data) {
+  if (data?.error) {
+    const err = new Error(data.error);
+    err.status = data.status;
+    throw err;
+  }
+  return data;
+}
+
 async function generateNode(node) {
   const reason = prereqReason(node);
   if (reason) {
@@ -627,10 +639,10 @@ async function generateNode(node) {
   const label = `正在生成${stageInfo(node).label}`;
   if (!beginBusy(label)) return;
   try {
-    const data = await api(`/api/novels/${state.project.id}/generate`, {
+    const data = unwrapGeneration(await api(`/api/novels/${state.project.id}/generate`, {
       method: 'POST',
       body: { node }
-    });
+    }));
     state.project = data.project;
     state.stage = node;
     renderAll();
@@ -665,10 +677,10 @@ async function generateChapter() {
 
   if (!beginBusy(`正在写第 ${index} 章`)) return;
   try {
-    const data = await api(`/api/novels/${state.project.id}/generate`, {
+    const data = unwrapGeneration(await api(`/api/novels/${state.project.id}/generate`, {
       method: 'POST',
       body: { node: 'chapter', chapter: index }
-    });
+    }));
     state.project = data.project;
     state.stage = 'writing';
     state.version = 0;
