@@ -21,12 +21,13 @@
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
 | 恢复 | pod 不在或原机器没空卡时，删除旧 pod 按 payload 新租一台（后台自动重建每小时最多 2 次，手动启动不受限） |
 | 短剧 | 故事原文 → DeepSeek 拆镜 + 资产清单 → 补图 / 选图 → 每镜最终提示词（可手改、可复制）→ 外部生成 → 逐镜回传 mp4 → ffmpeg 拼接成片；另有自动逐镜生成 + 拼接的兼容模式 |
+| 小说 | 一句话创意 → 总纲 → 人物表 → 卷纲 → 章纲 → 逐章正文；每个节点都能手改，每次生成都会把前文按聊天顺序重放，写偏了可以只重写一章，最后导出 Markdown |
 
 分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–12 秒（12 秒是 H3 节点的硬上限），步数夹在 4–40。
 
 ## 界面
 
-顶栏固定三块：**快速生成 · 短剧 · 资产库**，右侧是 GPU 状态胶囊（点开看显存 / 运行时长 / 估算费用，并启停 pod）、设置与退出；窄屏收进「菜单」。登录后进入上次停留的页签。
+顶栏固定四块：**快速生成 · 短剧 · 小说 · 资产库**，右侧是 GPU 状态胶囊（点开看显存 / 运行时长 / 估算费用，并启停 pod）、设置与退出；窄屏收进「菜单」。登录后进入上次停留的页签。
 
 - **快速生成**：提示词编辑器 + 参考素材 + 折叠的参数面板；「开始生成」在底部粘性操作栏，滚到哪都看得到，`Ctrl / ⌘ + Enter` 也能提交。任务队列显示提示词摘要、阶段进度和取消按钮。
 - **短剧**：项目列表与项目工作区分离。列表页管资产库、新建项目和历史项目；点开项目进入独立工作区，只显示当前阶段。顶部阶段条可回看已完成阶段（只读），未来的阶段锁定；底部粘性操作栏给出下一步按钮，以及不能点的原因（缺图、缺提示词、还有镜头没回传…）。
@@ -57,6 +58,27 @@
 
 **注意**：项目里的资产按种类 + 名字匹配。删除资产库记录后，资产清单会回到「缺图」；六视图角色板只上传一张图，提示词会要求按本镜景别 / 机位选取对应视图。自动模式开始生成时会把资产图片快照进项目，运行中的项目不受后续改名影响。
 
+## 小说工作台
+
+独立页面 `/novel`，数据单独存在 `/data/novels.json`，和短剧互不影响。
+
+1. **新建**：填一句话创意，按需改题材、受众、文风、主角、爽点、感情线、总字数 / 卷数 / 每卷章数 / 每章字数、视角、禁忌。默认 80 万字、8 卷、每卷 50 章；界面上会实时算出「按当前设置一共多少章、多少万字」。
+2. **故事总纲**：参考热门同类小说的设定和爽点，产出主线起承转合、分卷卷纲、反派升级节奏和爽点节奏表。
+3. **人物设定**：按出场顺序输出主要人物表（外貌锚点、说话方式、核心欲望、秘密、各卷状态变化、写崩禁忌）。
+4. **卷纲**：把第一卷拆成具体的章节事件、冲突、爽点和每章结尾钩子。V1 只生成第 1 卷；后续卷在 V1.5 接上。
+5. **章纲**：为第 1–20 章生成爆款标题、核心事件、伏笔和结尾钩子。表格会被解析出来，自动预填每章的标题和细纲；原始 Markdown 仍是唯一事实来源，手改表格后点保存会重新同步。
+6. **正文**：逐章生成 3000 字左右，按细纲写、起承转合、结尾留悬念。每章都能手改并自动保存（约 1.5 秒），也可以定稿。点「生成本章」前如果前面有章没写，会提醒；重新生成会覆盖当前正文并二次确认。
+
+**上下文怎么带过去**：生成不是把一堆字段塞进一条提示词，而是按聊天窗口的顺序重放——总纲提示词 / 总纲、人物提示词 / 人物表、卷纲、章纲，再按顺序放前面所有已写正文，最后才是本章提示词。所以提示词里写「按照以上设定」时，模型看到的和你在聊天里看到的顺序一致。写第 N 章时，第 N 章之前所有**已写**的章节都会带上；中间断章的章节会跳过并在界面提醒。每章右侧的「本章上下文」可以直接看到这次实际发送的完整消息和估算 token。
+
+**提示词**：每个节点都有一份默认模板，变量是 `{{genre}}`、`{{chapter}}` 这类占位符；项目里点「提示词」可以改当前项目的版本，改完只影响这个项目，点「恢复默认」再保存即可还原。模板和变量列表由 `GET /api/novels/:id/prompts` 返回。
+
+**模型与限制**：默认 `deepseek-v4-pro`（1M 上下文），正文走纯文本模式、不走 JSON mode；总纲类温度 0.8，正文 1.1。一次生成最长等 240 秒，前端会显示已等待秒数。没配 `DEEPSEEK_API_KEY` 时仍然可以建项目、手写设定和正文，只是生成按钮禁用。所有生成受 200 次/小时的独立限流保护（一部小说正常写 20 章也在这个范围内）。
+
+**导出**：工作区右上角「导出 .md」把总纲、人物、卷纲、章纲和全部已写正文拼成一个 Markdown 文件下载。
+
+V1 的范围是「一部小说、第一卷、前 20 章、一次写一章」；批量续写、多卷切换、全文一致性检查留给 V1.5。
+
 ## 本地跑（不需要 GPU）
 
 ```bash
@@ -66,7 +88,7 @@ npm install
 # 终端 1：假 ComfyUI（接受上传、返回 mp4；装了 ffmpeg 时返回真实 h264/aac 片段）
 npm run mock
 
-# 终端 2：假 DeepSeek（固定返回两镜分镜）
+# 终端 2：假 DeepSeek（短剧返回两镜分镜；小说返回确定性的总纲 / 人物 / 卷纲 / 章纲 / 正文）
 npm run mock-llm
 
 # 终端 3：平台，外部模式
@@ -243,6 +265,12 @@ IMAGE_POD_ID=<pod-id>
 | `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | 兼容网关或本地 mock |
 | `DEEPSEEK_MODEL` | 否 | `deepseek-chat` | 需要支持 JSON mode |
 | `DEEPSEEK_TIMEOUT_MS` | 否 | `90000` | 单次补全超时 |
+| `DEEPSEEK_NOVEL_MODEL` | 否 | `deepseek-v4-pro` | 小说生成模型；正文走纯文本模式 |
+| `DEEPSEEK_NOVEL_TEMPERATURE` | 否 | `1.1` | 小说正文温度 |
+| `DEEPSEEK_NOVEL_OUTLINE_TEMPERATURE` | 否 | `0.8` | 总纲 / 人物 / 卷纲 / 章纲温度 |
+| `DEEPSEEK_NOVEL_MAX_TOKENS` | 否 | `8192` | 设定类节点输出上限 |
+| `DEEPSEEK_NOVEL_CHAPTER_MAX_TOKENS` | 否 | `16384` | 单章正文输出上限 |
+| `DEEPSEEK_NOVEL_TIMEOUT_MS` | 否 | `240000` | 单次小说生成超时（最长 4 分钟） |
 | `DRAMA_MAX_SHOTS` | 否 | `10` | 单集镜头上限 |
 | `DRAMA_MAX_PROJECT_SECONDS` | 否 | `120` | 单集成片总时长硬上限（10 镜 × 12 秒）；节奏只做参考 |
 | `DRAMA_MAX_CHARACTERS` | 否 | `12` | 单个项目可选资产上限（角色 / 场景 / 道具） |
@@ -428,6 +456,18 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | GET | `/api/drama/projects/:id/shots/:sid/download` | 单镜下载 |
 | GET | `/api/drama/projects/:id/final/stream` | 成片播放 |
 | GET | `/api/drama/projects/:id/final/download` | 成片下载 |
+| GET | `/api/novels` | 小说摘要列表 + `{model, llmEnabled, ...}` 配置 |
+| POST | `/api/novels` | 新建小说，settings 字段见 `normalizeNovelSettings` |
+| GET | `/api/novels/:id` | 完整项目：settings、四个 artifact、章节、进度、stale 标记 |
+| PATCH | `/api/novels/:id` | 改书名 / settings；改每卷章数会重建章节槽位 |
+| DELETE | `/api/novels/:id` | 删除项目 |
+| PATCH | `/api/novels/:id/artifacts/:key` | `{raw}` 手改 `outline` / `characters` / `volume` / `chapterPlan`；章纲保存后同步章节标题和细纲 |
+| GET | `/api/novels/:id/prompts` | 默认模板、项目覆盖、变量列表 |
+| PATCH | `/api/novels/:id/prompts` | `{node, template}`；template 为空 = 删除覆盖 |
+| PATCH | `/api/novels/:id/chapters/:index` | `{title?, plan?, content?, status?}`，`status` 支持 `draft` / `final` |
+| GET | `/api/novels/:id/context?node=chapter&chapter=N` | 本次实际会发送的完整消息链、字符数和估算 token |
+| POST | `/api/novels/:id/generate` | `{node, chapter?}`；`node` 为 `outline` / `characters` / `volume` / `chapterPlan` / `chapter`，同步返回生成结果 |
+| GET | `/api/novels/:id/export` | 下载拼好的 Markdown |
 
 任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。手动工作台的项目保持 `draft`，由 `stage` 推进：`storyboard → assets → prompts → external → videos`；点「合成成片」时项目短暂进入 `assembling`，成功后 `done`，失败则为 `failed` 并保留已回传的镜头。外部生成阶段仍可返回修改提示词；已回传视频的镜头提示词锁定，删除该镜视频后可改。合成成片存在 `/data/drama/final/<项目 id>.mp4`，回传镜头存在 `/data/drama/clips/<项目 id>/<镜头 id>.mp4`。
 
@@ -457,12 +497,15 @@ src/lib/drama.js       短剧项目状态机、持久化、重启对账、校验
 src/lib/drama-runner.js 逐镜生成、取消、失败重试、ffmpeg 合成
 src/lib/drama-schema.js 分镜 JSON 解析、夹取、镜头编辑校验（纯函数）
 src/lib/drama-refs.js  参考图分配、<Picture N> 提示词组装（纯函数）
-src/lib/llm.js         DeepSeek JSON mode 客户端
+src/lib/novel.js       小说项目持久化、五阶段生成、上下文预览、Markdown 导出
+src/lib/novel-prompts.js 小说模板与变量、章纲表格解析、聊天式消息链重放（纯函数）
+src/lib/llm.js         DeepSeek 客户端（分镜走 JSON mode，小说正文走纯文本）
 src/lib/ffmpeg.js      ffprobe 探测、concat-copy、归一化重编（spawn、无 shell）
 src/lib/image-workflow.js  按 class_type 改写 Qwen 生图 API 图（纯函数）
 src/lib/image-gen.js   生图 pod 的 Comfy 客户端：唤醒、提交、轮询、取图
 src/lib/asset-images.js 资产图队列 + 提示词模板（六视图 / 场景 / 道具）
-public/              单页前端（lib.js 共用工具，drama.js 短剧页签）
+public/              单页前端（lib.js 共用工具，drama.js 短剧页签，
+                     novel.html / novel.js / novel.css 小说工作台）
 workflows/           api-base.json（已验证的 26 节点 API 图）、三个 pod 创建 payload、
                      qwen-image-2512-api.json（生图 API 图）、
                      qwen-image-{boot,models}.sh（两个 pod 启动脚本的可读版）

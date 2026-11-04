@@ -1,0 +1,249 @@
+// Prompt templates and message assembly for the novel workspace.
+//
+// The defaults below are deliberately close to the prompts the operator tuned
+// in chat. The platform only turns the fixed parts into variables and replays
+// the same assistant messages a chat window would keep, so "按照以上设定"
+// sees exactly the outlines, cast and previous chapters that came before.
+
+export const PROMPT_NODES = ['outline', 'characters', 'volume', 'chapterPlan', 'chapter'];
+
+export const PROMPT_VARIABLES = {
+  outline: [
+    'genre', 'audience', 'tone', 'styleSample', 'reference', 'protagonist',
+    'mainline', 'hooks', 'hookDensity', 'romance', 'villainTiers', 'taboos',
+    'pov', 'targetWordsWan', 'volumes', 'chaptersPerVolume', 'wordsPerChapter'
+  ],
+  characters: ['maxCharacters', 'volumes'],
+  volume: ['volume', 'volumes', 'chaptersPerVolume', 'partsPerVolume', 'chaptersPerPart', 'targetWordsWan'],
+  chapterPlan: ['fromChapter', 'toChapter', 'wordsPerChapter'],
+  chapter: ['chapter', 'titleLine', 'words', 'plan', 'openingNote']
+};
+
+export const DEFAULT_PROMPTS = {
+  outline: `请参考网络热门{{genre}}类小说的设定和剧情爽点，帮我写一部小说。
+
+基础设定：
+- 主角：{{protagonist}}
+- 主线类型：{{mainline}}
+- 爽点类型：{{hooks}}；爽点密度：每章约 {{hookDensity}} 个
+- 感情线占比：{{romance}}
+- 反派层级：{{villainTiers}} 层
+- 体量：{{targetWordsWan}} 万字，共 {{volumes}} 卷，每卷 {{chaptersPerVolume}} 章，每章约 {{wordsPerChapter}} 字
+- 文风：{{tone}}；目标读者：{{audience}}
+- 叙事视角：{{pov}}
+{{taboosLine}}
+{{referenceLine}}
+{{styleSampleBlock}}
+
+请生成故事大纲，必须包含：
+1. 一句话卖点
+2. 两句话简介
+3. 主线：起、承、转、合四个阶段
+4. {{volumes}} 卷卷纲：每卷写清本卷目标、主要冲突、关键转折、卷末钩子
+5. 反派与升级节奏
+6. 爽点节奏表：列出每一卷的主要爽点类型，避免连续重复`,
+
+  characters: `请按照以上大纲，帮我设计故事主要出场人物设定。
+
+要求：
+- 按人物首次出场和故事发展顺序排列
+- 主要人物不超过 {{maxCharacters}} 人，覆盖主角、核心配角、各层级反派
+- 以表格输出，列：姓名、身份/职业、首次出场章、外貌锚点、性格与说话方式、核心欲望、秘密、与主角关系、各卷状态变化、写崩禁忌
+- 同名人物全书使用完全相同的名字，不要制造只出现一次的工具人
+- 与大纲中的主线、爽点、感情线保持一致`,
+
+  volume: `按照以上设定，这本小说共 {{volumes}} 卷，每卷 {{chaptersPerVolume}} 章，总字数约 {{targetWordsWan}} 万字。
+请重新生成第 {{volume}} 卷的大纲：
+
+- 本卷分为 {{partsPerVolume}} 个部分，每部分 {{chaptersPerPart}} 章
+- 以表格输出，列：章、标题、一句话事件、核心冲突、爽点、结尾钩子、出场人物、埋设或回收的伏笔
+- 不需要展开章节正文，但每一章都必须有一句话事件和具体的结尾钩子，供后续写正文使用
+- 本卷最后 3 章要为下一卷留下交接状态
+- 与主线和其他卷的卷纲保持一致，不要另起支线`,
+
+  chapterPlan: `按照以上设定，输出第 {{fromChapter}} 到第 {{toChapter}} 章的内容设定和爆款标题，以表格形式输出。
+
+表格列：章、爆款标题、核心事件、冲突/爽点、出场人物、必须回收的伏笔、必须埋设的伏笔、结尾钩子、预计字数。
+
+要求：
+- 标题要有网文点击欲，但必须和本章实际事件一致，不能货不对板
+- 每章只讲一个主要事件，结尾钩子要具体到一个动作、一句话或一个新信息
+- 与卷纲中对应章节的设定一致，不要另起支线
+- 爽点类型要和前后章错开，避免连续重复`,
+
+  chapter: `按照以上设定，输出第 {{chapter}} 章{{titleLine}}的内容，字数 {{words}} 字左右。
+
+本章细纲：
+{{plan}}
+
+写作要求：
+- 连贯前面的人物和剧情内容，严格遵循主线
+- 若出现偏离，自动纠正后再继续写
+- 内容要有起承转合，结尾留有悬念
+- 风格符合前面设定的背景和细节内容
+- 分段输出，只输出正文，不要写章节标题、说明或创作思路
+{{openingNote}}`
+};
+
+const trim = (value) => String(value ?? '').trim();
+
+/** Chinese web-novel "字数": every non-whitespace character. */
+export function countWords(text) {
+  return Array.from(String(text ?? '').replace(/\s+/g, '')).length;
+}
+
+function render(template, vars) {
+  return String(template ?? '').replace(/\{\{(\w+)\}\}/g, (_, key) => (
+    vars[key] === undefined || vars[key] === null ? '' : String(vars[key])
+  ));
+}
+
+function chapterAt(project, index) {
+  return (project.chapters ?? []).find((chapter) => chapter.index === index) ?? null;
+}
+
+/** Variables shared by one render pass. */
+export function novelVariables(project, { chapter = 1, chapterData = null } = {}) {
+  const settings = project.settings ?? {};
+  const data = chapterData ?? chapterAt(project, chapter);
+  const hooks = Array.isArray(settings.hooks) ? settings.hooks.filter(Boolean) : [];
+  const targetWords = Number(settings.targetWords) || 800_000;
+  const volumes = Math.max(1, Number(settings.volumes) || 8);
+  const chaptersPerVolume = Math.max(1, Number(settings.chaptersPerVolume) || 50);
+  const partsPerVolume = Math.max(1, Number(settings.partsPerVolume) || 2);
+  const styleSample = trim(settings.styleSample);
+  const reference = trim(settings.reference);
+  const taboos = trim(settings.taboos);
+  const title = trim(data?.title);
+
+  return {
+    genre: trim(settings.genre).replace(/类$/, '') || '职场',
+    audience: trim(settings.audience) || '女频',
+    tone: trim(settings.tone) || '轻松幽默',
+    styleSample,
+    styleSampleBlock: styleSample
+      ? `- 文风样本（只学语感，不要抄情节）：\n${styleSample}`
+      : '',
+    reference,
+    referenceLine: reference ? `- 参考作品：${reference}` : '',
+    protagonist: trim(settings.protagonist) || '一个从底层起步、被迫卷入冲突的普通人',
+    mainline: trim(settings.mainline) || '逆袭',
+    hooks: hooks.length ? hooks.join('、') : '打脸、身份反转、职场反杀',
+    hookDensity: Math.max(0, Number(settings.hookDensity) || 0),
+    romance: trim(settings.romance) || '20%',
+    villainTiers: Math.max(1, Number(settings.villainTiers) || 3),
+    taboos,
+    taboosLine: taboos ? `- 不能写的内容：${taboos}` : '',
+    pov: trim(settings.pov) || '第三人称',
+    maxCharacters: Math.max(1, Number(settings.maxCharacters) || 12),
+    targetWords,
+    targetWordsWan: Math.round(targetWords / 10_000),
+    volumes,
+    chaptersPerVolume,
+    partsPerVolume,
+    chaptersPerPart: Math.ceil(chaptersPerVolume / partsPerVolume),
+    wordsPerChapter: Math.max(500, Number(settings.wordsPerChapter) || 3000),
+    volume: Math.max(1, Number(project.artifacts?.volume?.volume) || 1),
+    fromChapter: Math.max(1, Number(project.artifacts?.chapterPlan?.from) || 1),
+    toChapter: Math.max(1, Number(project.artifacts?.chapterPlan?.to) || 20),
+    chapter: Math.max(1, Number(chapter) || 1),
+    titleLine: title ? `《${title}》` : '',
+    words: Math.max(500, Number(settings.wordsPerChapter) || 3000),
+    plan: trim(data?.plan) || `（按上面的章纲表第 ${chapter} 章执行，不要另起支线）`,
+    openingNote: Number(chapter) === 1
+      ? '- 这是第一章：前 300 字内出现主角、目标和第一个冲突，尽快给读者一个继续读的理由'
+      : ''
+  };
+}
+
+function promptFor(project, node, vars) {
+  const custom = trim(project.promptOverrides?.[node]);
+  return render(custom || DEFAULT_PROMPTS[node], vars);
+}
+
+/**
+ * Rebuild the chat a reader would see. Every artifact is an assistant turn;
+ * chapter N replays every written chapter before it, then asks for N.
+ */
+export function buildNovelMessages(project, node, { chapter = null } = {}) {
+  if (!PROMPT_NODES.includes(node)) throw new Error(`未知节点：${node}`);
+  const messages = [];
+  const say = (role, content, meta = {}) => {
+    if (trim(content)) messages.push({ role, content: String(content), ...meta });
+  };
+
+  const baseVars = novelVariables(project);
+  say('user', promptFor(project, 'outline', baseVars), { node: 'outline' });
+  if (node === 'outline') return messages;
+
+  say('assistant', project.artifacts?.outline?.raw, { node: 'outline' });
+  say('user', promptFor(project, 'characters', baseVars), { node: 'characters' });
+  if (node === 'characters') return messages;
+
+  say('assistant', project.artifacts?.characters?.raw, { node: 'characters' });
+  say('user', promptFor(project, 'volume', baseVars), { node: 'volume' });
+  if (node === 'volume') return messages;
+
+  say('assistant', project.artifacts?.volume?.raw, { node: 'volume' });
+  say('user', promptFor(project, 'chapterPlan', baseVars), { node: 'chapterPlan' });
+  if (node === 'chapterPlan') return messages;
+
+  say('assistant', project.artifacts?.chapterPlan?.raw, { node: 'chapterPlan' });
+  if (node !== 'chapter') return messages;
+
+  const target = Math.max(1, Number(chapter) || 1);
+  const previous = (project.chapters ?? [])
+    .filter((item) => item.index < target && trim(item.content))
+    .sort((a, b) => a.index - b.index);
+  for (const item of previous) {
+    say('user', promptFor(project, 'chapter', novelVariables(project, {
+      chapter: item.index,
+      chapterData: item
+    })), { node: 'chapter', chapter: item.index });
+    say('assistant', item.content, { node: 'chapter', chapter: item.index });
+  }
+  say('user', promptFor(project, 'chapter', novelVariables(project, {
+    chapter: target,
+    chapterData: chapterAt(project, target)
+  })), { node: 'chapter', chapter: target });
+  return messages;
+}
+
+/**
+ * Best-effort parse of the chapter-plan table. The raw table stays the source
+ * of truth; this is only used to prefill titles and the per-chapter plan.
+ */
+export function parseChapterPlan(raw) {
+  const rows = new Map();
+  for (const line of String(raw ?? '').replace(/\r/g, '').split('\n')) {
+    const text = line.trim();
+    if (!text) continue;
+
+    if (text.startsWith('|')) {
+      const cells = text
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((cell) => cell.trim());
+      if (cells.length < 2) continue;
+      const match = cells[0].match(/^(?:第)?\s*(\d+)\s*章?$/);
+      if (!match) continue;
+      const index = Number(match[1]);
+      if (!index || rows.has(index)) continue;
+      const title = cells[1] === '—' ? '' : cells[1];
+      const detail = cells.slice(2).filter((cell) => cell && cell !== '—').join('；');
+      rows.set(index, { index, title, detail });
+      continue;
+    }
+
+    const listed = text.match(/^(?:第)?\s*(\d+)\s*[.、章]\s*(.+)$/);
+    if (listed) {
+      const index = Number(listed[1]);
+      if (!index || rows.has(index)) continue;
+      rows.set(index, { index, title: listed[2].trim(), detail: '' });
+    }
+  }
+  return [...rows.values()].sort((a, b) => a.index - b.index);
+}
+
+export { render as renderNovelTemplate };

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>小说创作 · MiniMax H3</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/novel.css">
+</head>
+<body>
+
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <h1>小说创作</h1>
+    <p class="muted">输入访问密码</p>
+    <input id="password" type="password" name="password" autocomplete="current-password" required placeholder="访问密码">
+    <button type="submit" class="primary">进入</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">MiniMax H3 <span>生成台</span></a>
+      <nav id="novel-nav" class="nav" aria-label="主导航">
+        <a class="nav-link" href="/">返回工作台</a>
+        <a class="nav-link active" href="/novel" aria-current="page">小说</a>
+        <a class="nav-link" href="/assets">资产库</a>
+      </nav>
+      <button id="novel-logout" class="btn ghost sm" type="button">退出</button>
+      <button id="novel-menu" class="btn ghost sm menu-toggle" type="button" aria-expanded="false" aria-controls="novel-nav">菜单</button>
+    </div>
+  </header>
+
+  <main class="novel-page">
+    <section id="novel-list-view" class="novel-list-view">
+      <div class="novel-hero">
+        <div>
+          <h1>小说创作</h1>
+          <p class="muted">一句话创意 → 故事大纲 → 人物 → 卷纲 → 章纲 → 正文。每一步都能改，改完再往下写。</p>
+        </div>
+        <button id="novel-new" class="btn primary" type="button">＋ 新建小说</button>
+      </div>
+      <p id="novel-list-status" class="muted tiny"></p>
+      <div id="novel-projects" class="novel-projects"></div>
+    </section>
+
+    <section id="novel-workspace" class="novel-workspace hidden">
+      <div class="novel-head card">
+        <div class="novel-head-main">
+          <button id="novel-back" class="btn ghost sm" type="button">← 全部小说</button>
+          <div>
+            <h1 id="novel-title" tabindex="-1">小说</h1>
+            <p id="novel-meta" class="muted tiny"></p>
+          </div>
+        </div>
+        <div class="novel-head-actions">
+          <button id="novel-settings" class="btn ghost sm" type="button">设置</button>
+          <button id="novel-export" class="btn ghost sm" type="button">导出 .md</button>
+          <button id="novel-delete" class="btn ghost sm danger" type="button">删除</button>
+        </div>
+      </div>
+      <p id="novel-status" class="novel-status"></p>
+      <div class="novel-layout">
+        <aside class="novel-side card">
+          <div class="card-head"><h2>创作进度</h2></div>
+          <nav id="novel-stepper" class="novel-stepper" aria-label="创作步骤"></nav>
+          <div id="novel-chapters" class="novel-chapters"></div>
+        </aside>
+        <section id="novel-main" class="novel-main"></section>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="novel-create-dialog" class="modal hidden">
+  <div class="modal-box novel-dialog">
+    <div class="card-head">
+      <h3 id="novel-create-title">新建小说</h3>
+      <button class="btn ghost sm" type="button" data-close="novel-create-dialog">关闭</button>
+    </div>
+    <form id="novel-create-form">
+      <label class="field">
+        <span>书名（可留空）</span>
+        <input name="title" maxlength="100" placeholder="留空则用一句话创意生成">
+      </label>
+      <label class="field">
+        <span>一句话创意 <b>*</b></span>
+        <textarea name="brief" rows="3" required placeholder="例如：被裁员的女主意外拿到总监的把柄，从实习生一路逆袭成公司真正的掌权人。"></textarea>
+      </label>
+      <div class="novel-form-grid">
+        <label class="field"><span>题材</span><input name="genre" maxlength="40" value="职场"></label>
+        <label class="field"><span>受众</span><input name="audience" maxlength="40" value="女频"></label>
+        <label class="field"><span>文风</span><input name="tone" maxlength="80" value="轻松幽默"></label>
+        <label class="field"><span>主线类型</span><input name="mainline" maxlength="80" value="逆袭"></label>
+      </div>
+      <label class="field">
+        <span>主角设定</span>
+        <textarea name="protagonist" rows="2" placeholder="姓名、身份、起点、底线、金手指（可留空）"></textarea>
+      </label>
+      <label class="field">
+        <span>文风样本（2–3 段，只学语感）</span>
+        <textarea name="styleSample" rows="4" placeholder="贴几段你想要的文风，模型会照着这个语感写。"></textarea>
+      </label>
+      <div class="novel-form-grid">
+        <label class="field"><span>爽点类型（逗号分隔）</span><input name="hooks" value="打脸,身份反转,职场反杀"></label>
+        <label class="field"><span>感情线占比</span><input name="romance" maxlength="40" value="20%"></label>
+        <label class="field"><span>爽点密度（每章）</span><input name="hookDensity" type="number" min="0" max="5" value="2"></label>
+        <label class="field"><span>反派层级</span><input name="villainTiers" type="number" min="1" max="6" value="3"></label>
+      </div>
+      <div class="novel-form-grid">
+        <label class="field"><span>总字数（万）</span><input name="targetWordsWan" type="number" min="1" max="500" value="80"></label>
+        <label class="field"><span>卷数</span><input name="volumes" type="number" min="1" max="30" value="8"></label>
+        <label class="field"><span>每卷章数</span><input name="chaptersPerVolume" type="number" min="1" max="200" value="50"></label>
+        <label class="field"><span>每章字数</span><input name="wordsPerChapter" type="number" min="500" max="20000" value="3000"></label>
+      </div>
+      <div class="novel-form-grid">
+        <label class="field"><span>每卷部分数</span><input name="partsPerVolume" type="number" min="1" max="5" value="2"></label>
+        <label class="field"><span>主要人物上限</span><input name="maxCharacters" type="number" min="1" max="60" value="12"></label>
+        <label class="field"><span>叙事视角</span><input name="pov" maxlength="40" value="第三人称"></label>
+        <label class="field"><span>标题风格</span><input name="titleStyle" maxlength="40" value="悬念式"></label>
+      </div>
+      <p id="novel-volume-hint" class="muted tiny"></p>
+      <label class="field">
+        <span>不能写的内容</span>
+        <textarea name="taboos" rows="2" placeholder="例如：不写违法手段、不写真实公司名、主角不能主动害人（可留空）"></textarea>
+      </label>
+      <p id="novel-create-error" class="error tiny"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" data-close="novel-create-dialog">取消</button>
+        <button id="novel-create-submit" type="submit" class="btn primary">创建并开始</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="novel-prompt-dialog" class="modal hidden">
+  <div class="modal-box novel-dialog">
+    <div class="card-head">
+      <h3 id="novel-prompt-title">提示词</h3>
+      <button class="btn ghost sm" type="button" data-close="novel-prompt-dialog">关闭</button>
+    </div>
+    <p class="muted tiny">可用变量：<span id="novel-prompt-vars"></span></p>
+    <textarea id="novel-prompt-text" class="novel-prompt-text" rows="18" spellcheck="false"></textarea>
+    <p id="novel-prompt-error" class="error tiny"></p>
+    <div class="modal-actions">
+      <button id="novel-prompt-reset" class="btn ghost" type="button">恢复默认</button>
+      <button id="novel-prompt-save" class="btn primary" type="button">保存提示词</button>
+    </div>
+  </div>
+</div>
+
+<div id="novel-context-dialog" class="modal hidden">
+  <div class="modal-box novel-dialog novel-dialog-wide">
+    <div class="card-head">
+      <h3>本章上下文</h3>
+      <button class="btn ghost sm" type="button" data-close="novel-context-dialog">关闭</button>
+    </div>
+    <p id="novel-context-summary" class="muted tiny"></p>
+    <div id="novel-context-list" class="novel-context-list"></div>
+  </div>
+</div>
+
+<div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+<script src="/novel.js" type="module"></script>
+</body>
+</html>

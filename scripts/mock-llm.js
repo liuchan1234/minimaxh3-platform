@@ -81,6 +81,78 @@ function directorReply(messages) {
   };
 }
 
+/** Deterministic prose for the novel workspace (plain text, no JSON mode). */
+function novelReply(messages) {
+  const lastUser = [...(messages ?? [])].reverse()
+    .find((message) => message.role === 'user')?.content ?? '';
+
+  const chapter = lastUser.match(/输出第\s*(\d+)\s*章/);
+  if (chapter) {
+    const index = Number(chapter[1]);
+    const paragraphs = Array.from({ length: 14 }, (_, position) => (
+      `第${index}章第${position + 1}段：林晚把文件夹合上，会议室里安静得能听见空调声。`
+      + '她抬头看向对面的人，把刚才那句话又重复了一遍，语速不快，却没有人再接话。'
+      + '窗外天色沉下来，桌上的手机亮了一下，屏幕上是总监发来的三个字：来我办公室。'
+      + '她收起手机，站起身，椅子在地板上划出很短的一声。'
+    ));
+    return paragraphs.join('\n\n');
+  }
+
+  if (/爆款标题/.test(lastUser)) {
+    const rows = Array.from({ length: 20 }, (_, position) => {
+      const index = position + 1;
+      return `| ${index} | 第${index}章标题 | 第${index}章核心事件 | 打脸 | 林晚、总监 | 无 | 新伏笔${index} | 门外传来一句话 | 3000 |`;
+    });
+    return ['| 章 | 爆款标题 | 核心事件 | 冲突/爽点 | 出场人物 | 必须回收的伏笔 | 必须埋设的伏笔 | 结尾钩子 | 预计字数 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- |', ...rows].join('\n');
+  }
+
+  if (/卷的大纲/.test(lastUser)) {
+    const rows = Array.from({ length: 50 }, (_, position) => {
+      const index = position + 1;
+      return `| ${index} | 第${index}章标题 | 第${index}章一句话事件 | 职场冲突 | 当众反击 | 林晚、总监 | 无 | 新伏笔${index} | 门外站着总监 |`;
+    });
+    return ['| 章 | 标题 | 一句话事件 | 核心冲突 | 爽点 | 结尾钩子 | 出场人物 | 埋设或回收的伏笔 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |', ...rows].join('\n');
+  }
+
+  if (/主要出场人物/.test(lastUser)) {
+    return [
+      '| 姓名 | 身份/职业 | 首次出场章 | 外貌锚点 | 性格与说话方式 | 核心欲望 | 秘密 | 与主角关系 | 各卷状态变化 | 写崩禁忌 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      '| 林晚 | 实习生 | 1 | 短发、左眉有疤 | 冷静、说话短 | 拿回母亲的公司 | 她记得前世 | 主角 | 逐卷升职 | 不能恋爱脑 |',
+      '| 顾沉 | 总监 | 1 | 金丝眼镜 | 温和、话里有话 | 保住职位 | 数据造假 | 上司/对手 | 逐卷失势 | 不能突然洗白 |',
+      '| 苏曼 | 人事经理 | 2 | 红唇、高跟鞋 | 热情、爱打听 | 升合伙人 | 收过回扣 | 表面盟友 | 逐卷反目 | 不能真心帮忙 |'
+    ].join('\n');
+  }
+
+  return [
+    '# 一句话卖点',
+    '被裁员的女主重回入职第一天，从实习生一路逆袭成公司掌权人。',
+    '',
+    '## 两句话简介',
+    '林晚被当成替罪羊赶出公司，醒来却回到入职第一天。',
+    '她决定不再忍，让每一个踩过她的人付出代价。',
+    '',
+    '## 主线',
+    '起：林晚重回实习期，摸清公司派系。',
+    '承：她借项目翻身，成为总监眼中钉。',
+    '转：数据造假案爆发，她被迫站队。',
+    '合：她拿到证据，成为真正掌权人。',
+    '',
+    '## 八卷卷纲',
+    ...Array.from({ length: 8 }, (_, position) => (
+      `第${position + 1}卷：林晚拿下第${position + 1}个关键项目，对手层级升级，卷末留下新证据。`
+    )),
+    '',
+    '## 反派与升级节奏',
+    '从同组实习生到总监，再到公司背后的资本方，每卷抬高一级。',
+    '',
+    '## 爽点节奏表',
+    '每卷安排两次当众打脸、一次身份反转，避免连续重复。'
+  ].join('\n');
+}
+
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -97,7 +169,30 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     let parsed = {};
     try { parsed = JSON.parse(body); } catch { /* ignore */ }
-    const isDirector = (parsed.messages ?? []).some((message) => (
+    const messages = parsed.messages ?? [];
+    // Novel turns are plain prose with no system prompt; storyboard turns
+    // always carry one, so this is enough to keep the two mocks apart.
+    const isNovel = Array.isArray(messages)
+      && messages.length > 0
+      && !messages.some((message) => message.role === 'system')
+      && !parsed.response_format;
+    if (isNovel) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'mock-novel',
+        object: 'chat.completion',
+        model: parsed.model ?? 'mock',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: novelReply(messages) },
+          finish_reason: 'stop'
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 200 }
+      }));
+      return;
+    }
+
+    const isDirector = messages.some((message) => (
       message.role === 'system' && String(message.content).includes('drama director and H3 prompt writer')
     ));
     if (isDirector) {

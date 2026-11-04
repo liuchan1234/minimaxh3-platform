@@ -37,14 +37,21 @@ export class DeepSeekClient {
     return Boolean(this.apiKey);
   }
 
-  async complete({ messages, temperature = 0.7, maxTokens = this.maxTokens, timeoutMs = this.timeoutMs } = {}) {
+  async complete({
+    messages,
+    temperature = 0.7,
+    maxTokens = this.maxTokens,
+    timeoutMs = this.timeoutMs,
+    // Storyboards ask for JSON; prose must not be wrapped in a JSON string.
+    json = true
+  } = {}) {
     if (!this.enabled) throw new LlmError('服务端未配置 DEEPSEEK_API_KEY', 503);
     if (!Array.isArray(messages) || !messages.length) throw new LlmError('缺少对话内容', 500);
 
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return await this.once({ messages, temperature, maxTokens, timeoutMs });
+        return await this.once({ messages, temperature, maxTokens, timeoutMs, json });
       } catch (err) {
         lastError = err;
         if (err.retryable && attempt === 0) continue;
@@ -54,7 +61,16 @@ export class DeepSeekClient {
     throw lastError ?? new LlmError('模型调用失败');
   }
 
-  async once({ messages, temperature, maxTokens, timeoutMs = this.timeoutMs }) {
+  async once({ messages, temperature, maxTokens, timeoutMs = this.timeoutMs, json = true }) {
+    const body = {
+      model: this.model,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      stream: false
+    };
+    if (json) body.response_format = { type: 'json_object' };
+
     let response;
     try {
       response = await fetch(`${this.baseUrl}/chat/completions`, {
@@ -63,14 +79,7 @@ export class DeepSeekClient {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.apiKey}`
         },
-        body: JSON.stringify({
-          model: this.model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-          response_format: { type: 'json_object' },
-          stream: false
-        }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || this.timeoutMs))
       });
     } catch (err) {

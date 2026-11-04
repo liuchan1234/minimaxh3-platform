@@ -42,6 +42,7 @@ import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGen } from './lib/image-gen.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
+import { NovelManager } from './lib/novel.js';
 import { EXTENSIONS, MIME, decodeUploadName, looksLike, safeName } from './lib/media.js';
 import { R2 } from './lib/r2.js';
 import { RunPod } from './lib/runpod.js';
@@ -116,6 +117,16 @@ const config = {
     baseUrl: env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com',
     model: env.DEEPSEEK_MODEL ?? 'deepseek-chat',
     timeoutMs: Number(env.DEEPSEEK_TIMEOUT_MS ?? 90_000)
+  },
+  // The novel workspace uses a smarter model and a much longer deadline than
+  // storyboards: one chapter is 3000 Chinese characters, not a JSON blob.
+  novel: {
+    model: env.DEEPSEEK_NOVEL_MODEL ?? 'deepseek-v4-pro',
+    temperature: Number(env.DEEPSEEK_NOVEL_TEMPERATURE ?? 1.1),
+    outlineTemperature: Number(env.DEEPSEEK_NOVEL_OUTLINE_TEMPERATURE ?? 0.8),
+    maxTokens: Math.max(1024, Number(env.DEEPSEEK_NOVEL_MAX_TOKENS ?? 8192)),
+    chapterMaxTokens: Math.max(1024, Number(env.DEEPSEEK_NOVEL_CHAPTER_MAX_TOKENS ?? 16384)),
+    timeoutMs: Math.max(30_000, Number(env.DEEPSEEK_NOVEL_TIMEOUT_MS ?? 240_000))
   },
   // Asset image generation runs on its own pod: one Qwen image takes seconds,
   // while an H3 clip takes minutes, so sharing a GPU would stall both.
@@ -208,6 +219,18 @@ const promptDirector = new PromptDirector({ llm, config: config.drama });
 
 const drama = new DramaManager({ store, characters, config, promptDirector });
 const ffmpeg = new Ffmpeg(config.ffmpeg);
+
+// Novel chapters are plain prose, so they get their own client: no JSON mode,
+// a reasoning-capable model, and a deadline measured in minutes.
+const novelLlm = new DeepSeekClient({
+  apiKey: config.deepseek.apiKey,
+  baseUrl: config.deepseek.baseUrl,
+  model: config.novel.model,
+  timeoutMs: config.novel.timeoutMs,
+  maxTokens: config.novel.maxTokens
+});
+const novels = new NovelManager({ store, llm: novelLlm, config: config.novel });
+await novels.init();
 
 const imageGen = new ImageGen({
   runpod: imageRunpod,
@@ -324,6 +347,9 @@ const loginLimiter = createLimiter({ limit: 5, windowMs: 15 * 60 * 1000 });
 const uploadLimiter = createLimiter({ limit: 40, windowMs: 10 * 60 * 1000 });
 const jobLimiter = createLimiter({ limit: 60, windowMs: 60 * 60 * 1000 });
 const llmLimiter = createLimiter({ limit: 20, windowMs: 60 * 60 * 1000 });
+// One novel can legitimately call the model 20+ times in a session (outline,
+// cast, volume, 20 chapters), so this is a loop guard, not a budget.
+const novelLimiter = createLimiter({ limit: 200, windowMs: 60 * 60 * 1000 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true, storage: r2Configured ? 'r2' : 'local' }));
 
@@ -1796,9 +1822,126 @@ app.get('/api/drama/projects/:id/final/download', requireAuth, async (req, res) 
   sendVideo(res, drama.finalPath(project.id), filename);
 });
 
+// ---------------------------------------------------------------- novels
+
+app.get('/api/novels', requireAuth, (req, res) => {
+  res.json({ projects: novels.list(), config: novels.publicConfig() });
+});
+
+app.post('/api/novels', requireAuth, async (req, res, next) => {
+  try {
+    res.status(201).json({ project: await novels.create(req.body ?? {}) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/novels/:id', requireAuth, (req, res, next) => {
+  try {
+    res.json({ project: novels.publicProject(novels.require(req.params.id)) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/novels/:id', requireAuth, async (req, res, next) => {
+  try {
+    res.json({ project: await novels.update(req.params.id, req.body ?? {}) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/novels/:id', requireAuth, async (req, res, next) => {
+  try {
+    await novels.remove(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/novels/:id/artifacts/:key', requireAuth, async (req, res, next) => {
+  try {
+    res.json({
+      project: await novels.saveArtifact(req.params.id, req.params.key, req.body?.raw ?? '')
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/novels/:id/prompts', requireAuth, (req, res, next) => {
+  try {
+    res.json(novels.promptInfo(req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/novels/:id/prompts', requireAuth, async (req, res, next) => {
+  try {
+    res.json(await novels.savePrompt(req.params.id, req.body?.node, req.body?.template ?? ''));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/novels/:id/chapters/:index', requireAuth, async (req, res, next) => {
+  try {
+    res.json({
+      project: await novels.saveChapter(req.params.id, req.params.index, req.body ?? {})
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/novels/:id/context', requireAuth, (req, res, next) => {
+  try {
+    res.json(novels.context(req.params.id, {
+      node: req.query.node ?? 'chapter',
+      chapter: req.query.chapter ? Number(req.query.chapter) : null
+    }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/novels/:id/generate', requireAuth, async (req, res, next) => {
+  const limit = novelLimiter(req.ip);
+  if (!limit.ok) {
+    return res.status(429)
+      .set('Retry-After', String(limit.retryAfter))
+      .json({ error: '生成太频繁，请稍后再试' });
+  }
+  // A 3000-character chapter with reasoning can outlive Node's default
+  // request timeout; this one route opts out instead of raising it globally.
+  req.setTimeout(0);
+  try {
+    const result = await novels.generate(req.params.id, req.body ?? {});
+    console.log(`[novel] ${result.project.id.slice(0, 8)} ${req.body?.node ?? '?'} ${result.elapsedMs}ms`);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/novels/:id/export', requireAuth, (req, res, next) => {
+  try {
+    const { filename, markdown } = novels.exportProject(req.params.id);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.send(markdown);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ---------------------------------------------------------------- static
 
 app.get('/assets', (req, res) => res.sendFile(path.join(config.publicDir, 'assets.html')));
+app.get('/novel', (req, res) => res.sendFile(path.join(config.publicDir, 'novel.html')));
 // The UI files have no content hashes, so a one-hour max-age kept operators on
 // the previous build after a deploy. Revalidate instead (ETag → 304 is cheap).
 app.use(express.static(config.publicDir, { index: 'index.html', maxAge: 0, etag: true }));
