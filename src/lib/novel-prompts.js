@@ -85,6 +85,18 @@ export const DEFAULT_PROMPTS = {
 {{openingNote}}`
 };
 
+// Older chapters are compacted into one of these. It is a fixed, internal
+// prompt: it never becomes part of PROMPT_NODES and is not user-overridable.
+export const SUMMARY_PROMPT = `你是一名长篇小说编辑，负责把单章正文压缩成供后续写作使用的「前情摘要」。
+
+要求：
+1. 只输出一段摘要正文，不要标题、序号、Markdown、引号或创作说明。
+2. 长度控制在 150–250 个汉字，按事件发生的先后顺序概括本章。
+3. 必须保留：出场人物姓名及人物关系的变化、关键地点与关键物品、人物做出的重要决定和直接结果。
+4. 写明本章新埋下的伏笔、回收的旧伏笔和结尾钩子。
+5. 写明后续章节必须延续的状态，例如伤势、承诺、误会、身份暴露、债务、期限等。
+6. 只依据本章正文和细纲，不补充正文没有发生的情节，不评价文笔，不复述原句。`;
+
 const trim = (value) => String(value ?? '').trim();
 
 /** Chinese web-novel "字数": every non-whitespace character. */
@@ -161,11 +173,53 @@ function promptFor(project, node, vars) {
   return render(custom || DEFAULT_PROMPTS[node], vars);
 }
 
+/** How many previous chapters keep their full prose in the replay. */
+export const DEFAULT_RECENT_CHAPTERS = 10;
+
+function recentWindow(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_RECENT_CHAPTERS;
+  return Math.min(100, Math.max(1, Math.round(number)));
+}
+
+/** One line of long-range memory: the stored summary, or its plan fallback. */
+function summaryLine(chapter) {
+  const title = trim(chapter?.title);
+  const head = `【前情摘要】第 ${chapter.index} 章${title ? `《${title}》` : ''}：`;
+  const summary = trim(chapter?.summary);
+  if (summary) return `${head}${summary}`;
+  const plan = trim(chapter?.plan).slice(0, 800);
+  return plan
+    ? `${head}（摘要待生成）本章细纲：${plan}`
+    : `${head}（摘要待生成）本章暂无摘要与细纲，请依据前后章节保持人物和剧情连贯。`;
+}
+
+/** The one-turn prompt used to compact a chapter into its summary. */
+export function buildSummaryMessages(chapter) {
+  const title = trim(chapter?.title);
+  return [{
+    role: 'user',
+    content: `${SUMMARY_PROMPT}
+
+第 ${chapter?.index ?? '?'} 章${title ? `《${title}》` : ''}
+本章细纲：
+${trim(chapter?.plan) || '（无）'}
+
+本章正文：
+${trim(chapter?.content)}`
+  }];
+}
+
 /**
  * Rebuild the chat a reader would see. Every artifact is an assistant turn;
- * chapter N replays every written chapter before it, then asks for N.
+ * chapter N keeps the last `recentChapters` written chapters in full and
+ * replays everything older as a summary, then asks for N.
  */
-export function buildNovelMessages(project, node, { chapter = null } = {}) {
+export function buildNovelMessages(
+  project,
+  node,
+  { chapter = null, recentChapters = DEFAULT_RECENT_CHAPTERS } = {}
+) {
   if (!PROMPT_NODES.includes(node)) throw new Error(`未知节点：${node}`);
   const messages = [];
   const say = (role, content, meta = {}) => {
@@ -195,7 +249,25 @@ export function buildNovelMessages(project, node, { chapter = null } = {}) {
   const previous = (project.chapters ?? [])
     .filter((item) => item.index < target && trim(item.content))
     .sort((a, b) => a.index - b.index);
-  for (const item of previous) {
+  // "Recent" is positional, not index arithmetic: a gap never eats a slot.
+  const splitAt = Math.max(0, previous.length - recentWindow(recentChapters));
+  const older = previous.slice(0, splitAt);
+  const recent = previous.slice(splitAt);
+
+  if (older.length) {
+    say('user',
+      `以下是更早章节的前情摘要，用于保持人物、设定和剧情连贯；最近 ${recent.length} 章会以完整正文附在后面。摘要只用于回忆前情，不要当作正文续写。`,
+      { node: 'chapter', summary: true });
+    for (const item of older) {
+      say('user', summaryLine(item), {
+        node: 'chapter',
+        chapter: item.index,
+        summary: true
+      });
+    }
+  }
+
+  for (const item of recent) {
     say('user', promptFor(project, 'chapter', novelVariables(project, {
       chapter: item.index,
       chapterData: item

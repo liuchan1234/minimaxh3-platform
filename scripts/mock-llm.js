@@ -86,6 +86,13 @@ function novelReply(messages) {
   const lastUser = [...(messages ?? [])].reverse()
     .find((message) => message.role === 'user')?.content ?? '';
 
+  // Long-range memory recap: keep it short and chapter-specific.
+  if (/只输出一段摘要正文/.test(lastUser)) {
+    const index = Number(lastUser.match(/第\s*(\d+)\s*章/)?.[1]) || 0;
+    return `第${index}章前情摘要：林晚在会议室当众拆穿假数据，与顾沉彻底对立，`
+      + '并拿到录音笔这一关键证据；结尾她接到陌生短信，暗示母亲旧案另有知情人。';
+  }
+
   const chapter = lastUser.match(/输出第\s*(\d+)\s*章/);
   if (chapter) {
     const index = Number(chapter[1]);

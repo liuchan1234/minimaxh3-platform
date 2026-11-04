@@ -133,6 +133,100 @@ test('断层的章节不会进入消息链', () => {
   assert.deepEqual(assistantTexts, ['# 大纲', '# 人物', '# 第一卷', '# 章纲', '第一章正文']);
 });
 
+function longProject(count) {
+  const data = project();
+  data.artifacts.outline.raw = '# 大纲';
+  data.artifacts.characters.raw = '# 人物';
+  data.artifacts.volume.raw = '# 第一卷';
+  data.artifacts.chapterPlan.raw = '# 章纲';
+  data.chapters = Array.from({ length: count }, (_, position) => ({
+    index: position + 1,
+    title: `标题${position + 1}`,
+    plan: `细纲${position + 1}`,
+    planSource: '',
+    content: '',
+    status: 'draft',
+    updatedAt: 0,
+    summary: '',
+    summaryAt: 0
+  }));
+  return data;
+}
+
+test('超过窗口的章节按摘要重放，最近 10 章保留全文', () => {
+  const data = longProject(14);
+  for (let index = 1; index <= 13; index += 1) {
+    data.chapters[index - 1].content = `第${index}章正文`;
+  }
+  data.chapters[0].summary = '第一章摘要';
+  data.chapters[1].summary = '第二章摘要';
+  // Chapter 3 has no summary yet: its plan is the fallback.
+
+  const messages = buildNovelMessages(data, 'chapter', { chapter: 14 });
+  // 8 artifact messages + 1 header + 3 summaries + 10 full pairs + target.
+  assert.equal(messages.length, 33);
+  assert.equal(messages[8].summary, true);
+  assert.match(messages[8].content, /最近 10 章会以完整正文附在后面/);
+  assert.deepEqual(
+    messages.slice(9, 12).map((message) => message.chapter),
+    [1, 2, 3]
+  );
+  assert.ok(messages.slice(9, 12).every((message) => message.summary === true));
+  assert.match(messages[9].content, /【前情摘要】第 1 章《标题1》：第一章摘要/);
+  assert.match(messages[10].content, /第二章摘要/);
+  assert.match(messages[11].content, /（摘要待生成）本章细纲：细纲3/);
+  assert.equal(messages[12].role, 'user');
+  assert.equal(messages[13].content, '第4章正文');
+  assert.equal(messages[13].chapter, 4);
+  assert.equal(messages[13].summary, undefined);
+  assert.ok(!messages.some((message) => message.content === '第1章正文'));
+  assert.match(messages.at(-1).content, /输出第 14 章/);
+});
+
+test('recentChapters 可收紧到最近 2 章', () => {
+  const data = longProject(5);
+  for (let index = 1; index <= 4; index += 1) {
+    data.chapters[index - 1].content = `第${index}章正文`;
+  }
+  data.chapters[0].summary = '摘要一';
+  data.chapters[1].summary = '摘要二';
+
+  const messages = buildNovelMessages(data, 'chapter', {
+    chapter: 5,
+    recentChapters: 2
+  });
+  const summaries = messages.filter((message) => message.summary && message.chapter);
+  assert.deepEqual(summaries.map((message) => message.chapter), [1, 2]);
+  const assistantTexts = messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content);
+  assert.equal(assistantTexts.at(-1), '第4章正文');
+  assert.equal(assistantTexts.at(-2), '第3章正文');
+  assert.ok(!assistantTexts.includes('第1章正文'));
+});
+
+test('窗口按已写章节的位置计算，断章不占位', () => {
+  const data = longProject(7);
+  for (const index of [1, 2, 5, 6]) {
+    data.chapters[index - 1].content = `第${index}章正文`;
+  }
+  data.chapters[0].summary = '摘要一';
+  data.chapters[1].summary = '摘要二';
+
+  const messages = buildNovelMessages(data, 'chapter', {
+    chapter: 7,
+    recentChapters: 2
+  });
+  assert.deepEqual(
+    messages.filter((message) => message.summary && message.chapter).map((message) => message.chapter),
+    [1, 2]
+  );
+  const assistantTexts = messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content);
+  assert.deepEqual(assistantTexts.slice(-2), ['第5章正文', '第6章正文']);
+});
+
 test('项目级提示词覆盖会替换默认模板', () => {
   const data = project();
   data.promptOverrides.outline = '只写{{volumes}}卷的短大纲';

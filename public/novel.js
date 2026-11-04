@@ -687,7 +687,9 @@ async function generateChapter() {
     state.dirty = false;
     renderAll();
     endBusy();
-    toast(`第 ${index} 章已生成 · ${fmtElapsed(data.elapsedMs)}`);
+    const summarized = Number(data.summarized) || 0;
+    toast(`第 ${index} 章已生成 · ${fmtElapsed(data.elapsedMs)}`
+      + (summarized ? ` · 补 ${summarized} 章摘要` : ''));
   } catch (err) {
     endBusy();
     setStatus(err.message, 'error');
@@ -847,15 +849,25 @@ async function openContext(node, chapter = null) {
   openModal('novel-context-dialog');
   try {
     const data = await api(`/api/novels/${state.project.id}/context?${params}`);
+    // Only real chapter recaps count, not the one-line explanation above them.
+    const summaryChapters = new Set(
+      data.messages.filter((message) => message.summary && message.chapter)
+        .map((message) => message.chapter)
+    ).size;
+    const windowText = node === 'chapter'
+      ? ` · 最近 ${data.recentChapters ?? 10} 章全文`
+        + (summaryChapters ? ` · 更早 ${summaryChapters} 章摘要` : '')
+      : '';
     $('novel-context-summary').textContent =
-      `共 ${data.messages.length} 条消息 · ${data.totalChars} 字 · 估算 ${data.estimatedTokens} tokens`;
+      `共 ${data.messages.length} 条消息 · ${data.totalChars} 字 · 估算 ${data.estimatedTokens} tokens${windowText}`;
     $('novel-context-list').innerHTML = data.messages.map((message) => {
-      const role = ROLE_LABEL[message.role] ?? message.role;
+      const role = message.summary ? '前情摘要' : (ROLE_LABEL[message.role] ?? message.role);
+      const roleClass = message.summary ? 'summary' : message.role;
       const chapterText = message.chapter ? ` · 第 ${message.chapter} 章` : '';
       const nodeText = message.node ? ` · ${stageInfo(message.node).label}` : '';
       return `<details class="novel-context-item"${message.current ? ' open' : ''}>
         <summary>
-          <span class="novel-context-role ${message.role}">${role}</span>
+          <span class="novel-context-role ${roleClass}">${role}</span>
           <span>${escapeHtml(nodeText.replace(/^ · /, ''))}${chapterText}</span>
           <span class="muted tiny">${message.chars} 字${message.current ? ' · 本次请求' : ''}</span>
         </summary>

@@ -8,6 +8,7 @@ import {
   PROMPT_NODES,
   PROMPT_VARIABLES,
   buildNovelMessages,
+  buildSummaryMessages,
   countWords,
   parseChapterPlan
 } from './novel-prompts.js';
@@ -72,8 +73,16 @@ const emptyChapter = (index) => ({
   planSource: '',
   content: '',
   status: 'empty',
-  updatedAt: 0
+  updatedAt: 0,
+  // Long-range memory: a compact recap shown instead of the full prose once
+  // the chapter falls outside the recent window.
+  summary: '',
+  summaryAt: 0
 });
+
+// A single generation backfills at most this many summaries, so opening a
+// long-running project never turns one click into a half-hour request.
+const SUMMARY_BACKFILL_LIMIT = 24;
 
 function resizeChapters(project) {
   const target = Math.max(1, Math.min(200, Number(project.settings?.chaptersPerVolume) || 50));
@@ -136,8 +145,20 @@ export class NovelManager {
       chapterMaxTokens: 24_576,
       reasoningEffort: 'low',
       timeoutMs: 300_000,
+      // Long-range memory: keep this many previous chapters verbatim and
+      // compact everything older into per-chapter summaries.
+      recentChapters: 10,
+      summaryMaxTokens: 800,
+      summaryTemperature: 0.3,
+      summaryConcurrency: 3,
       ...config
     };
+    this.config.recentChapters = clampInt(this.config.recentChapters, 1, 100, 10);
+    this.config.summaryMaxTokens = clampInt(this.config.summaryMaxTokens, 128, 8192, 800);
+    this.config.summaryConcurrency = clampInt(this.config.summaryConcurrency, 1, 8, 3);
+    this.config.summaryTemperature = Number.isFinite(Number(this.config.summaryTemperature))
+      ? Number(this.config.summaryTemperature)
+      : 0.3;
     this.projects = [];
   }
 
@@ -174,6 +195,8 @@ export class NovelManager {
       chapter.content = String(chapter.content ?? '');
       chapter.status = chapter.status ?? (trim(chapter.content) ? 'draft' : 'empty');
       chapter.updatedAt = Number(chapter.updatedAt) || 0;
+      chapter.summary = String(chapter.summary ?? '');
+      chapter.summaryAt = Number(chapter.summaryAt) || 0;
     }
   }
 
@@ -234,7 +257,8 @@ export class NovelManager {
       model: this.config.model,
       llmEnabled: Boolean(this.llm?.enabled),
       temperature: this.config.temperature,
-      chapterMaxTokens: this.config.chapterMaxTokens
+      chapterMaxTokens: this.config.chapterMaxTokens,
+      recentChapters: this.config.recentChapters
     };
   }
 
@@ -356,6 +380,10 @@ export class NovelManager {
       contentChanged = content !== chapter.content;
       chapter.content = content;
     }
+    if (contentChanged) {
+      chapter.summary = '';
+      chapter.summaryAt = 0;
+    }
     chapter.updatedAt = Date.now();
     if (patch.status === 'final' && trim(chapter.content)) chapter.status = 'final';
     else if (patch.status === 'draft') chapter.status = 'draft';
@@ -366,6 +394,102 @@ export class NovelManager {
     project.updatedAt = Date.now();
     await this.persist();
     return this.publicProject(project);
+  }
+
+  /**
+   * Fill in summaries for written chapters older than the recent window.
+   * A failed summary never fails the chapter generation: it stays empty,
+   * gets logged, and is retried on the next run while the message builder
+   * falls back to the chapter plan.
+   */
+  async ensureSummaries(project, targetIndex) {
+    const written = (project.chapters ?? [])
+      .filter((item) => item.index < targetIndex && trim(item.content))
+      .sort((a, b) => a.index - b.index);
+    const older = written.slice(
+      0,
+      Math.max(0, written.length - this.config.recentChapters)
+    );
+    const missing = older.filter((item) => !trim(item.summary));
+    if (!missing.length) return { summarized: 0, failed: 0 };
+
+    // Newest first: chapters nearest the window matter most. The per-run
+    // limit keeps a long backlog from turning one click into a huge request.
+    const jobs = missing.slice(-SUMMARY_BACKFILL_LIMIT).map((chapter) => ({
+      chapter,
+      contentSnapshot: chapter.content
+    }));
+    const results = new Array(jobs.length);
+    let cursor = 0;
+
+    const worker = async () => {
+      for (;;) {
+        const position = cursor;
+        cursor += 1;
+        if (position >= jobs.length) return;
+        const { chapter, contentSnapshot } = jobs[position];
+        try {
+          const result = await this.llm.complete({
+            messages: buildSummaryMessages(chapter),
+            json: false,
+            stream: false,
+            // Short, non-streaming recap: no thinking budget, low temperature.
+            reasoningEffort: 'none',
+            temperature: this.config.summaryTemperature,
+            maxTokens: this.config.summaryMaxTokens,
+            timeoutMs: this.config.timeoutMs
+          });
+          results[position] = {
+            summary: trim(result?.content),
+            usage: result?.usage ?? {},
+            contentSnapshot
+          };
+        } catch (err) {
+          results[position] = { error: err };
+        }
+      }
+    };
+
+    await Promise.all(Array.from(
+      { length: Math.min(this.config.summaryConcurrency, jobs.length) },
+      worker
+    ));
+
+    let summarized = 0;
+    let failed = 0;
+    let dirty = false;
+    for (let position = 0; position < jobs.length; position += 1) {
+      const { chapter } = jobs[position];
+      const result = results[position];
+      if (!result || result.error || !result.summary) {
+        failed += 1;
+        const reason = result?.error?.message ?? '模型没有返回摘要';
+        console.error(`[novel] ${project.id.slice(0, 8)} summary ch.${chapter.index} failed: ${reason}`);
+        continue;
+      }
+      // The chapter was edited while the call was in flight; keep the old
+      // (now missing) summary and retry with the new text next time.
+      if (chapter.content !== result.contentSnapshot) {
+        failed += 1;
+        continue;
+      }
+      chapter.summary = result.summary;
+      chapter.summaryAt = Date.now();
+      project.usage = {
+        calls: (Number(project.usage?.calls) || 0) + 1,
+        promptTokens: (Number(project.usage?.promptTokens) || 0) + (Number(result.usage.prompt_tokens) || 0),
+        completionTokens: (Number(project.usage?.completionTokens) || 0) + (Number(result.usage.completion_tokens) || 0)
+      };
+      summarized += 1;
+      dirty = true;
+    }
+
+    if (dirty) {
+      project.updatedAt = Date.now();
+      await this.persist();
+    }
+    console.log(`[novel] ${project.id.slice(0, 8)} summaries=${summarized}${failed ? ` failed=${failed}` : ''}`);
+    return { summarized, failed };
   }
 
   async generate(id, { node, chapter = null } = {}) {
@@ -392,8 +516,21 @@ export class NovelManager {
       }
     }
 
-    const messages = buildNovelMessages(project, node, { chapter: chapterIndex });
     const startedAt = Date.now();
+    let summarized = 0;
+    if (node === 'chapter') {
+      try {
+        summarized = (await this.ensureSummaries(project, chapterIndex)).summarized;
+      } catch (err) {
+        // Long-range memory is an optimization; never block the chapter.
+        console.error(`[novel] ${project.id.slice(0, 8)} summary backfill failed: ${err.message}`);
+      }
+    }
+
+    const messages = buildNovelMessages(project, node, {
+      chapter: chapterIndex,
+      recentChapters: this.config.recentChapters
+    });
     const isChapter = node === 'chapter';
     const result = await this.llm.complete({
       messages,
@@ -416,6 +553,8 @@ export class NovelManager {
       target.content = content;
       target.status = 'draft';
       target.updatedAt = now;
+      target.summary = '';
+      target.summaryAt = 0;
     } else {
       project.artifacts[node].raw = content;
       project.artifacts[node].updatedAt = now;
@@ -439,6 +578,7 @@ export class NovelManager {
     return {
       project: this.publicProject(project),
       usage,
+      summarized,
       elapsedMs: Date.now() - startedAt
     };
   }
@@ -446,19 +586,24 @@ export class NovelManager {
   context(id, { node = 'chapter', chapter = null } = {}) {
     const project = this.require(id);
     if (!PROMPT_NODES.includes(node)) throw bad(400, '未知节点');
-    const messages = buildNovelMessages(project, node, { chapter });
+    const messages = buildNovelMessages(project, node, {
+      chapter,
+      recentChapters: this.config.recentChapters
+    });
     const totalChars = messages.reduce((sum, message) => sum + message.content.length, 0);
     return {
       messages: messages.map((message, index) => ({
         role: message.role,
         node: message.node ?? '',
         chapter: message.chapter ?? null,
+        summary: message.summary === true,
         chars: message.content.length,
         current: index === messages.length - 1,
         content: message.content
       })),
       totalChars,
-      estimatedTokens: Math.ceil(totalChars / 1.6)
+      estimatedTokens: Math.ceil(totalChars / 1.6),
+      recentChapters: this.config.recentChapters
     };
   }
 

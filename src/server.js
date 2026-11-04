@@ -134,7 +134,17 @@ const config = {
     reasoningEffort: ['none', 'low', 'high', 'max'].includes(env.DEEPSEEK_NOVEL_REASONING_EFFORT)
       ? env.DEEPSEEK_NOVEL_REASONING_EFFORT
       : 'low',
-    timeoutMs: Math.max(30_000, Number(env.DEEPSEEK_NOVEL_TIMEOUT_MS ?? 300_000))
+    timeoutMs: Math.max(30_000, Number(env.DEEPSEEK_NOVEL_TIMEOUT_MS ?? 300_000)),
+    // Long-range memory: keep the last N written chapters in full and compact
+    // older ones into per-chapter summaries (backfilled automatically).
+    recentChapters: Math.min(
+      100,
+      Math.max(1, Math.floor(Number(env.DEEPSEEK_NOVEL_RECENT_CHAPTERS ?? 10)) || 10)
+    ),
+    summaryMaxTokens: Math.min(
+      8192,
+      Math.max(128, Math.floor(Number(env.DEEPSEEK_NOVEL_SUMMARY_MAX_TOKENS ?? 800)) || 800)
+    )
   },
   // Asset image generation runs on its own pod: one Qwen image takes seconds,
   // while an H3 clip takes minutes, so sharing a GPU would stall both.

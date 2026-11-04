@@ -11,10 +11,21 @@ class FakeLlm {
     this.enabled = true;
     this.calls = [];
     this.replies = [];
+    this.failSummaryChapters = new Set();
   }
 
   async complete(params) {
     this.calls.push(params);
+    // Summaries are the only non-streaming novel calls.
+    if (params.stream === false) {
+      const prompt = params.messages?.[0]?.content ?? '';
+      const index = Number(prompt.match(/第\s*(\d+)\s*章/)?.[1]) || 0;
+      if (this.failSummaryChapters.has(index)) throw new Error('摘要调用失败');
+      return {
+        content: `第${index}章摘要`,
+        usage: { prompt_tokens: 5, completion_tokens: 8 }
+      };
+    }
     return {
       content: this.replies.shift() ?? '默认生成内容',
       usage: { prompt_tokens: 10, completion_tokens: 20 }
@@ -29,12 +40,12 @@ const PLAN_TABLE = [
   '| 2 | 第一次反击 | 当众拆穿假数据 | 录音笔亮了 |'
 ].join('\n');
 
-async function setup() {
+async function setup(config = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-novel-'));
   const store = new Store(dir);
   await store.init();
   const llm = new FakeLlm();
-  const manager = new NovelManager({ store, llm });
+  const manager = new NovelManager({ store, llm, config });
   await manager.init();
   return {
     dir, manager, llm,
@@ -48,6 +59,18 @@ async function generateAllArtifacts(manager, llm) {
   await manager.generate(manager.projects[0].id, { node: 'characters' });
   await manager.generate(manager.projects[0].id, { node: 'volume' });
   return manager.generate(manager.projects[0].id, { node: 'chapterPlan' });
+}
+
+/** Hand-write chapters 1..count so no chapter-generation calls are consumed. */
+async function seedChapters(manager, count) {
+  const id = manager.projects[0].id;
+  for (let index = 1; index <= count; index += 1) {
+    await manager.saveChapter(id, index, {
+      title: `第${index}章`,
+      plan: `细纲${index}`,
+      content: `第${index}章正文`
+    });
+  }
 }
 
 test('新建项目初始化章节和阶段', async () => {
@@ -126,6 +149,130 @@ test('写正文使用正文温度和更大输出上限', async () => {
   assert.equal(result.project.chapters[0].status, 'draft');
   assert.equal(result.project.progress.written, 1);
   assert.ok(result.project.progress.words > 0);
+  assert.equal(result.summarized, 0);
+  await cleanup();
+});
+
+test('生成章节前自动补齐窗口外章节摘要', async () => {
+  const { dir, manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', chaptersPerVolume: 14 });
+  await generateAllArtifacts(manager, llm);
+  await seedChapters(manager, 12);
+
+  const result = await manager.generate(project.id, { node: 'chapter', chapter: 13 });
+  assert.equal(result.summarized, 2);
+  // Window is 10, so chapters 1-2 are summarized and 3-12 stay full text.
+  assert.equal(result.project.chapters[0].summary, '第1章摘要');
+  assert.equal(result.project.chapters[1].summary, '第2章摘要');
+  assert.equal(result.project.chapters[2].summary, '');
+  assert.ok(result.project.chapters[0].summaryAt > 0);
+
+  const summaryCalls = llm.calls.filter((call) => call.stream === false);
+  assert.equal(summaryCalls.length, 2);
+  for (const call of summaryCalls) {
+    assert.equal(call.json, false);
+    assert.equal(call.reasoningEffort, 'none');
+    assert.equal(call.temperature, 0.3);
+    assert.equal(call.maxTokens, 800);
+  }
+  // Summaries run before the chapter itself.
+  assert.equal(llm.calls.at(-1).stream, true);
+  assert.ok(llm.calls.slice(-3, -1).every((call) => call.stream === false));
+  assert.ok(summaryCalls.some((call) => call.messages[0].content.includes('第1章正文')));
+
+  assert.equal(result.project.usage.calls, 7);
+  assert.equal(result.project.usage.promptTokens, 60);
+  assert.equal(result.project.usage.completionTokens, 116);
+
+  const context = manager.context(project.id, { node: 'chapter', chapter: 13 });
+  assert.equal(context.recentChapters, 10);
+  const recapChapters = context.messages
+    .filter((message) => message.summary && message.chapter)
+    .map((message) => message.chapter);
+  assert.deepEqual(recapChapters, [1, 2]);
+  assert.match(context.messages.find((message) => message.chapter === 1).content, /第1章摘要/);
+  assert.equal(llm.calls.filter((call) => call.stream === false).length, 2);
+
+  const second = new NovelManager({ store: new Store(dir), llm: new FakeLlm() });
+  await second.init();
+  const loaded = second.require(project.id);
+  assert.equal(loaded.chapters[0].summary, '第1章摘要');
+  assert.equal(loaded.chapters[0].summaryAt, result.project.chapters[0].summaryAt);
+  await cleanup();
+});
+
+test('修改正文会让摘要失效，只改标题不会', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', chaptersPerVolume: 14 });
+  await generateAllArtifacts(manager, llm);
+  await seedChapters(manager, 12);
+  await manager.generate(project.id, { node: 'chapter', chapter: 13 });
+
+  await manager.saveChapter(project.id, 1, { title: '新标题' });
+  let chapter = manager.require(project.id).chapters[0];
+  assert.equal(chapter.summary, '第1章摘要');
+
+  await manager.saveChapter(project.id, 1, { content: '第1章改过的正文' });
+  chapter = manager.require(project.id).chapters[0];
+  assert.equal(chapter.summary, '');
+  assert.equal(chapter.summaryAt, 0);
+
+  const result = await manager.generate(project.id, { node: 'chapter', chapter: 13 });
+  assert.equal(result.summarized, 1);
+  assert.equal(result.project.chapters[0].summary, '第1章摘要');
+  await cleanup();
+});
+
+test('重新生成正文会清空该章旧摘要', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', chaptersPerVolume: 14 });
+  await generateAllArtifacts(manager, llm);
+  await seedChapters(manager, 12);
+  await manager.generate(project.id, { node: 'chapter', chapter: 13 });
+  assert.equal(manager.require(project.id).chapters[1].summary, '第2章摘要');
+
+  await manager.generate(project.id, { node: 'chapter', chapter: 2 });
+  assert.equal(manager.require(project.id).chapters[1].summary, '');
+  await cleanup();
+});
+
+test('摘要失败不阻断章节生成，上下文退回细纲', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', chaptersPerVolume: 14 });
+  await generateAllArtifacts(manager, llm);
+  await seedChapters(manager, 12);
+  llm.failSummaryChapters.add(1);
+
+  const result = await manager.generate(project.id, { node: 'chapter', chapter: 13 });
+  assert.equal(result.summarized, 1);
+  assert.equal(result.project.chapters[0].summary, '');
+  assert.equal(result.project.chapters[1].summary, '第2章摘要');
+  assert.equal(result.project.chapters[12].content, '默认生成内容');
+
+  const context = manager.context(project.id, { node: 'chapter', chapter: 13 });
+  const fallback = context.messages.find((message) => message.chapter === 1 && message.summary);
+  assert.match(fallback.content, /（摘要待生成）本章细纲：细纲1/);
+  await cleanup();
+});
+
+test('旧数据缺少摘要字段时载入为空', async () => {
+  const { dir, manager, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', chaptersPerVolume: 3 });
+  await manager.saveChapter(project.id, 1, { content: '正文' });
+
+  const file = path.join(dir, 'novels.json');
+  const data = JSON.parse(await fsp.readFile(file, 'utf8'));
+  for (const chapter of data.projects[0].chapters) {
+    delete chapter.summary;
+    delete chapter.summaryAt;
+  }
+  await fsp.writeFile(file, JSON.stringify(data));
+
+  const second = new NovelManager({ store: new Store(dir), llm: new FakeLlm() });
+  await second.init();
+  const loaded = second.require(project.id);
+  assert.equal(loaded.chapters[0].summary, '');
+  assert.equal(loaded.chapters[0].summaryAt, 0);
   await cleanup();
 });
 

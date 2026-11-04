@@ -625,6 +625,10 @@
 
 .novel-context-role.assistant { color: var(--accent); }
 .novel-context-role.user { color: var(--warn); }
+.novel-context-role.summary {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 
 .novel-context-current {
   color: var(--accent);
