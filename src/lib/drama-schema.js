@@ -648,6 +648,25 @@ export function normalizeStoryboard(raw, options = {}) {
   const shrunk = normalizeDurations(normalizedShots, maxSeconds, opts.minShotSeconds, opts.maxShotSeconds);
   warnings.push(...shrunk.warnings);
 
+  // Editorial continuity: a scene change cannot be one continuous take, and
+  // two hard cuts with an identical setup read as an accidental jump.
+  const sceneKeyOf = (shot) => (shot.subjectKeys ?? []).find((key) => key.startsWith('scene:'));
+  shrunk.shots.forEach((shot, index) => {
+    if (!index) return;
+    const previous = shrunk.shots[index - 1];
+    if (shot.transition === 'continuous') {
+      const previousScene = sceneKeyOf(previous);
+      const scene = sceneKeyOf(shot);
+      if (previousScene && scene && previousScene !== scene) {
+        shot.transition = 'cut';
+        warnings.push(`第 ${index + 1} 镜换了场景，已把「连续」改为「切」`);
+      }
+    } else if (shot.transition === 'cut' && shot.framing && shot.angle
+      && shot.framing === previous.framing && shot.angle === previous.angle) {
+      warnings.push(`第 ${index + 1} 镜与上一镜景别、机位相同，剪辑点可能显得生硬`);
+    }
+  });
+
   shrunk.shots.forEach((shot, index) => {
     for (const key of shot.subjectKeys ?? []) {
       const subject = subjectByKey.get(key);

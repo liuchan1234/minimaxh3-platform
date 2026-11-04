@@ -116,7 +116,10 @@ const config = {
     apiKey: env.DEEPSEEK_API_KEY ?? '',
     baseUrl: env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com',
     model: env.DEEPSEEK_MODEL ?? 'deepseek-chat',
-    timeoutMs: Number(env.DEEPSEEK_TIMEOUT_MS ?? 90_000)
+    timeoutMs: Number(env.DEEPSEEK_TIMEOUT_MS ?? 90_000),
+    // Storyboards with 8–10 detailed shots plus reasoning tokens can exceed
+    // 4096; a truncated JSON forces a repair call that often truncates too.
+    maxTokens: Math.max(1024, Number(env.DEEPSEEK_MAX_TOKENS ?? 8192))
   },
   // The novel workspace uses a smarter model and a much longer deadline than
   // storyboards: one chapter is 3000 Chinese characters, not a JSON blob.

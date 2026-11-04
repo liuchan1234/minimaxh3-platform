@@ -85,3 +85,18 @@ test('故事原文放在 <story> 块里，并附带画幅与固定风格', () =>
 test('默认节奏是标准', () => {
   assert.match(userOf(), /节奏：标准/);
 });
+
+test('分镜提示词要求镜头之间的起幅落幅、轴线、正反打和自检', () => {
+  const system = systemOf();
+  assert.match(system, /把心理描写改成可见的动作和表情/);
+  assert.match(system, /每一镜都要推进剧情或情绪/);
+  assert.match(system, /起幅和落幅/);
+  assert.match(system, /下一镜的起幅必须能由上一镜的落幅自然推出/);
+  assert.match(system, /轴线一致/);
+  assert.match(system, /正反打/);
+  assert.match(system, /相邻两镜不要使用完全相同的景别 \+ 机位/);
+  assert.match(system, /按「起始画面 → 动作发展 → 落幅」写/);
+  assert.match(system, /位置优先用场景里的固定参照物/);
+  assert.match(system, /拿不准就写 cut/);
+  assert.match(system, /输出前自检相邻镜头/);
+});

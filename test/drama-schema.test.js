@@ -79,6 +79,29 @@ test('景别/机位/运镜/接法折叠成标准词，非标准原文保留', ()
   assert.equal(result.shots[3].transition, '跳切');
 });
 
+test('换场景的「连续」自动改成「切」并提示', () => {
+  const result = normalizeStoryboard({
+    shots: [
+      shot({ scene: '客厅-夜', transition: 'cut' }),
+      shot({ scene: '街道-夜', transition: 'continuous' })
+    ]
+  }, { characters });
+
+  assert.equal(result.shots[1].transition, 'cut');
+  assert.equal(result.warnings.some((warning) => warning.includes('换了场景')), true);
+});
+
+test('相邻硬切景别机位相同会提示剪辑点生硬', () => {
+  const result = normalizeStoryboard({
+    shots: [
+      shot({ framing: '中景', angle: '平视', transition: 'cut' }),
+      shot({ framing: '中景', angle: '平视', transition: 'cut' })
+    ]
+  }, { characters });
+
+  assert.equal(result.warnings.some((warning) => warning.includes('景别、机位相同')), true);
+});
+
 test('没有指定角色时用第一个角色兜底并记 warning', () => {
   const result = normalizeStoryboard({ shots: [shot({ characters: [] })] }, { characters });
   assert.deepEqual(result.shots[0].characterIds, ['c1']);

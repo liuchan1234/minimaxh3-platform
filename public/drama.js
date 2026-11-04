@@ -1215,13 +1215,13 @@ function renderExternalStage(project, readOnly) {
     title: '生成视频',
     instruction: readOnly
       ? '这是之前的生成记录，只能查看。'
-      : '可以直接在平台一次生成全部镜头；也可以复制提示词到外部 AI 工具，生成后把视频传回来。',
+      : '可以直接在平台一次生成全部镜头；也可以复制提示词到外部 AI 工具，生成后把视频传回来。展开镜头（或点「展开全部提示词」）可查看每一镜实际使用的最终提示词。',
     chips: [
       `${total} 个镜头`,
       done ? { label: `已有视频 ${done}/${total}`, tone: done === total ? 'ok' : 'warn' } : '',
       { label: `外部工具已标记 ${checked}/${total}`, tone: checked === total && total ? 'ok' : '' }
     ].filter(Boolean),
-    extra: '<button class="btn ghost sm" type="button" data-action="export-prompts">导出提示词 .md</button>'
+    extra: `${toggleAllShotsButton(project)}<button class="btn ghost sm" type="button" data-action="export-prompts">导出提示词 .md</button>`
   }) + steps + cards);
 }
 
@@ -1238,9 +1238,9 @@ function renderVideosStage(project, readOnly) {
   } else if (active) {
     instruction = '平台正在逐镜生成视频，完成后回到这里检查。可以离开页面，进度会保留。';
   } else if (done) {
-    instruction = `已有 ${done}/${total} 镜视频${generated ? `，其中平台生成 ${generated} 镜` : ''}。展开预览，有问题的那一镜可以重新生成；也可以换成本地视频。全部满意后合成。`;
+    instruction = `已有 ${done}/${total} 镜视频${generated ? `，其中平台生成 ${generated} 镜` : ''}。展开预览，对比本镜提示词与实际画面；有问题的可以重新生成，也可以换成本地视频。全部满意后合成。`;
   } else {
-    instruction = '展开每个镜头，可以直接在平台生成这一镜，或把 mp4 拖进去/点「选择视频」；全部到齐后合成。';
+    instruction = '展开每个镜头，可以看到本镜最终提示词；可以直接在平台生成这一镜，或把 mp4 拖进去/点「选择视频」。全部到齐后合成。';
   }
   const cards = project.shots.map((shot) => shotCard(project, shot, 'videos', { readOnly })).join('');
   const progress = active && !readOnly ? progressBlock(project, project.status === 'queued' ? '排队中，等待 GPU…' : '正在逐镜生成视频…') : '';
@@ -1252,7 +1252,8 @@ function renderVideosStage(project, readOnly) {
       generated ? { label: `平台生成 ${generated}` } : '',
       uploaded ? { label: `本地上传 ${uploaded}` } : '',
       pending ? { label: `待补 ${pending}`, tone: 'warn' } : ''
-    ].filter(Boolean)
+    ].filter(Boolean),
+    extra: toggleAllShotsButton(project)
   }) + progress + cards);
 }
 
@@ -1772,6 +1773,27 @@ function assetPlanBlock(project, { readOnly = false, approval = true } = {}) {
 
 // ------------------------------------------------------------------ prompts
 
+/** The exact prompt generation uses, shown outside the editable prompts stage. */
+function readonlyPromptBlock(shot, { loadSingle = false } = {}) {
+  return `
+    <div class="prompt-final">
+      <div class="prompt-final-head">
+        <span class="muted tiny">画面提示词${shot.promptStale ? ' · 镜头脚本改过，可能过期' : ''}</span>
+        <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
+        ${loadSingle ? '<button class="btn ghost sm" type="button" data-load-single title="把提示词、参数、参考图和角色音频载入单镜生成页，不会自动开始生成">载入单镜生成页</button>' : ''}
+      </div>
+      <textarea rows="6" readonly>${escapeHtml(shot.promptFinal ?? '')}</textarea>
+    </div>
+  `;
+}
+
+/** One click reveals every prompt in the current step-4 list. */
+function toggleAllShotsButton(project) {
+  if (!project.shots.length) return '';
+  const all = project.shots.every((shot) => state.expandedShots.has(shot.id));
+  return `<button class="btn ghost sm" type="button" data-action="toggle-all-shots">${all ? '收起全部提示词' : '展开全部提示词'}</button>`;
+}
+
 function promptBlock(project, shot, locked = false) {
   const canEdit = editable(project) && !locked;
   const ro = canEdit ? '' : ' disabled';
@@ -2035,18 +2057,16 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
   }
   if (stage === 'external') {
     return `
-      <div class="prompt-final">
-        <div class="prompt-final-head">
-          <span class="muted tiny">画面提示词${shot.promptStale ? ' · 镜头脚本改过，可能过期' : ''}</span>
-          <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
-          <button class="btn ghost sm" type="button" data-load-single title="把提示词、参数、参考图和角色音频载入单镜生成页，不会自动开始生成">载入单镜生成页</button>
-        </div>
-        <textarea rows="6" readonly>${escapeHtml(shot.promptFinal ?? '')}</textarea>
-      </div>
+      ${readonlyPromptBlock(shot, { loadSingle: true })}
       <div class="shot-refs">${shotReferenceChips(shot)}</div>
     `;
   }
-  if (stage === 'videos') return shotVideoDropzone(project, shot, !stageEditable || !editable(project));
+  if (stage === 'videos') {
+    return `
+      ${readonlyPromptBlock(shot)}
+      ${shotVideoDropzone(project, shot, !stageEditable || !editable(project))}
+    `;
+  }
   return '';
 }
 
@@ -2908,6 +2928,15 @@ function bind() {
       const id = card.dataset.shotId;
       if (state.expandedShots.has(id)) state.expandedShots.delete(id);
       else state.expandedShots.add(id);
+      state.panelSig = '';
+      renderStage(state.current, { force: true });
+      return;
+    }
+    if (action === 'toggle-all-shots') {
+      const shots = state.current.shots ?? [];
+      const all = shots.every((shot) => state.expandedShots.has(shot.id));
+      if (all) state.expandedShots.clear();
+      else shots.forEach((shot) => state.expandedShots.add(shot.id));
       state.panelSig = '';
       renderStage(state.current, { force: true });
       return;
