@@ -43,7 +43,14 @@ export class DeepSeekClient {
     maxTokens = this.maxTokens,
     timeoutMs = this.timeoutMs,
     // Storyboards ask for JSON; prose must not be wrapped in a JSON string.
-    json = true
+    json = true,
+    // Long prose generations stream: a non-streaming call sends no bytes for
+    // minutes, which idle-timeout proxies drop at ~50s. Streaming also lets a
+    // reasoning model emit its thinking before the answer.
+    stream = false,
+    // deepseek-v4-pro thinks by default (`high`). Long outlines spent the
+    // whole max_tokens budget on reasoning and never returned content.
+    reasoningEffort = null
   } = {}) {
     if (!this.enabled) throw new LlmError('服务端未配置 DEEPSEEK_API_KEY', 503);
     if (!Array.isArray(messages) || !messages.length) throw new LlmError('缺少对话内容', 500);
@@ -51,7 +58,9 @@ export class DeepSeekClient {
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return await this.once({ messages, temperature, maxTokens, timeoutMs, json });
+        return await this.once({
+          messages, temperature, maxTokens, timeoutMs, json, stream, reasoningEffort
+        });
       } catch (err) {
         lastError = err;
         if (err.retryable && attempt === 0) continue;
@@ -61,15 +70,25 @@ export class DeepSeekClient {
     throw lastError ?? new LlmError('模型调用失败');
   }
 
-  async once({ messages, temperature, maxTokens, timeoutMs = this.timeoutMs, json = true }) {
+  async once({
+    messages,
+    temperature,
+    maxTokens,
+    timeoutMs = this.timeoutMs,
+    json = true,
+    stream = false,
+    reasoningEffort = null
+  }) {
     const body = {
       model: this.model,
       messages,
       temperature,
       max_tokens: maxTokens,
-      stream: false
+      stream: Boolean(stream)
     };
     if (json) body.response_format = { type: 'json_object' };
+    if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+    if (stream) body.stream_options = { include_usage: true };
 
     let response;
     try {
@@ -102,11 +121,28 @@ export class DeepSeekClient {
       throw error;
     }
 
+    if (stream) return this.readStream(response);
+
+    let raw;
+    try {
+      raw = await response.text();
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        throw new LlmError('模型响应超时', 504);
+      }
+      throw new LlmError(`读取模型响应失败：${err.message}`, 502);
+    }
+
     let data;
     try {
-      data = await response.json();
+      data = JSON.parse(raw);
     } catch {
-      throw new LlmError('模型返回的不是 JSON', 502);
+      // Never blame the request when the body is an HTML/plain-text error
+      // page or a truncated response: show what actually arrived.
+      throw new LlmError(
+        `模型返回的不是 JSON（HTTP ${response.status}）：${raw.slice(0, 160).replace(/\s+/g, ' ')}`,
+        502
+      );
     }
 
     const content = data?.choices?.[0]?.message?.content;
@@ -116,6 +152,73 @@ export class DeepSeekClient {
     const usage = data.usage ?? {};
     console.log(`[llm] ${this.model} tokens prompt=${usage.prompt_tokens ?? '?'} completion=${usage.completion_tokens ?? '?'}`);
     return { content, usage };
+  }
+
+  /** Accumulate an SSE chat-completions stream into one content string. */
+  async readStream(response) {
+    if (!response.body) throw new LlmError('模型没有返回内容', 502);
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let content = '';
+    let usage = {};
+    let finishReason = null;
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let newline;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, newline).trim();
+          buffer = buffer.slice(newline + 1);
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+
+          let chunk;
+          try {
+            chunk = JSON.parse(payload);
+          } catch {
+            continue; // keep-alive or a comment line
+          }
+          const choice = chunk.choices?.[0];
+          if (choice?.delta?.content) content += choice.delta.content;
+          if (choice?.finish_reason) finishReason = choice.finish_reason;
+          if (chunk.usage) usage = chunk.usage;
+        }
+      }
+    } catch (err) {
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        throw new LlmError('模型响应超时', 504);
+      }
+      throw new LlmError(`读取模型响应失败：${err.message}`, 502);
+    } finally {
+      reader.releaseLock();
+    }
+
+    const reasoning = usage.completion_tokens_details?.reasoning_tokens;
+    console.log(
+      `[llm] ${this.model} stream tokens prompt=${usage.prompt_tokens ?? '?'}`
+      + ` completion=${usage.completion_tokens ?? '?'}`
+      + `${reasoning ? ` reasoning=${reasoning}` : ''} finish=${finishReason ?? '?'}`
+    );
+
+    if (!content.trim()) {
+      throw new LlmError(
+        finishReason === 'length'
+          ? '思考耗尽了 max_tokens，没有留下正文；请提高输出上限或降低 reasoning_effort'
+          : '模型没有返回正文内容',
+        502
+      );
+    }
+    if (finishReason === 'length') {
+      throw new LlmError('模型输出被截断（达到 max_tokens），请提高该节点的输出上限', 502);
+    }
+    return { content, usage, finishReason };
   }
 }
 

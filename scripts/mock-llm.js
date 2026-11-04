@@ -177,6 +177,27 @@ const server = http.createServer((req, res) => {
       && !messages.some((message) => message.role === 'system')
       && !parsed.response_format;
     if (isNovel) {
+      const content = novelReply(messages);
+      if (parsed.stream) {
+        // The server streams long prose generations; mirror the SSE shape so
+        // the local smoke run exercises the same parser as production.
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive'
+        });
+        const chars = Array.from(content);
+        for (let offset = 0; offset < chars.length; offset += 160) {
+          const delta = chars.slice(offset, offset + 160).join('');
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: delta } }] })}\n\n`);
+        }
+        res.write(`data: ${JSON.stringify({
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 100, completion_tokens: 200 }
+        })}\n\n`);
+        res.end('data: [DONE]\n\n');
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         id: 'mock-novel',
@@ -184,7 +205,7 @@ const server = http.createServer((req, res) => {
         model: parsed.model ?? 'mock',
         choices: [{
           index: 0,
-          message: { role: 'assistant', content: novelReply(messages) },
+          message: { role: 'assistant', content },
           finish_reason: 'stop'
         }],
         usage: { prompt_tokens: 100, completion_tokens: 200 }

@@ -127,9 +127,14 @@ const config = {
     model: env.DEEPSEEK_NOVEL_MODEL ?? 'deepseek-v4-pro',
     temperature: Number(env.DEEPSEEK_NOVEL_TEMPERATURE ?? 1.1),
     outlineTemperature: Number(env.DEEPSEEK_NOVEL_OUTLINE_TEMPERATURE ?? 0.8),
-    maxTokens: Math.max(1024, Number(env.DEEPSEEK_NOVEL_MAX_TOKENS ?? 8192)),
-    chapterMaxTokens: Math.max(1024, Number(env.DEEPSEEK_NOVEL_CHAPTER_MAX_TOKENS ?? 16384)),
-    timeoutMs: Math.max(30_000, Number(env.DEEPSEEK_NOVEL_TIMEOUT_MS ?? 240_000))
+    // v4-pro spends these tokens on thinking before it writes prose, so the
+    // outline budget must cover both; the chapter budget covers ~3000 chars.
+    maxTokens: Math.max(1024, Number(env.DEEPSEEK_NOVEL_MAX_TOKENS ?? 16384)),
+    chapterMaxTokens: Math.max(1024, Number(env.DEEPSEEK_NOVEL_CHAPTER_MAX_TOKENS ?? 24576)),
+    reasoningEffort: ['none', 'low', 'high', 'max'].includes(env.DEEPSEEK_NOVEL_REASONING_EFFORT)
+      ? env.DEEPSEEK_NOVEL_REASONING_EFFORT
+      : 'low',
+    timeoutMs: Math.max(30_000, Number(env.DEEPSEEK_NOVEL_TIMEOUT_MS ?? 300_000))
   },
   // Asset image generation runs on its own pod: one Qwen image takes seconds,
   // while an H3 clip takes minutes, so sharing a GPU would stall both.

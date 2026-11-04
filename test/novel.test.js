@@ -105,6 +105,8 @@ test('依次生成四个设定节点并写入阶段', async () => {
   assert.equal(result.project.usage.completionTokens, 80);
 
   assert.ok(llm.calls.every((call) => call.json === false));
+  assert.ok(llm.calls.every((call) => call.stream === true));
+  assert.ok(llm.calls.every((call) => call.reasoningEffort === manager.config.reasoningEffort));
   assert.equal(llm.calls[0].temperature, manager.config.outlineTemperature);
   await cleanup();
 });

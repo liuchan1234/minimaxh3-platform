@@ -129,9 +129,13 @@ export class NovelManager {
       model: 'deepseek-v4-pro',
       temperature: 1.1,
       outlineTemperature: 0.8,
-      maxTokens: 8192,
-      chapterMaxTokens: 16_384,
-      timeoutMs: 240_000,
+      // deepseek-v4-pro is a reasoning model: reasoning and answer share
+      // max_tokens, and the default effort (`high`) can burn a small budget
+      // before any prose is emitted. 16K leaves room for a full outline.
+      maxTokens: 16_384,
+      chapterMaxTokens: 24_576,
+      reasoningEffort: 'low',
+      timeoutMs: 300_000,
       ...config
     };
     this.projects = [];
@@ -394,6 +398,11 @@ export class NovelManager {
     const result = await this.llm.complete({
       messages,
       json: false,
+      // A long chapter can stay silent for minutes before its first byte;
+      // stream it so idle-timeout proxies (and DeepSeek's gateway) do not
+      // drop the connection mid-generation.
+      stream: true,
+      reasoningEffort: this.config.reasoningEffort,
       temperature: isChapter ? this.config.temperature : this.config.outlineTemperature,
       maxTokens: isChapter ? this.config.chapterMaxTokens : this.config.maxTokens,
       timeoutMs: this.config.timeoutMs

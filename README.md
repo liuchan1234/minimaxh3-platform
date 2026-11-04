@@ -73,7 +73,7 @@
 
 **提示词**：每个节点都有一份默认模板，变量是 `{{genre}}`、`{{chapter}}` 这类占位符；项目里点「提示词」可以改当前项目的版本，改完只影响这个项目，点「恢复默认」再保存即可还原。模板和变量列表由 `GET /api/novels/:id/prompts` 返回。
 
-**模型与限制**：默认 `deepseek-v4-pro`（1M 上下文），正文走纯文本模式、不走 JSON mode；总纲类温度 0.8，正文 1.1。一次生成最长等 240 秒，前端会显示已等待秒数。没配 `DEEPSEEK_API_KEY` 时仍然可以建项目、手写设定和正文，只是生成按钮禁用。所有生成受 200 次/小时的独立限流保护（一部小说正常写 20 章也在这个范围内）。
+**模型与限制**：默认 `deepseek-v4-pro`（1M 上下文），正文走纯文本模式、不走 JSON mode；总纲类温度 0.8，正文 1.1。生成使用 SSE 流式读取，避免长请求在等待首字节时被网关按空闲断开；单次最长等 300 秒，前端会显示已等待秒数。`deepseek-v4-pro` 默认会先思考，思考 token 和正文共用 `max_tokens`，所以设定类默认给 16384、正文 24576，并把 `reasoning_effort` 降到 `low`；如果只想最快出稿，可以把它设成 `none`。没配 `DEEPSEEK_API_KEY` 时仍然可以建项目、手写设定和正文，只是生成按钮禁用。所有生成受 200 次/小时的独立限流保护（一部小说正常写 20 章也在这个范围内）。
 
 **导出**：工作区右上角「导出 .md」把总纲、人物、卷纲、章纲和全部已写正文拼成一个 Markdown 文件下载。
 
@@ -269,9 +269,10 @@ IMAGE_POD_ID=<pod-id>
 | `DEEPSEEK_NOVEL_MODEL` | 否 | `deepseek-v4-pro` | 小说生成模型；正文走纯文本模式 |
 | `DEEPSEEK_NOVEL_TEMPERATURE` | 否 | `1.1` | 小说正文温度 |
 | `DEEPSEEK_NOVEL_OUTLINE_TEMPERATURE` | 否 | `0.8` | 总纲 / 人物 / 卷纲 / 章纲温度 |
-| `DEEPSEEK_NOVEL_MAX_TOKENS` | 否 | `8192` | 设定类节点输出上限 |
-| `DEEPSEEK_NOVEL_CHAPTER_MAX_TOKENS` | 否 | `16384` | 单章正文输出上限 |
-| `DEEPSEEK_NOVEL_TIMEOUT_MS` | 否 | `240000` | 单次小说生成超时（最长 4 分钟） |
+| `DEEPSEEK_NOVEL_MAX_TOKENS` | 否 | `16384` | 设定类节点输出上限（含思考 token） |
+| `DEEPSEEK_NOVEL_CHAPTER_MAX_TOKENS` | 否 | `24576` | 单章正文输出上限（含思考 token） |
+| `DEEPSEEK_NOVEL_REASONING_EFFORT` | 否 | `low` | `none` / `low` / `high` / `max`；默认 `high` 会占满小预算 |
+| `DEEPSEEK_NOVEL_TIMEOUT_MS` | 否 | `300000` | 单次小说生成超时（最长 5 分钟） |
 | `DRAMA_MAX_SHOTS` | 否 | `10` | 单集镜头上限 |
 | `DRAMA_MAX_PROJECT_SECONDS` | 否 | `120` | 单集成片总时长硬上限（10 镜 × 12 秒）；节奏只做参考 |
 | `DRAMA_MAX_CHARACTERS` | 否 | `12` | 单个项目可选资产上限（角色 / 场景 / 道具） |
