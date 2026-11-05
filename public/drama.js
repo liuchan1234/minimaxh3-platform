@@ -557,7 +557,7 @@ function setCharacters(list) {
 function renderCharacters() {
   const container = $('characters');
   const count = state.characters.length
-    ? `${state.characters.length} / ${state.config?.drama?.maxCharacters ?? 12}`
+    ? `${state.characters.length} / ${state.config?.drama?.assetLibraryMax ?? 200}`
     : '';
   for (const id of ['char-count', 'library-char-count']) {
     const node = $(id);

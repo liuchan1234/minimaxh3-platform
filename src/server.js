@@ -91,7 +91,10 @@ const config = {
       LIMITS.duration[1],
       Math.max(LIMITS.duration[0], Number(env.DRAMA_MAX_SHOT_SECONDS ?? LIMITS.duration[1]) || LIMITS.duration[1])
     ),
+    // Library capacity is global (characters + scenes + props); the project
+    // cast stays small because it goes into every shot prompt.
     maxCharacters: Number(env.DRAMA_MAX_CHARACTERS ?? 12),
+    assetLibraryMax: Math.max(1, Number(env.ASSET_LIBRARY_MAX ?? 200) || 200),
     shotMaxRuntimeMs: Number(env.DRAMA_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000),
     projectMaxRuntimeMs: Number(env.DRAMA_PROJECT_MAX_RUNTIME_MS ?? 3 * 60 * 60 * 1000),
     characterImagesPerShot: Number(env.CHARACTER_IMAGES_PER_SHOT ?? 2),
@@ -225,7 +228,7 @@ const assets = new Assets({ store, r2, maxBytes: config.maxUploadBytes });
 
 const characters = new CharacterLibrary({
   store,
-  maxCharacters: config.drama.maxCharacters,
+  maxCharacters: config.drama.assetLibraryMax,
   imagesPerCharacter: config.characterImagesMax,
   maxImageBytes: Math.min(config.maxUploadBytes, 20 * 1024 * 1024),
   audiosPerCharacter: Math.max(0, config.characterAudiosMax),
@@ -539,6 +542,7 @@ app.get('/api/config', requireAuth, (req, res) => {
       movements: MOVEMENTS,
       transitions: TRANSITIONS,
       maxCharacters: config.drama.maxCharacters,
+      assetLibraryMax: config.drama.assetLibraryMax,
       maxStoryChars: config.maxStoryChars,
       characterImagesMax: config.characterImagesMax,
       characterImagesPerShot: config.drama.characterImagesPerShot,
@@ -1066,7 +1070,8 @@ app.get('/api/characters', requireAuth, (req, res) => {
     characters: characters.list(),
     maxImages: config.characterImagesMax,
     maxAudios: config.characterAudiosMax,
-    maxCharacters: config.drama.maxCharacters
+    maxCharacters: config.drama.assetLibraryMax,
+    maxProjectCharacters: config.drama.maxCharacters
   });
 });
 
@@ -1254,7 +1259,6 @@ async function prepareStoryboard(content, options, selectedIds = []) {
   const cast = await ensureStoryboardCharacters({
     raw,
     characters,
-    max: config.drama.maxCharacters,
     selectedIds
   });
   const snapshot = cast.snapshot.length ? cast.snapshot : options.characters;

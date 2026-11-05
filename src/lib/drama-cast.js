@@ -82,11 +82,12 @@ const librarySize = (characters) => {
 export async function ensureStoryboardCharacters({
   raw,
   characters,
-  max = null,
   selectedIds = []
 } = {}) {
   if (!characters) return { castIds: [], snapshot: [], warnings: [] };
-  const cap = Number(max) > 0 ? Number(max) : (Number(characters.maxCharacters) || 6);
+  // Auto-creation fills the shared library, so the library's own capacity is
+  // the limit here. The (smaller) per-project cast limit is applied later.
+  const cap = Number(characters.maxCharacters) || 200;
   const profiles = profilesByName(raw);
   const warnings = [];
   const castIds = [];

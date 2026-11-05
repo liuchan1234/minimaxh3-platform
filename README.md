@@ -277,7 +277,8 @@ IMAGE_POD_ID=<pod-id>
 | `DEEPSEEK_NOVEL_SUMMARY_MAX_TOKENS` | 否 | `800` | 单章前情摘要输出上限（非流式、`reasoning_effort=none`） |
 | `DRAMA_MAX_SHOTS` | 否 | `10` | 单集镜头上限 |
 | `DRAMA_MAX_PROJECT_SECONDS` | 否 | `120` | 单集成片总时长硬上限（10 镜 × 12 秒）；节奏只做参考 |
-| `DRAMA_MAX_CHARACTERS` | 否 | `12` | 单个项目可选资产上限（角色 / 场景 / 道具） |
+| `DRAMA_MAX_CHARACTERS` | 否 | `12` | 单个项目可选资产上限（角色 / 场景 / 道具），只影响项目选角 |
+| `ASSET_LIBRARY_MAX` | 否 | `200` | 全站共享资产库总容量（角色 + 场景 + 道具） |
 | `DRAMA_SHOT_MAX_RUNTIME_MS` | 否 | `1200000` | 单镜生成超时 |
 | `DRAMA_PROJECT_MAX_RUNTIME_MS` | 否 | `10800000` | 整集生成超时 |
 | `DRAMA_FFMPEG_TIMEOUT_MS` | 否 | `600000` | 一次拼接/归一化超时 |
