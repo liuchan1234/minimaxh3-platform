@@ -1672,11 +1672,18 @@ function subjectCard(subject, { readOnly, canGen, gateBlocked, approval = true }
       : gateBlocked
         ? '<p class="plan-task muted">先把上面的角色定妆照确认完，再生成场景和道具。</p>'
         : '';
-  const prompt = subject.imagePrompt
+  const finalPrompt = subject.imagePromptFinal || subject.imagePrompt || '';
+  const customPrompt = Boolean(subject.imagePromptCustom);
+  const prompt = finalPrompt
     ? `<details class="plan-prompt">
-        <summary>绘图提示词</summary>
-        <pre>${escapeHtml(subject.imagePrompt)}</pre>
-        <button class="btn ghost sm" type="button" data-copy-image-prompt="${escapeHtml(subject.key)}">复制提示词</button>
+        <summary>最终生图提示词（含画面风格）${customPrompt ? ' · 已自定义' : ''}</summary>
+        <textarea rows="9" spellcheck="false" data-image-prompt="${escapeHtml(subject.key)}">${escapeHtml(finalPrompt)}</textarea>
+        ${subject.imageNegative ? `<p class="muted tiny">负向：${escapeHtml(subject.imageNegative)}</p>` : ''}
+        <div class="prompt-actions">
+          <button class="btn ghost sm" type="button" data-save-image-prompt="${escapeHtml(subject.key)}">保存提示词</button>
+          <button class="btn ghost sm" type="button" data-reset-image-prompt="${escapeHtml(subject.key)}"${customPrompt ? '' : ' disabled'}>恢复自动提示词</button>
+          <button class="btn ghost sm" type="button" data-copy-image-prompt="${escapeHtml(subject.key)}">复制</button>
+        </div>
       </details>`
     : '';
   const pending = approvalRequired && subject.used && subject.hasImage && !subject.approved;
@@ -2651,6 +2658,24 @@ async function uploadPlanImage(key, files, view = '') {
   }
 }
 
+/** Save an edited image prompt for one subject; empty restores the generated one. */
+async function savePlanPrompt(key, promptOverride) {
+  if (!state.current) return;
+  if (state.dirty && !(await saveProject({ silent: true }))) return;
+  try {
+    const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
+      method: 'PATCH',
+      body: { subjectKey: key, promptOverride }
+    });
+    applyProject(project);
+    flash(promptOverride
+      ? '提示词已保存，下次生成这张图会按它执行'
+      : '已恢复自动提示词，会重新套用全片风格');
+  } catch (err) {
+    showDetailError(err.message);
+  }
+}
+
 /** Accept one still as the only image this subject contributes to shots. */
 async function approvePlanImage(key, imageId) {
   if (!state.current || !imageId) return;
@@ -3141,10 +3166,21 @@ function bind() {
     if (approve) return approvePlanImage(approve.dataset.approveImage, approve.dataset.imageId);
     const pick = event.target.closest('[data-asset-pick]');
     if (pick) return openAssetPicker(pick.dataset.assetPick);
+    const savePrompt = event.target.closest('[data-save-image-prompt]');
+    if (savePrompt) {
+      const box = savePrompt.closest('.plan-prompt')?.querySelector('textarea');
+      return savePlanPrompt(savePrompt.dataset.saveImagePrompt, box?.value ?? '');
+    }
+    const resetPrompt = event.target.closest('[data-reset-image-prompt]');
+    if (resetPrompt) {
+      return savePlanPrompt(resetPrompt.dataset.resetImagePrompt, '');
+    }
     const copy = event.target.closest('[data-copy-image-prompt]');
     if (copy) {
       const subject = findPlanSubject(copy.dataset.copyImagePrompt);
-      return copyText(subject?.imagePrompt ?? '', `已复制「${subject?.name ?? ''}」的绘图提示词`);
+      const box = copy.closest('.plan-prompt')?.querySelector('textarea');
+      const text = box?.value ?? subject?.imagePromptFinal ?? subject?.imagePrompt ?? '';
+      return copyText(text, `已复制「${subject?.name ?? ''}」的最终生图提示词`);
     }
   });
 

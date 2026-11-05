@@ -873,6 +873,48 @@ test('选了风格预设后覆盖分镜风格，切回智能恢复分镜原样',
   await cleanup();
 });
 
+test('资产视图给出最终生图提示词，包含所选风格与负向提示词', async () => {
+  const { drama, cleanup } = await setup();
+  const board = storyboard([shot()]);
+  board.assetPlan = {
+    subjects: [{
+      key: 'character:林晚',
+      kind: 'character',
+      name: '林晚',
+      description: '短发，白色西装',
+      imagePrompt: '侧逆光',
+      usedInShots: [1]
+    }]
+  };
+  const project = await drama.create({ story: '故事', storyboard: board, stylePreset: 'donghua3d' });
+
+  const subject = drama.assetPlanView(project).subjects[0];
+  assert.match(subject.imagePromptFinal, /角色设定图/);
+  assert.match(subject.imagePromptFinal, /整体风格：中国3D动画电影风格/);
+  assert.match(subject.imagePromptFinal, /侧逆光/);
+  assert.equal(subject.imagePromptCustom, false);
+  assert.match(subject.imageNegative, /真人照片/);
+
+  await drama.saveAssetPrompt(project, 'character:林晚', '现代都市白领，短发，白色西装，纯白背景六视图角色板');
+  const edited = drama.assetPlanView(project).subjects[0];
+  assert.equal(edited.imagePromptFinal, '现代都市白领，短发，白色西装，纯白背景六视图角色板');
+  assert.equal(edited.imagePromptCustom, true);
+  // The custom positive prompt replaces the auto text, but the style's
+  // negative prompt still applies.
+  assert.match(edited.imageNegative, /真人照片/);
+
+  await drama.saveAssetPrompt(project, 'character:林晚', '');
+  const restored = drama.assetPlanView(project).subjects[0];
+  assert.match(restored.imagePromptFinal, /角色设定图/);
+  assert.equal(restored.imagePromptCustom, false);
+
+  await drama.update(project, { style: '赛博朋克霓虹' });
+  const custom = drama.assetPlanView(project).subjects[0];
+  assert.match(custom.imagePromptFinal, /整体风格：赛博朋克霓虹/);
+  assert.equal(custom.imageNegative, '');
+  await cleanup();
+});
+
 test('采用定妆图只接受本资产的图，镜头随后只引用这一张', async () => {
   const { drama, characters, cleanup } = await setup();
   const character = await addCharacterMedia(characters, { name: '苏晚' });

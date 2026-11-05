@@ -5,7 +5,8 @@ import { canonicalAspect, normalizeParams } from './workflow.js';
 import { DEFAULT_PACING, normalizePacing, normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
 import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
 import { directionSignature } from './prompt-director.js';
-import { resolveStyle } from './styles.js';
+import { projectStyle, resolveStyle } from './styles.js';
+import { buildSubjectPrompt } from './asset-images.js';
 import { archiveFolderFor } from './drama-archive.js';
 
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
@@ -270,6 +271,7 @@ export class DramaManager {
     const assets = Array.isArray(project.characters) ? project.characters : [];
     const byId = new Map(assets.map((asset) => [asset.id, asset]));
     const byName = new Map(assets.map((asset) => [`${asset.kind}:${asset.name.toLowerCase()}`, asset]));
+    const style = projectStyle(project);
 
     const subjects = (project.assetPlan?.subjects ?? []).map((subject) => {
       const asset = (subject.libraryId && byId.get(subject.libraryId))
@@ -290,7 +292,7 @@ export class DramaManager {
         subject.approvedImageId && images.some((image) => image.id === subject.approvedImageId)
       );
       const used = subjectUsed(project, subject, asset);
-      return {
+      const item = {
         key: subject.key,
         kind: subject.kind,
         name: subject.name,
@@ -317,6 +319,15 @@ export class DramaManager {
         images,
         audios
       };
+      // A per-project override wins verbatim; otherwise show the exact text
+      // the image runner will submit, style line and layout boilerplate
+      // included. The raw storyboard `imagePrompt` is only the per-subject
+      // description, so it is not what the UI should present as "the prompt".
+      const override = String(subject.promptOverride ?? '').trim();
+      item.imagePromptFinal = override || buildSubjectPrompt(item, { style: style.text });
+      item.imagePromptCustom = Boolean(override);
+      item.imageNegative = style.negative;
+      return item;
     });
 
     const missing = subjects.filter((subject) => subject.missing);
@@ -766,6 +777,22 @@ export class DramaManager {
       project.characters = this.characters.snapshot(project.characterIds);
     }
 
+    project.updatedAt = Date.now();
+    await this.persist();
+    return project;
+  }
+
+  /**
+   * Replace the generated image prompt for one plan subject. Empty restores
+   * the automatic prompt, which also means the full-film style applies again.
+   */
+  async saveAssetPrompt(project, subjectKey, promptOverride) {
+    this.assertEditable(project);
+    const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
+    if (!subject) throw bad(404, '资产清单里没有这一项');
+    const prompt = String(promptOverride ?? '').trim().slice(0, 4000);
+    if (prompt) subject.promptOverride = prompt;
+    else delete subject.promptOverride;
     project.updatedAt = Date.now();
     await this.persist();
     return project;

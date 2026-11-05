@@ -322,7 +322,8 @@ export class AssetImageRunner {
       task.libraryId = asset.id;
 
       const style = projectStyle(project);
-      const prompt = buildSubjectPrompt(subject, { style: style.text });
+      const override = String(subject.promptOverride ?? '').trim();
+      const prompt = override || buildSubjectPrompt(subject, { style: style.text });
       task.prompt = prompt;
       task.negative = style.negative;
       const size = DEFAULT_SIZES[subject.kind === 'character' ? 'sheet' : subject.kind] ?? DEFAULT_SIZES.scene;

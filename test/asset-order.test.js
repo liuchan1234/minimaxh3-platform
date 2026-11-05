@@ -212,3 +212,57 @@ test('生图未启用时 fillMissing 直接返回空', async () => {
   runner.imageGen = { enabled: false };
   assert.deepEqual(await runner.fillMissing(project), []);
 });
+
+test('自定义提示词原样提交生图，不再套用全片风格', async () => {
+  let seen = null;
+  const item = subject({
+    key: 'character:甲',
+    name: '甲',
+    promptOverride: '现代都市白领，短发，绿色风衣，纯白背景六视图角色板'
+  });
+  const project = {
+    id: 'p1',
+    title: '测试',
+    mode: 'manual',
+    stylePreset: 'donghua3d',
+    assetPlan: { subjects: [item] }
+  };
+  const runner = new AssetImageRunner({
+    drama: {
+      get: () => project,
+      refreshAssets: async () => {},
+      mapAsset: async () => {},
+      approveAssetImage: async () => {}
+    },
+    characters: {
+      addImageFromPath: async () => ({ id: 'img-1' })
+    },
+    imageGen: {
+      enabled: true,
+      generate: async (options) => {
+        seen = options;
+        return { file: '/tmp/x.png' };
+      }
+    },
+    store: {}
+  });
+  runner.ensureAsset = async () => ({ id: 'c1' });
+  runner.schedule = () => {};
+
+  const task = {
+    id: 't1',
+    projectId: 'p1',
+    subjectKey: item.key,
+    kind: 'character',
+    name: '甲',
+    status: 'running',
+    progress: 0,
+    cancelRequested: false
+  };
+  await runner.runTask(task);
+
+  assert.equal(task.status, 'done');
+  assert.equal(seen.prompt, '现代都市白领，短发，绿色风衣，纯白背景六视图角色板');
+  assert.doesNotMatch(seen.prompt, /中国3D动画/);
+  assert.match(seen.negative, /真人照片/);
+});

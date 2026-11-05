@@ -1360,6 +1360,24 @@ textarea { resize: vertical; line-height: 1.6; font-family: var(--mono); font-si
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.plan-prompt textarea {
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.plan-prompt .prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
 
 .asset-group { display: flex; flex-direction: column; gap: var(--sp-2); margin-bottom: var(--sp-4); }
 .asset-group:last-child { margin-bottom: 0; }

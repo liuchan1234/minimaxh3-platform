@@ -1511,7 +1511,20 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
         sound: shot.sound
       }))
     });
-    project.assetPlan = { subjects: storyboard.assetPlan?.subjects ?? [] };
+    // Re-analysis replaces the subject list, but a prompt the user edited for
+    // a still-needed subject should survive under the same key.
+    const promptOverrides = new Map(
+      (project.assetPlan?.subjects ?? [])
+        .filter((subject) => subject.promptOverride)
+        .map((subject) => [subject.key, subject.promptOverride])
+    );
+    project.assetPlan = {
+      subjects: (storyboard.assetPlan?.subjects ?? []).map((subject) => (
+        promptOverrides.has(subject.key)
+          ? { ...subject, promptOverride: promptOverrides.get(subject.key) }
+          : subject
+      ))
+    };
     project.estimatedSeconds = storyboard.estimatedSeconds ?? null;
     project.warnings = storyboard.warnings;
     await drama.refreshAssets(project);
@@ -1526,9 +1539,11 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
   try {
     const project = projectOr404(req, res);
     if (!project) return;
-    const { subjectKey, libraryId, approvedImageId } = req.body ?? {};
+    const { subjectKey, libraryId, approvedImageId, promptOverride } = req.body ?? {};
     if (!subjectKey) return res.status(400).json({ error: '缺少 subjectKey' });
-    if (approvedImageId !== undefined) {
+    if (promptOverride !== undefined) {
+      await drama.saveAssetPrompt(project, subjectKey, promptOverride);
+    } else if (approvedImageId !== undefined) {
       // 采用 one still as the character's look (资产验收).
       if (!approvedImageId) return res.status(400).json({ error: '缺少 approvedImageId' });
       await drama.approveAssetImage(project, subjectKey, String(approvedImageId));
