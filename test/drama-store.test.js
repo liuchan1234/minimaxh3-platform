@@ -980,6 +980,45 @@ test('没被任何镜头用到的角色不触发验收门禁', async () => {
   await cleanup();
 });
 
+test('资产库后加的造型自动进入已有项目，未使用不拦截', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏念薇' });
+  const project = await projectWithCast({ drama, characters, character });
+  await drama.approveAssetImage(
+    project,
+    'character:苏念薇',
+    characters.get(character.id).images[0].id
+  );
+  assert.equal(drama.assetPlanView(project).subjects[0].variants.length, 1);
+
+  // The project was analysed before this costume existed in the library.
+  const look = await characters.ensureVariant(character.id, {
+    label: '古装官服',
+    description: '仙界三处青灰色官服'
+  });
+  const temp = path.join(characters.store.path('characters', '.tmp'), '古装.png');
+  await fsp.writeFile(temp, PNG);
+  await characters.addImageFromPath(character.id, temp, '古装.png', { variantId: look.id });
+
+  await drama.refreshAssets(project);
+  const view = drama.assetPlanView(project);
+  const looks = view.subjects[0].variants;
+  assert.equal(looks.length, 2);
+  const added = looks.find((row) => row.variantLabel === '古装官服');
+  assert.equal(added.libraryVariantId, look.id);
+  assert.equal(added.imageCount, 1);
+  assert.equal(added.used, false);
+  // A costume nobody picked yet must not gate the stages it is not used by.
+  assert.equal(view.missing.length, 0);
+  assert.equal(view.unapproved.length, 0);
+  await drama.confirmStage(project, 'prompts');
+
+  // Refreshing again is idempotent.
+  await drama.refreshAssets(project);
+  assert.equal(drama.assetPlanView(project).subjects[0].variants.length, 2);
+  await cleanup();
+});
+
 test('换绑资产或删掉采用图都会清空采用', async () => {
   const { drama, characters, cleanup } = await setup();
   const character = await addCharacterMedia(characters, { name: '苏晚' });

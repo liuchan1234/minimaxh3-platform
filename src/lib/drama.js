@@ -12,7 +12,9 @@ import {
   imagesForVariant,
   mirrorPlanDefault,
   normalizeLibraryVariants,
+  normalizePlanVariant,
   normalizePlanVariants,
+  normalizeVariantLabel,
   planVariantId,
   qualifySubjectKey,
   shotVariantId,
@@ -376,6 +378,31 @@ export class DramaManager {
         const images = libVariant ? imagesForVariant(asset.images, libVariant.id) : [];
         if (!images.some((image) => image.id === variant.approvedImageId)) {
           variant.approvedImageId = null;
+          planChanged = true;
+        }
+      }
+      // A look added to the library after the project was analysed becomes
+      // available here too: re-analysis is blocked once assets are confirmed,
+      // so without this an in-flight project could never pick up a new
+      // costume. The look stays unused until a shot chooses it, so it never
+      // blocks the current gates.
+      if (asset) {
+        const knownLabels = new Set(variants.map((entry) => normalizeVariantLabel(entry.label)));
+        const knownIds = new Set(variants.map((entry) => entry.libraryVariantId).filter(Boolean));
+        for (const libVariant of normalizeLibraryVariants(asset)) {
+          const label = normalizeVariantLabel(libVariant.label);
+          if (!label || knownLabels.has(label) || knownIds.has(libVariant.id)) continue;
+          variants.push(normalizePlanVariant({
+            label,
+            description: libVariant.description,
+            imagePrompt: libVariant.imagePrompt,
+            sheetLayout: libVariant.sheetLayout,
+            sheetViews: libVariant.sheetViews,
+            requiredViews: libVariant.sheetViews,
+            libraryVariantId: libVariant.id
+          }));
+          knownLabels.add(label);
+          knownIds.add(libVariant.id);
           planChanged = true;
         }
       }

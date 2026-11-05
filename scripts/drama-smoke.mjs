@@ -259,6 +259,51 @@ check('重新分析保留造型级提示词与镜头选择',
   && reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] === lookLabel,
   `status=${reanalyzed.status} prompt=${reLook?.imagePromptCustom} shot=${reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] ?? '默认'}`);
 
+// A costume added to the library after the storyboard was confirmed must show
+// up in the running project without re-analysis (which is already blocked).
+const lateLabel = '夜行便装';
+const lateVariant = await json(`/api/characters/${lookCharacter.id}`, {
+  method: 'PATCH',
+  headers: jsonHeaders,
+  body: JSON.stringify({
+    variants: [
+      {
+        id: 'default',
+        label: '',
+        description: '现代职场女性，白衬衫黑西裤，齐肩短发',
+        imagePrompt: '同一张脸，2×3六视图定妆板，白衬衫黑西裤，纯白背景'
+      },
+      {
+        id: lookVariant.id,
+        label: lookLabel,
+        description: '仙界三处青灰色官服，束发，淡妆',
+        imagePrompt: '同一张脸，2×3六视图定妆板，青灰色官服，束发，纯白背景'
+      },
+      {
+        label: lateLabel,
+        description: '深色夜行便装，束发，无配饰',
+        imagePrompt: '同一张脸，2×3六视图定妆板，深色夜行便装，纯白背景'
+      }
+    ]
+  })
+});
+const lateLook = lateVariant.data.character?.variants?.find((look) => look.label === lateLabel);
+check('给已有角色追加造型',
+  lateVariant.status === 200 && Boolean(lateLook?.id),
+  `status=${lateVariant.status} looks=${(lateVariant.data.character?.variants ?? []).map((look) => look.label || '默认').join('/')}`);
+
+const lateView = await json(`/api/drama/projects/${lookProject.id}`);
+const lateSubject = (lateView.data.assetPlan?.subjects ?? []).find((subject) => subject.key === identityKey);
+const lateRow = lateSubject?.variants?.find((look) => look.variantLabel === lateLabel);
+check('已有项目自动同步新造型，未使用不拦截',
+  lateView.status === 200
+  && lateSubject?.variants?.length === 3
+  && lateRow?.libraryVariantId === lateLook?.id
+  && lateRow?.used === false
+  && !(lateView.data.assetPlan?.missing ?? []).some((row) => row.variantLabel === lateLabel)
+  && !(lateView.data.assetPlan?.unapproved ?? []).some((row) => row.variantLabel === lateLabel),
+  `status=${lateView.status} looks=${lateSubject?.variants?.length} used=${lateRow?.used} missing=${lateRow?.hasImage}`);
+
 const lookProjectRemoved = await json(`/api/drama/projects/${lookProject.id}`, { method: 'DELETE' });
 check('删除造型测试项目', lookProjectRemoved.status === 200, `status=${lookProjectRemoved.status}`);
 

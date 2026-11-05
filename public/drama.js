@@ -28,6 +28,7 @@ import {
   rowVariantId,
   shotVariantOptions,
   shotVariantValue,
+  subjectInShot,
   variantDisplayLabel
 } from './variant-ui.js';
 
@@ -2185,6 +2186,49 @@ function shotSubjectChecks(project, shot, ro) {
   }).join('') || '<span class="muted tiny">还没有可绑定的角色或场景</span>';
 }
 
+/**
+ * Look picker for the prompts stage: a project may pick up a costume from the
+ * asset library after its storyboard was confirmed, so the choice must be
+ * reachable without going all the way back to the shot editor. Only characters
+ * already in the shot with several looks get a selector.
+ */
+function shotLookPicker(project, shot, ro) {
+  const subjects = (project.assetPlan?.subjects ?? []).filter((subject) => (
+    subject.kind === 'character'
+    && subjectInShot(shot, subject)
+    && shotVariantOptions(subject).length
+  ));
+  if (!subjects.length) return '';
+  const rows = subjects.map((subject) => {
+    const options = shotVariantOptions(subject);
+    const selected = shotVariantValue(shot, subject.key);
+    const chosen = options.find((option) => option.id === selected) ?? options[0];
+    const planRow = planVariantRows(subject).find((row) => rowVariantId(row) === chosen?.id);
+    const unready = planRow && (
+      !planRow.hasImage
+      || (planRow.approvalRequired && !planRow.approved)
+    );
+    const warn = unready
+      ? `<span class="variant-cap">「${escapeHtml(chosen.label)}」还没${planRow.hasImage ? '采用定妆照' : '定妆图'}，先回资产阶段补上</span>`
+      : '';
+    return `
+      <label class="shot-char">${escapeHtml(subject.name)}
+        <select class="variant-select" data-shot-variant="${escapeHtml(subject.key)}" aria-label="${escapeHtml(subject.name)}的造型"${ro}>
+          ${options.map((option) => `<option value="${escapeHtml(option.id)}"${option.id === selected ? ' selected' : ''}>${escapeHtml(option.label)}</option>`).join('')}
+        </select>
+      </label>
+      ${warn}
+    `;
+  }).join('');
+  return `
+    <div class="shot-chars">
+      <span class="muted tiny">本镜造型</span>
+      ${rows}
+      ${ro ? '' : '<span class="muted tiny">换造型后重新生成本镜提示词</span>'}
+    </div>
+  `;
+}
+
 /** Characters bound to this shot: the only legal speakers for its lines. */
 function shotSpeakerSubjects(project, shot) {
   return (project.assetPlan?.subjects ?? []).filter((subject) => (
@@ -2336,7 +2380,10 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
     `;
   }
   if (stage === 'prompts') {
-    return promptBlock(project, shot, locked || !stageEditable);
+    return `
+      ${shotLookPicker(project, shot, locked || !stageEditable ? ' disabled' : '')}
+      ${promptBlock(project, shot, locked || !stageEditable)}
+    `;
   }
   if (stage === 'external') {
     return `
