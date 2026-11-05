@@ -35,6 +35,9 @@ export function buildDirectorMessages({ project, shot, refs }) {
     key: subject.key,
     name: subject.name,
     kind: subject.kind,
+    // The key already carries `::label` for a non-default look; the explicit
+    // field tells the director the costume is fixed by this shot.
+    variant: subject.variantLabel || '',
     description: subject.description || '',
     reference: subject.pictureStart === subject.pictureEnd
       ? `Picture ${subject.pictureStart}`

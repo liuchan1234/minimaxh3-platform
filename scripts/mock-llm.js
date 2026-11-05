@@ -7,18 +7,17 @@ import http from 'node:http';
 const port = Number(process.env.MOCK_LLM_PORT ?? 8199);
 
 function namesFrom(messages) {
-  const text = (messages ?? []).map((message) => message.content).join('\n');
-  const names = [...text.matchAll(/"name"\s*:\s*"([^"]+)"/g)]
-    .map((match) => match[1])
-    // The system prompt's JSON example is not part of the cast.
-    .filter((name) => !name.startsWith('角色名'));
-  // Dialogue lines in the story ("苏晚：…") name the cast even when the
-  // caller did not pick characters from the library. Only the <story> block
-  // is dialogue: the surrounding instructions also contain "label：" lines.
+  // Only user messages count: the system prompt's JSON example names a cast
+  // that is not in the library, and it must not outrank the selected assets.
   const userText = (messages ?? [])
     .filter((message) => message.role === 'user')
     .map((message) => String(message.content ?? ''))
     .join('\n');
+  const names = [...userText.matchAll(/"name"\s*:\s*"([^"]+)"/g)]
+    .map((match) => match[1]);
+  // Dialogue lines in the story ("苏晚：…") name the cast even when the
+  // caller did not pick characters from the library. Only the <story> block
+  // is dialogue: the surrounding instructions also contain "label：" lines.
   const storyBlocks = [...userText.matchAll(/<story>\n?([\s\S]*?)<\/story>/g)].map((match) => match[1]);
   const storyText = storyBlocks.length ? storyBlocks.join('\n') : '';
   const speakers = [...storyText.matchAll(/^[\s　]*([一-龥A-Za-z0-9·]{1,12})\s*[：:]/gm)]
@@ -260,12 +259,32 @@ const server = http.createServer((req, res) => {
     // A deliberately long story exercises the over-cap warning path.
     const storyMatch = userText.match(/<story>\n?([\s\S]*?)<\/story>/);
     const longStory = (storyMatch?.[1]?.length ?? 0) > 300;
+    // Transmigration stories exercise character looks end to end: the lead
+    // gets a second costume, one shot selects it and the next stays in the
+    // default (modern) look.
+    const twoEra = /穿越|两世|仙界|古代/.test(userText);
+    const heroLook = {
+      label: '古装官服',
+      description: '仙界三处青灰色官服，束发，淡妆',
+      imagePrompt: '同一张脸，2×3六视图定妆板，青灰色官服，束发，纯白背景'
+    };
     const storyboard = {
-      title: '雨夜急诊',
-      synopsis: '雨夜，医生在走廊里拦住准备离开的家属，逼他说出真相。',
+      title: twoEra ? '两世为人' : '雨夜急诊',
+      synopsis: twoEra
+        ? '苏念薇从现代职场穿到仙界人事局，同一张脸换了一身官服。'
+        : '雨夜，医生在走廊里拦住准备离开的家属，逼他说出真相。',
       style: '写实电影感，冷色，手持跟拍，浅景深',
       estimatedSeconds: longStory ? 200 : shotSeconds * 2,
       characters: cast.map((name) => ({ name, visual: '与定妆图一致', voice: '低沉、语速偏慢' })),
+      ...(twoEra ? {
+        assets: [{
+          name: lead,
+          kind: 'character',
+          description: '现代职场女性，白衬衫黑西裤，齐肩短发',
+          imagePrompt: '同一张脸，2×3六视图定妆板，白衬衫黑西裤，纯白背景',
+          variants: [heroLook]
+        }]
+      } : {}),
       shots: [
         {
           duration: shotSeconds,
@@ -274,13 +293,16 @@ const server = http.createServer((req, res) => {
           movement: '跟拍',
           transition: 'cut',
           mood: '紧张克制',
-          prompt: '雨夜医院走廊，冷白灯管闪烁，人物快步走来，白大褂下摆被风带起，中景跟拍，表情紧绷。',
+          prompt: twoEra
+            ? '仙界街署门前，晨光斜洒，人物穿着青灰官服快步走来，中景跟拍，表情紧绷。'
+            : '雨夜医院走廊，冷白灯管闪烁，人物快步走来，白大褂下摆被风带起，中景跟拍，表情紧绷。',
           characters: cast,
+          ...(twoEra ? { variants: { [lead]: heroLook.label } } : {}),
           dialogue_lines: [
-            { speaker: lead, text: '病人还在里面，你现在不能走。', delivery: '压低声音，最后一个字咬得很紧' },
+            { speaker: lead, text: twoEra ? '三处的折子，我今晚必须看完。' : '病人还在里面，你现在不能走。', delivery: '压低声音，最后一个字咬得很紧' },
             ...(other ? [{ speaker: other, text: '让开，我已经签过字了。', delivery: '克制到发抖' }] : [])
           ],
-          sound: '雨点砸窗、远处推车轮子、灯管电流声'
+          sound: twoEra ? '木构廊下的风声、远处更鼓、衣料摩擦' : '雨点砸窗、远处推车轮子、灯管电流声'
         },
         {
           duration: shotSeconds,
@@ -289,10 +311,16 @@ const server = http.createServer((req, res) => {
           movement: '手持',
           transition: 'cut',
           mood: '逼问',
-          prompt: '走廊尽头反打近景，人物停下脚步回头，脸上雨水和汗混在一起，背景只有一盏红灯，手持轻微晃动。',
+          prompt: twoEra
+            ? '现代办公室，窗外夜色和霓虹，人物穿着白衬衫坐在工位前回头，近景，手持轻微晃动。'
+            : '走廊尽头反打近景，人物停下脚步回头，脸上雨水和汗混在一起，背景只有一盏红灯，手持轻微晃动。',
           characters: cast,
-          dialogue_lines: [{ speaker: lead, text: '你们到底瞒了我什么？', delivery: '压着火气' }],
-          sound: '雨声转闷、呼吸声、低频心跳'
+          dialogue_lines: [{
+            speaker: lead,
+            text: twoEra ? '这份转正申请，我还没签字。' : '你们到底瞒了我什么？',
+            delivery: '压着火气'
+          }],
+          sound: twoEra ? '空调低鸣、键盘敲击、远处电话铃' : '雨声转闷、呼吸声、低频心跳'
         }
       ]
     };

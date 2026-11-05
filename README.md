@@ -38,12 +38,14 @@
 
 默认新建的是**手动工作台**：每一步都要人点确认，平台不会自动开始烧 GPU。
 
-1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`）。**角色**还可以带 1 条参考音频（MP3 / WAV 最稳，5–15 秒单人干声，不要背景音乐和混响）：这是 H3 的**音色参考**，只属于这个角色，重新上传会替换旧文件；情绪、语速、语气仍由分镜的「表演情绪」和台词控制，不需要录多条。参考音频和图片一起存在资产库，做短剧时不用再单独上传。
+1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`；角色按**造型**分别计数，见下面的「角色造型」）。**角色**还可以带 1 条参考音频（MP3 / WAV 最稳，5–15 秒单人干声，不要背景音乐和混响）：这是 H3 的**音色参考**，只属于这个角色，重新上传会替换旧文件；情绪、语速、语气仍由分镜的「表演情绪」和台词控制，不需要录多条。参考音频和图片一起存在资产库，做短剧时不用再单独上传。
 2. 粘贴故事原文、勾选本集资产、选**本集节奏**、画幅和**画面风格** →「生成分镜」。不再手填总时长：DeepSeek 先按故事信息量和节奏估算本集时长（`estimatedSeconds`），再按这个时长拆镜。节奏分三档——**舒缓**（约 60–100 秒，6–10 镜，留白多）、**标准**（约 35–65 秒，4–8 镜）、**紧凑**（约 20–40 秒，3–6 镜，对白密）；参考区间只用于提示模型，硬上限仍是 `DRAMA_MAX_PROJECT_SECONDS`（默认 120 秒）。故事太长时会返回常驻提示，建议拆成多集。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。生成后直接进入项目工作区。
 
    **画面风格**是全片锁定的：选「真人电影感 / 3D 国漫仙侠 / 厚涂国漫 / 日系动画」之一，风格描述会同时写进拆镜提示词、每张资产图提示词和每个镜头提示词，并配一组负向提示词（选真人就压动漫/CG，选 3D 就压真实皮肤）。「智能」表示让拆镜模型自己决定。风格可以在工作区头部随时改，但**已生成的资产图不会自动重画**，需要重新生图；直接改风格文本等于自定义风格，预设会被清掉。资产卡片里展开「最终生图提示词（含画面风格）」，可以看到实际提交给 Qwen 的完整提示词和对应的负向提示词。场景名统一用「地点-时段」（如「客厅-夜」），全片同名即复用同一张场景图。
+
+   拆镜模型返回的 `style` **只允许写画风 / 媒介 / 质感 / 色调 / 镜头语言**，不会把服装、场景、时代、时段或景别写进去——「青灰官服、木构街署、晨光斜洒」这类内容属于造型或镜头描述，写进 `style` 会被拼到每一张资产图上（现代办公室也会被画成古装）。衣装变化请用角色的[造型](#角色造型同一角色多套服装)，场景和时间请写进镜头自己的画面描述。
 3. **① 分镜**：逐镜改画面描述 / 时长 / 景别 / 机位 / 运镜 / 接上一镜 / 表演情绪 / 台词 / 说话人 / 环境声 / 种子，可增删排序；总时长超上限标红。镜头默认收起，点「展开」编辑，避免一屏堆满输入框。景别、机位、运镜、接法是**受控词表**（下拉选择）；模型返回的同义词会归一（`medium close-up`→中近景、`dolly in`→推近），认不出的原文保留并标「非标准」，不会静默丢失。运镜和情绪会写进最终提示词的 `detailed_description`；接法决定下一镜是末帧开画还是用参考视频承接。生成分镜时模型会先按场景节拍重组剧情，并要求每镜写清起幅/落幅、保持人物轴线和视线方向、对话优先正反打。解析阶段还会检查衔接：换场景却标成「连续」会自动改为「切」，相邻硬切景别和机位完全相同会在项目顶部提示剪辑点可能生硬。
-4. **② 资产**：给每个资产补图，或点「从我的资产选择」把 R2 素材库里的图复制进项目资产库；缺图时主按钮禁用并列出缺哪几个，也可「跳过缺失」。上传会自动在资产库建记录并建立映射。配了生图 GPU 的话，每项还有「AI 生图 / AI 重生」，一次「AI 补齐缺图」会把清单里缺的部分排进队列（详见[生图 GPU](#生图-gpuqwen-image-资产图片)）。
+4. **② 资产**：给每个资产补图，或点「从我的资产选择」把 R2 素材库里的图复制进项目资产库；缺图时主按钮禁用并列出缺哪几个，也可「跳过缺失」。上传会自动在资产库建记录并建立映射。角色有多套造型时卡片上会多出造型页签，图片、采用和提示词都按造型分开（见下面的[角色造型](#角色造型同一角色多套服装)）。配了生图 GPU 的话，每项还有「AI 生图 / AI 重生」，一次「AI 补齐缺图」会把清单里缺的部分排进队列（详见[生图 GPU](#生图-gpuqwen-image-资产图片)）。
 5. **③ 提示词**：点「生成全部提示词」或单镜「重新生成」。平台按 `<Subject N>` / `<Picture N>` 组装六段式 H3 提示词，编号与本镜参考图来自同一次解析，不会错位。提示词作为记录保存，可直接手改。分镜改过、或本镜参考图增删过（编号会变），或本镜用到的角色参考音频换了，都会标「可能过期」，但不拦下一步。发现少图可以点「← 返回补图」退回资产阶段，补完再确认回来。
 
    **角色参考音频（音色参考）的归属规则**：只有本镜有台词、并且说话人（`speakerId`；为空时取本镜第一个角色）正是该角色的参考资产时，才把这条音频作为 `ref_audio_N` 送进 H3，单镜最多 3 条（`DRAMA_VOICE_REFS=0` 可整体关闭）。提示词用 `<Audio N> is the voice-timbre reference for <Subject M> (SM).` 写明「这条音频属于谁」，台词行写 `using the vocal identity and timbre of <Audio N>`，并注明只保留音色、情绪/语速/语气按表演描述调整、不复制原音频里的台词和背景声。**不会把一个角色的声音借给同镜的其他角色**：说话人没有音频、说话人不在本镜参考资产里、或本镜没台词，都不挂音频，提示词也不会出现 `<Audio>`。
@@ -57,6 +59,18 @@
 依赖：自动拆镜需要 `DEEPSEEK_API_KEY`；视频上传校验、平台逐镜生成和两种模式的合成都需要 `ffmpeg`/`ffprobe`。缺 key 时「生成分镜」禁用（已有项目仍可打开和编辑），网页上暂时不能新建项目；缺 ffmpeg 时上传、平台生成和合成按钮禁用。
 
 **注意**：项目里的资产按种类 + 名字匹配。删除资产库记录后，资产清单会回到「缺图」；六视图角色板只上传一张图，提示词会要求按本镜景别 / 机位选取对应视图。自动模式开始生成时会把资产图片快照进项目，运行中的项目不受后续改名影响。
+
+### 角色造型（同一角色、多套服装）
+
+穿越、伪装、年龄跨度这类故事里，同一个角色会有明显不同的造型——比如苏念薇在现代职场穿西装，到了仙界换成青灰官服。**一个角色可以带多套「造型」**：每套造型有自己的描述、生图提示词、六视图角色板、图片（各自最多 6 张）和「用这张」采用图；**参考音频、名字、说话人身份仍然只有一份**，不随造型复制。
+
+- **资产库**：角色卡按造型分组，第一套永远是「默认造型」（列表里显示为「默认造型」，顶层描述 / 提示词 / 角色板就是它）。表单里「＋ 添加造型」可以再加其他造型，填标签（如「现代职场」「古装官服」）、描述和提示词。标签在同一个角色内不能重复，`默认`/`default` 视为默认造型；默认造型和最后一个造型不能删，已经传了图的造型也不能删（先删图）。
+- **分镜**：拆镜模型看到多个造型时会按剧情拆分，并在每镜的 `variants` 里声明这个角色本镜用哪套（如 `{"苏念薇": "古装官服"}`）。镜头编辑器里，勾选中的多造型角色旁边会出现一个造型下拉，默认造型 + 其他造型；改选后只影响这一镜。
+- **资产阶段**：多造型角色会显示造型页签，切换查看每套造型的图、任务、采用状态和最终提示词；生图、上传、从素材库选择、AI 补齐都按当前造型进行，互不串图。缺图 / 待确认按「造型」统计，只有**被镜头用到的造型**才阻塞下一步；没被用到的造型可以先空着。批量生成会一次补齐所有被用到的缺图造型。
+- **提示词与视频**：参考图按本镜选中的造型取（`<Picture N>` 来自那套造型的图），提示词里会写「（造型：古装官服）」；同一角色的音频仍只挂一次 `<Audio N>`，不会因为两套造型多出音频槽。
+- **旧项目**：升级后自动变成「只有默认造型」，不用重新拆镜、也不用重生成提示词；镜头没有 `characterVariants` 时一律按默认造型处理，行为和以前一致。
+
+数据上，素材库角色记录升级到 v2：`variants: [{id, label, description, imagePrompt, sheetLayout, sheetViews}]`（`id` 为 `default` 或 `var-<uuid>`，改标签不改 id），图片带 `variantId`；项目资产清单的每个角色 subject 也带 `variants`，镜头用 `characterVariants: {角色key: 造型id}` 记录本镜造型。迁移只补默认造型和 `variantId`，不删图、不改时间戳、不强制重新拆镜。
 
 ## 小说工作台
 
@@ -285,7 +299,7 @@ IMAGE_POD_ID=<pod-id>
 | `DRAMA_FFMPEG_CONCAT_MODE` | 否 | `auto` | `auto` / `copy` / `reencode` |
 | `FFMPEG_BIN` | 否 | `ffmpeg` | 二进制路径 |
 | `FFPROBE_BIN` | 否 | `ffprobe` | 二进制路径 |
-| `CHARACTER_IMAGES_MAX` | 否 | `6` | 每个资产最多图片；六视图角色板算一张 |
+| `CHARACTER_IMAGES_MAX` | 否 | `6` | 每个资产最多图片；角色按**每个造型**分别计算；六视图角色板算一张 |
 | `CHARACTER_IMAGES_PER_SHOT` | 否 | `2` | 每镜每角色最多参考图 |
 | `CHARACTER_AUDIOS_MAX` | 否 | `1` | 每个角色参考音频条数；重新上传会替换最旧的一条，设 `0` 关闭上传 |
 | `CHARACTER_AUDIO_MAX_MB` | 否 | `20` | 单条参考音频大小上限（同时受 `MAX_UPLOAD_MB` 夹取） |
@@ -425,10 +439,10 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
 | GET | `/api/jobs/:id/result` | 成片（附件下载） |
 | GET | `/api/characters` | 资产库列表（角色 / 场景 / 道具） |
-| POST | `/api/characters` | `{name, description, voice, kind, sheetLayout, sheetViews, imagePrompt}` |
-| PATCH | `/api/characters/:id` | 改资料 / 种类 / 角色板形式 |
+| POST | `/api/characters` | `{name, description, voice, kind, sheetLayout, sheetViews, imagePrompt, variants?}`；`variants` 仅角色，全量造型数组，重复标签 409 |
+| PATCH | `/api/characters/:id` | 改资料 / 种类 / 角色板形式；带 `variants` 时全量替换造型（默认 / 唯一 / 有图的造型不能删） |
 | DELETE | `/api/characters/:id` | 被项目引用时返回 409 |
-| POST | `/api/characters/:id/images` | multipart `files`（最多 6 张）或 `{uploadId}` / `{assetId}`，可带 `view` |
+| POST | `/api/characters/:id/images` | multipart `files`（每造型最多 6 张）或 `{uploadId}` / `{assetId}`，可带 `view` / `variantId`（缺省默认造型） |
 | DELETE | `/api/characters/:id/images/:imageId` | 删图与文件 |
 | GET | `/api/characters/:id/images/:file` | 资产图预览（需登录） |
 | POST | `/api/characters/:id/audios` | multipart `files`（MP3/WAV/FLAC/M4A/OGG/AAC，仅角色；重新上传替换旧音频）或 `{uploadId}` / `{assetId}` |
@@ -436,12 +450,12 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | GET | `/api/characters/:id/audios/:file` | 参考音频试听（需登录，按扩展名设 `Content-Type`） |
 | GET | `/api/drama/projects` | 项目摘要列表（含 `mode` / `stage` / `pacing` / `estimatedSeconds`）；摘要不含镜头数组，镜头数看 `progress.total` |
 | POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, pacing?, storyboard?}`；`pacing` 为 `舒缓` / `标准` / `紧凑`（默认标准）。`targetSeconds` 仅为旧版兼容硬上限，不再作为提示词目标 |
-| GET | `/api/drama/projects/:id` | 完整项目、镜头、资产清单、提示词记录、进度 |
+| GET | `/api/drama/projects/:id` | 完整项目、镜头（含 `characterVariants`）、资产清单（角色含 `variants`）、提示词记录、进度 |
 | PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled） |
-| PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId}` 映射资产库记录；`{subjectKey, promptOverride}` 保存该资产的自定义生图提示词（空串恢复自动） |
+| PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId, variantId?}` 映射资产库记录；`{subjectKey, promptOverride, variantId?}` 保存该资产（或该造型）的自定义生图提示词（空串恢复自动）；`variantId` 缺省为默认造型 |
 | POST | `/api/drama/projects/:id/prompts` | `{shotId?}` 按 `<Subject N>` / `<Picture N>` 生成并保存每镜最终提示词；已有视频的镜头锁定（单镜请求返回 409，批量请求跳过） |
 | GET | `/api/drama/projects/:id/asset-images` | `{enabled, tasks}`：本项目的生图队列（内存态） |
-| POST | `/api/drama/projects/:id/asset-images` | `{subjectKeys?, force?}` 排队生成资产图；不给 `subjectKeys` 就是补齐缺图，返回 202 |
+| POST | `/api/drama/projects/:id/asset-images` | `{subjectKeys?, force?}` 排队生成资产图；`subjectKeys` 支持 `character:名字::造型标签`（普通 key = 默认造型）；不给 `subjectKeys` 就是补齐缺图，返回 202 |
 | POST | `/api/image/tasks/:id/cancel` | 取消排队中 / 生成中的单张图 |
 | GET | `/api/image/pod` | 生图 GPU 状态、运行时长、估算费用 |
 | POST | `/api/image/pod/start` · `/stop` | 启动 / 释放生图 pod（外部模式返回 400） |
@@ -499,6 +513,7 @@ src/lib/media.js     扩展名/文件头白名单（上传和素材库共用）
 src/lib/runpod.js    RunPod REST（查询/启停/重建/每小时 2 次上限）
 src/lib/store.js     原子 JSON 写、目录初始化
 src/lib/characters.js  角色库 + 定妆图 / 参考音频（卷内存储、文件头校验）
+src/lib/character-variants.js 角色造型的纯函数：标签归一、id、qualified key、镜头 map 校验
 src/lib/drama.js       短剧项目状态机、持久化、重启对账、校验、估算
 src/lib/drama-runner.js 逐镜生成、取消、失败重试、ffmpeg 合成
 src/lib/drama-schema.js 分镜 JSON 解析、夹取、镜头编辑校验（纯函数）
@@ -512,6 +527,7 @@ src/lib/image-workflow.js  按 class_type 改写 Qwen 生图 API 图（纯函数
 src/lib/image-gen.js   生图 pod 的 Comfy 客户端：唤醒、提交、轮询、取图
 src/lib/asset-images.js 资产图队列 + 提示词模板（六视图 / 场景 / 道具）
 public/              单页前端（lib.js 共用工具，drama.js 短剧页签，
+                     variant-ui.js 造型分组/镜头下拉纯函数，
                      novel.html / novel.js / novel.css 小说工作台）
 workflows/           api-base.json（已验证的 26 节点 API 图）、三个 pod 创建 payload、
                      qwen-image-2512-api.json（生图 API 图）、

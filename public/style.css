@@ -1718,6 +1718,95 @@ button.tree-label:hover { background: transparent; }
   pointer-events: none;
 }
 
+/* ------------------------------------------------------------ character looks */
+
+/* One identity, several costumes: chips choose the look, one panel shows it. */
+.variant-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.variant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 0;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.variant-chip:hover { border-color: var(--accent); color: var(--text); }
+.variant-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+.variant-chip.missing { border-color: rgba(248, 113, 113, .45); }
+.variant-badge {
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: rgba(251, 191, 36, .16);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 400;
+}
+.variant-chip.missing .variant-badge {
+  background: rgba(248, 113, 113, .16);
+  color: var(--danger);
+}
+
+/* Library cards: one block per look, default first. */
+.variant-section { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-2); }
+.variant-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--line-soft);
+}
+.variant-section > .variant-row:first-child { padding-top: 0; border-top: none; }
+.variant-row-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.variant-row-head b { font-size: var(--fs-sm); }
+.variant-row p { margin: 0; }
+
+/* Library form: editable extra looks. */
+.variant-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) 0;
+  border-top: 1px dashed var(--line);
+}
+.variant-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.variant-rows { display: flex; flex-direction: column; gap: var(--sp-2); }
+.variant-rows .variant-row { border-top: 1px dashed var(--line-soft); }
+.variant-rows .variant-row:first-child { border-top: none; padding-top: 0; }
+.variant-row input[data-variant-label] { flex: 1; min-width: 140px; }
+
+/* Shot editor: pick the look next to the "本镜出现" checkbox. */
+.shot-char { display: inline-flex; align-items: center; gap: 6px; }
+.variant-select {
+  width: auto;
+  max-width: 150px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.variant-cap { color: var(--muted); font-size: 11px; }
+
 /* ---------------------------------------------------------------- responsive */
 
 @media (max-width: 1100px) {

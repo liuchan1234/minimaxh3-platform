@@ -90,7 +90,8 @@ export function progressSummary(project) {
 
 const namesOf = (subjects, limit = 4) => subjects
   .slice(0, limit)
-  .map((subject) => `「${subject.name}」`)
+  // Plan rows are per look; the look label disambiguates two rows of one name.
+  .map((subject) => `「${subject.name}${subject.variantLabel ? `·${subject.variantLabel}` : ''}」`)
   .join('、') + (subjects.length > limit ? '…' : '');
 
 export function gateState(project) {

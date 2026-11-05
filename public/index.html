@@ -275,6 +275,13 @@
             <label class="upload-btn">＋ 参考音频<input id="char-audio-files" type="file" accept="audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac" hidden></label>
             <span id="char-audio-hint" class="muted tiny">每个角色 1 条，5–15 秒单人干声；重新上传会替换</span>
           </div>
+          <div id="char-variants" class="variant-editor">
+            <div class="variant-editor-head">
+              <span class="muted tiny">其他造型（同一张脸，不同服装 / 发型 / 身份）。上面的描述和图片属于默认造型。</span>
+              <button class="btn ghost sm" type="button" data-variant-add>＋ 添加造型</button>
+            </div>
+            <div id="char-variant-rows" class="variant-rows"></div>
+          </div>
           <div class="row wrap">
             <label class="upload-btn">＋ 图片<input id="char-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
             <span id="char-file-hint" class="muted tiny"></span>

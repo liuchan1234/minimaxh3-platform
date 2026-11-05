@@ -5,6 +5,19 @@ import { canonicalAspect, normalizeParams } from './workflow.js';
 import { DEFAULT_PACING, normalizePacing, normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
 import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
 import { directionSignature } from './prompt-director.js';
+import {
+  DEFAULT_VARIANT_ID,
+  cleanCharacterVariants,
+  findLibraryVariant,
+  imagesForVariant,
+  mirrorPlanDefault,
+  normalizeLibraryVariants,
+  normalizePlanVariants,
+  planVariantId,
+  qualifySubjectKey,
+  shotVariantId,
+  variantDisplayLabel
+} from './character-variants.js';
 import { projectStyle, resolveStyle } from './styles.js';
 import { buildSubjectPrompt } from './asset-images.js';
 import { archiveFolderFor } from './drama-archive.js';
@@ -46,7 +59,8 @@ function shotSignature(shot) {
     shot.prompt, shot.duration, shot.dialogue, shot.sound,
     shot.framing ?? '', shot.angle ?? '', shot.movement ?? '', shot.mood ?? '',
     shot.speakerId ?? '',
-    shot.characterIds ?? [], shot.subjectKeys ?? [], shot.promptFinal ?? '',
+    shot.characterIds ?? [], shot.subjectKeys ?? [], shot.characterVariants ?? {},
+    shot.promptFinal ?? '',
     Array.isArray(shot.dialogueLines) ? shot.dialogueLines : null
   ]);
 }
@@ -96,6 +110,35 @@ function subjectUsed(project, subject, asset = null) {
   return false;
 }
 
+/**
+ * Is one look of a character needed by the episode? The plan records
+ * per-variant shot numbers, but hand-edited or older plans only carry the
+ * shot-side selections, so fall back to those.
+ */
+function variantUsed(project, subject, variant) {
+  if (!variant) return false;
+  if ((variant.usedInShots ?? []).length) return true;
+  const ids = new Set([subject?.libraryId].filter(Boolean));
+  return (project.shots ?? []).some((shot) => {
+    const listed = (shot.subjectKeys ?? []).includes(subject.key);
+    const byId = (shot.characterIds ?? []).some((id) => ids.has(id));
+    if (!listed && !byId) return false;
+    // A shot that only names the character id predates looks: it means default.
+    if (!listed) return variant.id === DEFAULT_VARIANT_ID;
+    return shotVariantId(shot, subject.key) === variant.id;
+  });
+}
+
+/** The plan subject a library record points at, if any. */
+function planSubjectFor(project, asset) {
+  if (!asset) return null;
+  const key = `character:${String(asset.name ?? '').trim().toLowerCase()}`;
+  return (project.assetPlan?.subjects ?? []).find((subject) => (
+    subject.kind === 'character'
+    && (subject.libraryId === asset.id || subject.key === key)
+  )) ?? null;
+}
+
 /** Project persistence, state machine, run validation and restart reconciliation. */
 export class DramaManager {
   constructor({ store, characters, config, promptDirector = null }) {
@@ -115,7 +158,92 @@ export class DramaManager {
     await fsp.mkdir(this.store.path('drama', '.tmp'), { recursive: true });
     const data = await this.store.readJson('drama.json', { projects: [] });
     this.projects = Array.isArray(data?.projects) ? data.projects : [];
+    let migrated = false;
+    for (const project of this.projects) {
+      if (this.migrateProject(project)) migrated = true;
+    }
+    if (migrated || data?.version !== 2) await this.persist();
     await this.reconcile();
+  }
+
+  /**
+   * Bring one project up to the variants schema in place. Old projects keep
+   * every shot and image: they simply become the default look, and shots with
+   * no explicit choice stay on it. Returns true when anything changed.
+   */
+  migrateProject(project) {
+    const before = JSON.stringify(project);
+    const assets = Array.isArray(project.characters) ? project.characters : [];
+    const assetByName = new Map(
+      assets.map((asset) => [`${asset.kind ?? 'character'}:${String(asset.name).toLowerCase()}`, asset])
+    );
+    for (const asset of assets) {
+      if ((asset.kind ?? 'character') === 'character') {
+        asset.variants = normalizeLibraryVariants(asset);
+        for (const image of asset.images ?? []) {
+          if (!image.variantId) image.variantId = DEFAULT_VARIANT_ID;
+        }
+      } else {
+        delete asset.variants;
+        for (const image of asset.images ?? []) delete image.variantId;
+      }
+    }
+
+    const plan = Array.isArray(project.assetPlan?.subjects) ? project.assetPlan.subjects : [];
+    for (const subject of plan) {
+      if ((subject.kind ?? 'character') !== 'character') {
+        delete subject.variants;
+        continue;
+      }
+      const asset = (subject.libraryId && assets.find((item) => item.id === subject.libraryId))
+        || assetByName.get(`character:${String(subject.name).toLowerCase()}`)
+        || null;
+      const variants = normalizePlanVariants(subject);
+      for (const variant of variants) {
+        const libVariant = asset
+          ? findLibraryVariant(asset, { variantId: variant.libraryVariantId, label: variant.label })
+          : null;
+        variant.libraryVariantId = libVariant?.id ?? null;
+        if (variant.approvedImageId) {
+          const images = libVariant ? imagesForVariant(asset.images, libVariant.id) : [];
+          if (!images.some((image) => image.id === variant.approvedImageId)) {
+            variant.approvedImageId = null;
+          }
+        }
+      }
+      subject.variants = variants;
+      mirrorPlanDefault(subject);
+    }
+
+    const planByKey = new Map(plan.map((subject) => [subject.key, subject]));
+    for (const shot of project.shots ?? []) {
+      const next = {};
+      for (const [key, variantId] of Object.entries(cleanCharacterVariants(shot.characterVariants ?? {}))) {
+        const subject = planByKey.get(key);
+        if (!subject || subject.kind !== 'character') continue;
+        if (!(shot.subjectKeys ?? []).includes(key)) continue;
+        if (!(subject.variants ?? []).some((variant) => variant.id === variantId)) continue;
+        next[key] = variantId;
+      }
+      if (Object.keys(next).length) shot.characterVariants = next;
+      else delete shot.characterVariants;
+
+      // Rebuild the per-look usage from what the shots actually say.
+      const index = Number(shot.index);
+      if (!Number.isInteger(index) || index <= 0) continue;
+      for (const key of shot.subjectKeys ?? []) {
+        const subject = planByKey.get(key);
+        if (!subject || subject.kind !== 'character') continue;
+        const chosen = shotVariantId(shot, key);
+        const variant = (subject.variants ?? []).find((item) => item.id === chosen)
+          ?? subject.variants?.[0];
+        if (variant && !variant.usedInShots.includes(index)) variant.usedInShots.push(index);
+      }
+    }
+    for (const subject of plan) {
+      if (subject.kind === 'character') mirrorPlanDefault(subject);
+    }
+    return before !== JSON.stringify(project);
   }
 
   /** H3 accepts at most three ref_audios; a disabled switch means none. */
@@ -146,7 +274,7 @@ export class DramaManager {
   }
 
   persist() {
-    return this.store.writeJson('drama.json', { version: 1, projects: this.projects });
+    return this.store.writeJson('drama.json', { version: 2, projects: this.projects });
   }
 
   get(id) {
@@ -218,46 +346,95 @@ export class DramaManager {
   async refreshAssets(project) {
     const ids = new Set(project.characterIds ?? []);
     const max = this.drama.maxCharacters ?? 12;
-    let approvalChanged = false;
-    // An approved still that was deleted (or came from a record the subject
-    // is no longer bound to) must be forgotten, or the shot would keep
-    // referencing a picture that no longer exists.
-    const keepApproval = (subject, asset) => {
-      if (!subject.approvedImageId) return;
-      if ((asset?.images ?? []).some((image) => image.id === subject.approvedImageId)) return;
-      subject.approvedImageId = null;
-      approvalChanged = true;
+    let planChanged = false;
+
+    /**
+     * Re-link each look to the library record by stable id, then fall back to
+     * label. An approved still that was deleted (or belongs to another look)
+     * must be forgotten, or every shot would reference a missing picture.
+     */
+    const syncSubject = (subject, asset) => {
+      if ((subject.kind ?? 'character') !== 'character') {
+        if (subject.approvedImageId
+          && !(asset?.images ?? []).some((image) => image.id === subject.approvedImageId)) {
+          subject.approvedImageId = null;
+          planChanged = true;
+        }
+        return;
+      }
+      const variants = normalizePlanVariants(subject);
+      for (const variant of variants) {
+        const libVariant = asset
+          ? findLibraryVariant(asset, { variantId: variant.libraryVariantId, label: variant.label })
+          : null;
+        const nextId = libVariant?.id ?? null;
+        if (variant.libraryVariantId !== nextId) {
+          variant.libraryVariantId = nextId;
+          planChanged = true;
+        }
+        if (!variant.approvedImageId) continue;
+        const images = libVariant ? imagesForVariant(asset.images, libVariant.id) : [];
+        if (!images.some((image) => image.id === variant.approvedImageId)) {
+          variant.approvedImageId = null;
+          planChanged = true;
+        }
+      }
+      subject.variants = variants;
+      mirrorPlanDefault(subject);
     };
+
     for (const subject of project.assetPlan?.subjects ?? []) {
+      let asset = null;
       if (subject.libraryId) {
         const bound = this.characters.get(subject.libraryId);
         if (bound) {
           // The cap applies to newly discovered bindings only; projects created
           // before it was enforced keep the assets they already use.
           if (ids.has(subject.libraryId) || ids.size < max) ids.add(subject.libraryId);
-          keepApproval(subject, bound);
-          continue;
+          asset = bound;
+        } else {
+          // The library record was deleted: drop the dangling id and try by name.
+          subject.libraryId = null;
         }
-        // The library record was deleted: drop the dangling id and try by name.
-        subject.libraryId = null;
       }
-      const match = this.characters.findByName(subject.name, subject.kind);
-      if (match && (ids.has(match.id) || ids.size < max)) {
-        subject.libraryId = match.id;
-        ids.add(match.id);
+      if (!asset) {
+        const match = this.characters.findByName(subject.name, subject.kind);
+        if (match && (ids.has(match.id) || ids.size < max)) {
+          subject.libraryId = match.id;
+          ids.add(match.id);
+        }
+        asset = match ?? null;
       }
-      keepApproval(subject, match);
+      syncSubject(subject, asset);
     }
 
     const snapshot = this.characters.snapshot([...ids]);
+    // Variants only enter the signature once a character has a second look or
+    // an image tagged with one. A migrated default-only project therefore
+    // keeps the old signature and is not treated as "assets changed".
+    const variantSignature = (asset) => {
+      if ((asset.kind ?? 'character') !== 'character') return '';
+      const variants = normalizeLibraryVariants(asset);
+      const tagged = (asset.images ?? []).some(
+        (image) => (image.variantId ?? DEFAULT_VARIANT_ID) !== DEFAULT_VARIANT_ID
+      );
+      if (variants.length <= 1 && !tagged) return '';
+      return [
+        variants.map((variant) => `${variant.id}:${variant.label}`).join(','),
+        (asset.images ?? [])
+          .map((image) => `${image.id}@${image.variantId ?? DEFAULT_VARIANT_ID}`)
+          .join(',')
+      ].join(';');
+    };
     const signature = (list) => list
       .map((asset) => [
         `${asset.id}:${asset.kind}:${asset.sheetLayout}`,
         (asset.images ?? []).map((image) => image.id).join(','),
-        (asset.audios ?? []).map((audio) => audio.id).join(',')
-      ].join(':'))
+        (asset.audios ?? []).map((audio) => audio.id).join(','),
+        variantSignature(asset)
+      ].filter(Boolean).join(':'))
       .join('|');
-    if (!approvalChanged && signature(snapshot) === signature(project.characters ?? [])) return project;
+    if (!planChanged && signature(snapshot) === signature(project.characters ?? [])) return project;
 
     project.characters = snapshot;
     project.characterIds = [...ids].filter((id) => snapshot.some((asset) => asset.id === id));
@@ -273,39 +450,65 @@ export class DramaManager {
     const byName = new Map(assets.map((asset) => [`${asset.kind}:${asset.name.toLowerCase()}`, asset]));
     const style = projectStyle(project);
 
-    const subjects = (project.assetPlan?.subjects ?? []).map((subject) => {
-      const asset = (subject.libraryId && byId.get(subject.libraryId))
-        || byName.get(`${subject.kind}:${subject.name.toLowerCase()}`)
-        || null;
-      const images = (asset?.images ?? []).map((image) => ({
-        id: image.id,
-        view: image.view ?? '',
-        originalName: image.originalName ?? '',
-        url: `/api/characters/${asset.id}/images/${encodeURIComponent(image.storedName)}`
-      }));
-      const audios = (asset?.audios ?? []).map((audio) => ({
-        id: audio.id,
-        originalName: audio.originalName ?? '',
-        url: `/api/characters/${asset.id}/audios/${encodeURIComponent(audio.storedName)}`
-      }));
-      const approved = Boolean(
-        subject.approvedImageId && images.some((image) => image.id === subject.approvedImageId)
-      );
-      const used = subjectUsed(project, subject, asset);
+    const assetOf = (subject) => (subject.libraryId && byId.get(subject.libraryId))
+      || byName.get(`${subject.kind}:${subject.name.toLowerCase()}`)
+      || null;
+    const imageView = (asset, image) => ({
+      id: image.id,
+      view: image.view ?? '',
+      originalName: image.originalName ?? '',
+      url: `/api/characters/${asset.id}/images/${encodeURIComponent(image.storedName)}`
+    });
+    const audioView = (asset) => (asset?.audios ?? []).map((audio) => ({
+      id: audio.id,
+      originalName: audio.originalName ?? '',
+      url: `/api/characters/${asset.id}/audios/${encodeURIComponent(audio.storedName)}`
+    }));
+
+    /**
+     * One card row. For a character this is one look, so images, approved
+     * still, prompt and the "used" flag are all scoped to that look; scenes
+     * and props pass `variant = null` and keep the old behaviour.
+     */
+    const itemFor = (subject, variant, asset) => {
+      const isCharacter = subject.kind === 'character';
+      const libraryVariant = isCharacter && asset
+        ? findLibraryVariant(asset, {
+          variantId: variant?.libraryVariantId,
+          label: variant?.label ?? ''
+        })
+        : null;
+      const rawImages = !asset
+        ? []
+        : (isCharacter
+          ? (libraryVariant ? imagesForVariant(asset.images, libraryVariant.id) : [])
+          : (asset.images ?? []));
+      const images = rawImages.map((image) => imageView(asset, image));
+      const audios = audioView(asset);
+      const approvedImageId = isCharacter ? (variant?.approvedImageId ?? null) : subject.approvedImageId;
+      const approved = Boolean(approvedImageId && images.some((image) => image.id === approvedImageId));
+      const used = isCharacter
+        ? variantUsed(project, subject, variant)
+        : subjectUsed(project, subject, asset);
       const item = {
         key: subject.key,
+        identityKey: subject.key,
+        variantId: variant?.id ?? DEFAULT_VARIANT_ID,
+        variantLabel: variant?.label ?? '',
+        variantKey: qualifySubjectKey(subject.key, variant?.id ?? DEFAULT_VARIANT_ID),
         kind: subject.kind,
         name: subject.name,
-        description: subject.description ?? '',
-        imagePrompt: subject.imagePrompt ?? '',
+        description: (isCharacter ? variant?.description : subject.description) ?? '',
+        imagePrompt: (isCharacter ? variant?.imagePrompt : subject.imagePrompt) ?? '',
         // A deleted library record must not keep a dangling binding visible:
         // the UI would offer a checkbox the server would strip on save.
         libraryId: asset?.id ?? null,
-        sheet: Boolean(subject.sheet),
-        sheetLayout: subject.sheetLayout ?? '',
-        sheetViews: subject.sheetViews ?? [],
-        requiredViews: subject.requiredViews ?? [],
-        usedInShots: subject.usedInShots ?? [],
+        libraryVariantId: isCharacter ? (libraryVariant?.id ?? null) : null,
+        sheet: Boolean(isCharacter ? variant?.sheet : subject.sheet),
+        sheetLayout: (isCharacter ? variant?.sheetLayout : subject.sheetLayout) ?? '',
+        sheetViews: (isCharacter ? variant?.sheetViews : subject.sheetViews) ?? [],
+        requiredViews: (isCharacter ? variant?.requiredViews : subject.requiredViews) ?? [],
+        usedInShots: isCharacter ? (variant?.usedInShots ?? []) : (subject.usedInShots ?? []),
         used,
         inLibrary: Boolean(asset),
         hasImage: images.length > 0,
@@ -313,8 +516,8 @@ export class DramaManager {
         hasAudio: audios.length > 0,
         audioCount: audios.length,
         missing: used && images.length === 0,
-        approvalRequired: Boolean(project.assetApprovalRequired && subject.kind === 'character'),
-        approvedImageId: approved ? subject.approvedImageId : null,
+        approvalRequired: Boolean(project.assetApprovalRequired && isCharacter),
+        approvedImageId: approved ? approvedImageId : null,
         approved,
         images,
         audios
@@ -323,19 +526,51 @@ export class DramaManager {
       // the image runner will submit, style line and layout boilerplate
       // included. The raw storyboard `imagePrompt` is only the per-subject
       // description, so it is not what the UI should present as "the prompt".
-      const override = String(subject.promptOverride ?? '').trim();
+      const override = String((isCharacter ? variant?.promptOverride : subject.promptOverride) ?? '').trim();
       item.imagePromptFinal = override || buildSubjectPrompt(item, { style: style.text });
       item.imagePromptCustom = Boolean(override);
       item.imageNegative = style.negative;
       return item;
+    };
+
+    const subjects = (project.assetPlan?.subjects ?? []).map((subject) => {
+      const asset = assetOf(subject);
+      if ((subject.kind ?? 'character') !== 'character') return itemFor(subject, null, asset);
+
+      const variants = normalizePlanVariants(subject);
+      const variantItems = variants.map((variant) => itemFor(subject, variant, asset));
+      // The subject row keeps the legacy shape (all images, default look
+      // prompt) so old clients and default-only projects render unchanged.
+      const images = (asset?.images ?? []).map((image) => imageView(asset, image));
+      const audios = audioView(asset);
+      const def = variantItems[0];
+      const used = subjectUsed(project, subject, asset);
+      return {
+        ...def,
+        used,
+        usedInShots: subject.usedInShots ?? variants.flatMap((variant) => variant.usedInShots),
+        images,
+        imageCount: images.length,
+        hasImage: images.length > 0,
+        missing: used && images.length === 0,
+        variants: variantItems
+      };
     });
 
-    const missing = subjects.filter((subject) => subject.missing);
-    // Legacy projects never required approval; only new ones block the gate.
-    const unapproved = project.assetApprovalRequired
-      ? subjects.filter((subject) => subject.approvalRequired && subject.hasImage
-        && !subject.approved && subject.used)
-      : [];
+    // Gates work on looks, not identities: a used look without a still blocks,
+    // unused looks never do. Default-only projects flatten to one row each.
+    const missing = [];
+    const unapproved = [];
+    for (const item of subjects) {
+      const rows = Array.isArray(item.variants) ? item.variants : [item];
+      for (const row of rows) {
+        if (row.missing) missing.push(row);
+        if (row.approvalRequired && row.hasImage && !row.approved && row.used) unapproved.push(row);
+      }
+    }
+    const allVariants = subjects.flatMap((subject) => (
+      Array.isArray(subject.variants) ? subject.variants : [subject]
+    ));
     return {
       subjects,
       missing,
@@ -345,7 +580,14 @@ export class DramaManager {
         withImage: subjects.filter((subject) => subject.hasImage).length,
         missing: missing.length,
         approved: subjects.filter((subject) => subject.approved).length,
-        unapproved: unapproved.length
+        unapproved: unapproved.length,
+        variants: allVariants.length,
+        variantsWithImage: allVariants.filter((item) => item.hasImage).length,
+        variantsMissing: allVariants.filter((item) => item.missing).length,
+        variantsApproved: allVariants.filter((item) => item.approved).length,
+        variantsUnapproved: allVariants.filter(
+          (item) => item.approvalRequired && item.hasImage && !item.approved && item.used
+        ).length
       }
     };
   }
@@ -359,7 +601,9 @@ export class DramaManager {
         maxAudios: this.audioRefLimit()
       });
       const references = (refs.subjects ?? []).map((subject) => ({
-        key: subject.key,
+        key: subject.identityKey ?? subject.key,
+        variantId: subject.variantId ?? DEFAULT_VARIANT_ID,
+        variantLabel: subject.variantLabel ?? '',
         name: subject.name,
         kind: subject.kind,
         pictureStart: subject.pictureStart,
@@ -403,6 +647,7 @@ export class DramaManager {
         mood: shot.mood ?? '',
         characterIds: shot.characterIds ?? [],
         subjectKeys: shot.subjectKeys ?? [],
+        characterVariants: shot.characterVariants ?? {},
         speakerId: shot.speakerId ?? null,
         speakerName: speaker?.name ?? '',
         characterNames: assets
@@ -539,6 +784,7 @@ export class DramaManager {
       speakerId: shot.speakerId ?? null,
       characterIds: (shot.characterIds ?? []).filter((id) => snapshot.some((char) => char.id === id)),
       subjectKeys: Array.isArray(shot.subjectKeys) ? shot.subjectKeys : [],
+      characterVariants: cleanCharacterVariants(shot.characterVariants ?? {}),
       promptFinal: '',
       promptSource: null,
       promptUpdatedAt: null,
@@ -655,8 +901,20 @@ export class DramaManager {
       project.characterIds = ids;
       project.characters = this.characters.snapshot(ids);
       const allowed = new Set(ids);
+      const allowedCharacterKeys = new Set(
+        project.characters
+          .filter((asset) => (asset.kind ?? 'character') === 'character')
+          .map((asset) => `character:${String(asset.name).trim().toLowerCase()}`)
+      );
       for (const shot of project.shots ?? []) {
         shot.characterIds = (shot.characterIds ?? []).filter((id) => allowed.has(id));
+        // A look belongs to a character; removing that character removes it.
+        const kept = {};
+        for (const [key, variantId] of Object.entries(shot.characterVariants ?? {})) {
+          if (allowedCharacterKeys.has(key)) kept[key] = variantId;
+        }
+        if (Object.keys(kept).length) shot.characterVariants = kept;
+        else delete shot.characterVariants;
       }
     }
 
@@ -754,10 +1012,21 @@ export class DramaManager {
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
     if (!subject) throw bad(404, '资产清单里没有这一项');
 
+    const isCharacter = (subject.kind ?? 'character') === 'character';
     if (libraryId === null || libraryId === '') {
       subject.libraryId = null;
-      // The approved still belonged to the old record; it cannot carry over.
-      subject.approvedImageId = null;
+      // Approved stills belonged to the old record; they cannot carry over.
+      if (isCharacter) {
+        const variants = normalizePlanVariants(subject);
+        for (const variant of variants) {
+          variant.libraryVariantId = null;
+          variant.approvedImageId = null;
+        }
+        subject.variants = variants;
+        mirrorPlanDefault(subject);
+      } else {
+        subject.approvedImageId = null;
+      }
     } else {
       const asset = this.characters.get(libraryId);
       if (!asset) throw bad(400, '资产不存在，请刷新资产库');
@@ -765,12 +1034,34 @@ export class DramaManager {
       if (kind !== subject.kind) {
         throw bad(400, `「${asset.name}」是${KIND_LABEL[kind] ?? '资产'}，不能映射到${KIND_LABEL[subject.kind]}`);
       }
-      if (subject.libraryId !== asset.id) subject.approvedImageId = null;
+      const changed = subject.libraryId !== asset.id;
       const max = this.drama.maxCharacters ?? 12;
       if (!internal && !(project.characterIds ?? []).includes(asset.id) && (project.characterIds ?? []).length >= max) {
         throw bad(400, `最多 ${max} 个资产；先从项目里取消一个再映射`);
       }
       subject.libraryId = asset.id;
+      if (isCharacter) {
+        // Re-link each look by its label; looks the new record does not have
+        // lose their library link and their approved still.
+        const variants = normalizePlanVariants(subject);
+        for (const variant of variants) {
+          const libVariant = findLibraryVariant(asset, {
+            variantId: changed ? null : variant.libraryVariantId,
+            label: variant.label
+          });
+          variant.libraryVariantId = libVariant?.id ?? null;
+          if (changed) variant.approvedImageId = null;
+          if (variant.approvedImageId && (!variant.libraryVariantId
+            || !imagesForVariant(asset.images ?? [], variant.libraryVariantId)
+              .some((image) => image.id === variant.approvedImageId))) {
+            variant.approvedImageId = null;
+          }
+        }
+        subject.variants = variants;
+        mirrorPlanDefault(subject);
+      } else if (changed) {
+        subject.approvedImageId = null;
+      }
       if (!(project.characterIds ?? []).includes(asset.id)) {
         project.characterIds = [...(project.characterIds ?? []), asset.id];
       }
@@ -786,13 +1077,24 @@ export class DramaManager {
    * Replace the generated image prompt for one plan subject. Empty restores
    * the automatic prompt, which also means the full-film style applies again.
    */
-  async saveAssetPrompt(project, subjectKey, promptOverride) {
+  async saveAssetPrompt(project, subjectKey, promptOverride, variantId = DEFAULT_VARIANT_ID) {
     this.assertEditable(project);
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
     if (!subject) throw bad(404, '资产清单里没有这一项');
     const prompt = String(promptOverride ?? '').trim().slice(0, 4000);
-    if (prompt) subject.promptOverride = prompt;
-    else delete subject.promptOverride;
+    if ((subject.kind ?? 'character') !== 'character') {
+      if (prompt) subject.promptOverride = prompt;
+      else delete subject.promptOverride;
+    } else {
+      const variants = normalizePlanVariants(subject);
+      const wanted = planVariantId(variantId);
+      const variant = variants.find((item) => item.id === wanted);
+      if (!variant) throw bad(404, '这个造型不存在，请刷新资产清单');
+      if (prompt) variant.promptOverride = prompt;
+      else delete variant.promptOverride;
+      subject.variants = variants;
+      mirrorPlanDefault(subject);
+    }
     project.updatedAt = Date.now();
     await this.persist();
     return project;
@@ -802,7 +1104,7 @@ export class DramaManager {
    * Accept one still as the character's look. Only that picture is handed to
    * H3 for this character, so a later upload cannot silently change the face.
    */
-  async approveAssetImage(project, subjectKey, imageId, { internal = false } = {}) {
+  async approveAssetImage(project, subjectKey, imageId, { internal = false, variantId = DEFAULT_VARIANT_ID } = {}) {
     if (!internal) this.assertEditable(project);
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
     if (!subject) throw bad(404, '资产清单里没有这一项');
@@ -815,7 +1117,29 @@ export class DramaManager {
     if (!image) throw bad(400, '这张图不属于该资产，请刷新后重试');
 
     subject.libraryId = asset.id;
-    subject.approvedImageId = image.id;
+    if ((subject.kind ?? 'character') === 'character') {
+      const variants = normalizePlanVariants(subject);
+      const wanted = planVariantId(variantId);
+      const variant = variants.find((item) => item.id === wanted);
+      if (!variant) throw bad(404, '这个造型不存在，请刷新资产清单');
+      const libVariant = findLibraryVariant(asset, {
+        variantId: variant.libraryVariantId,
+        label: variant.label
+      });
+      if (!libVariant && variant.label) {
+        throw bad(400, `素材库里的「${asset.name}」还没有「${variantDisplayLabel(variant.label)}」这套造型，请先上传或生成这套造型的定妆图`);
+      }
+      const expected = libVariant?.id ?? DEFAULT_VARIANT_ID;
+      if ((image.variantId ?? DEFAULT_VARIANT_ID) !== expected) {
+        throw bad(400, `这张图属于「${asset.name}」的另一套造型，不能用于「${variantDisplayLabel(variant.label)}」`);
+      }
+      variant.libraryVariantId = expected;
+      variant.approvedImageId = image.id;
+      subject.variants = variants;
+      mirrorPlanDefault(subject);
+    } else {
+      subject.approvedImageId = image.id;
+    }
     if (asset.kind === 'character' && !(project.characterIds ?? []).includes(asset.id)) {
       const max = this.drama.maxCharacters ?? 12;
       if ((project.characterIds ?? []).length >= max) {
@@ -837,14 +1161,28 @@ export class DramaManager {
     if (project.mode !== 'auto' || !project.assetApprovalRequired) return project;
     let changed = false;
     for (const subject of project.assetPlan?.subjects ?? []) {
-      if (subject.kind !== 'character') continue;
+      if ((subject.kind ?? 'character') !== 'character') continue;
       const asset = assetForSubject(this.characters, subject);
-      if (!subjectUsed(project, subject, asset)) continue;
-      const images = asset?.images ?? [];
-      if (!images.length) continue;
-      if (images.some((image) => image.id === subject.approvedImageId)) continue;
+      if (!asset) continue;
+      const variants = normalizePlanVariants(subject);
+      let subjectChanged = false;
+      for (const variant of variants) {
+        if (!variantUsed(project, subject, variant)) continue;
+        const libVariant = findLibraryVariant(asset, {
+          variantId: variant.libraryVariantId,
+          label: variant.label
+        });
+        const images = libVariant ? imagesForVariant(asset.images, libVariant.id) : [];
+        if (!images.length) continue;
+        if (images.some((image) => image.id === variant.approvedImageId)) continue;
+        variant.libraryVariantId = libVariant.id;
+        variant.approvedImageId = images[images.length - 1].id;
+        subjectChanged = true;
+      }
+      if (!subjectChanged) continue;
       subject.libraryId = asset.id;
-      subject.approvedImageId = images[images.length - 1].id;
+      subject.variants = variants;
+      mirrorPlanDefault(subject);
       changed = true;
     }
     if (!changed) return project;
@@ -1071,9 +1409,32 @@ export class DramaManager {
 
     if (project.characters?.length && !allowMissingImages) {
       for (const character of project.characters) {
-        if (!(character.images ?? []).length) {
-          const label = KIND_LABEL[character.kind] ?? '资产';
-          return `${label}「${character.name}」${character.kind === 'character' ? '还没有定妆图' : '还没有图片'}`;
+        if ((character.kind ?? 'character') !== 'character') {
+          if (!(character.images ?? []).length) {
+            return `${KIND_LABEL[character.kind] ?? '资产'}「${character.name}」还没有图片`;
+          }
+          continue;
+        }
+        const subject = planSubjectFor(project, character);
+        if (!subject) {
+          if (!(character.images ?? []).length) return `角色「${character.name}」还没有定妆图`;
+          continue;
+        }
+        const variants = normalizePlanVariants(subject);
+        const usedVariants = variants.filter((variant) => variantUsed(project, subject, variant));
+        // A character nobody uses still needs its default look, matching the
+        // old behaviour for plans that never recorded usage.
+        const needed = usedVariants.length ? usedVariants : [variants[0]];
+        for (const variant of needed) {
+          const libVariant = findLibraryVariant(character, {
+            variantId: variant.libraryVariantId,
+            label: variant.label
+          });
+          const images = libVariant ? imagesForVariant(character.images, libVariant.id) : [];
+          if (images.length) continue;
+          return variant.label
+            ? `角色「${character.name}」的造型「${variantDisplayLabel(variant.label)}」还没有定妆图`
+            : `角色「${character.name}」还没有定妆图`;
         }
       }
     }

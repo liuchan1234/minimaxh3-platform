@@ -21,10 +21,10 @@ async function setup(options = {}) {
   return { dir, store, library, cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
 }
 
-async function addImage(library, id, name = 'a.png', bytes = PNG) {
+async function addImage(library, id, name = 'a.png', bytes = PNG, options = {}) {
   const temp = path.join(library.store.path('characters', '.tmp'), name);
   await fsp.writeFile(temp, bytes);
-  return library.addImageFromPath(id, temp, name);
+  return library.addImageFromPath(id, temp, name, options);
 }
 
 async function addAudio(library, id, name = 'a.mp3', bytes = MP3) {
@@ -231,4 +231,157 @@ test('snapshot 带上参考音频', async () => {
   assert.ok(snapshot.audios[0].storedName);
   assert.equal(snapshot.audios[0].size, undefined);
   await cleanup();
+});
+
+test('角色可以带多个造型，默认造型排第一', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({
+    name: '苏念薇',
+    description: '现代白领',
+    variants: [
+      { label: '古装官服', description: '仙界青灰官服', imagePrompt: '同一张脸' },
+      { label: '现代职场', description: '白衬衫黑西裤' }
+    ]
+  });
+  const view = library.publicView(character);
+  assert.deepEqual(view.variants.map((variant) => variant.label), ['', '古装官服', '现代职场']);
+  assert.equal(view.variants[0].description, '现代白领');
+  assert.ok(view.variants[1].id.startsWith('var-'));
+  const snapshot = library.snapshot([character.id])[0];
+  assert.equal(snapshot.variants[1].label, '古装官服');
+  await cleanup();
+});
+
+test('图片按造型分别计数并记录 variantId', async () => {
+  const { library, cleanup } = await setup({ imagesPerCharacter: 1 });
+  const character = await library.create({ name: '苏念薇', variants: [{ label: '古装官服' }] });
+  const ancient = library.get(character.id).variants.find((variant) => variant.label === '古装官服');
+  const first = await addImage(library, character.id);
+  assert.equal(first.variantId, 'default');
+  const second = await addImage(library, character.id, 'b.png', PNG, { variantId: ancient.id });
+  assert.equal(second.variantId, ancient.id);
+  // Each look has its own cap: the default look being full does not block this one.
+  await assert.rejects(
+    () => addImage(library, character.id, 'c.png', PNG, { variantId: ancient.id }),
+    (err) => err.status === 409 && /每个造型/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('上传到不存在的造型会被拒绝', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇' });
+  await assert.rejects(
+    () => addImage(library, character.id, 'a.png', PNG, { variantId: 'var-nope' }),
+    (err) => err.status === 400
+  );
+  await cleanup();
+});
+
+test('重复造型标签返回 409', async () => {
+  const { library, cleanup } = await setup();
+  await assert.rejects(
+    () => library.create({ name: '苏念薇', variants: [{ label: '古装' }, { label: ' 古装 ' }] }),
+    (err) => err.status === 409
+  );
+  const character = await library.create({ name: '陆沉渊' });
+  await assert.rejects(
+    () => library.update(character.id, { variants: [{ label: '古装' }, { label: '古装' }] }),
+    (err) => err.status === 409
+  );
+  await cleanup();
+});
+
+test('有图片的造型不能删除，没图片的可以删', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇', variants: [{ label: '古装' }, { label: '现代' }] });
+  const ancient = library.get(character.id).variants.find((variant) => variant.label === '古装');
+  await addImage(library, character.id, 'a.png', PNG, { variantId: ancient.id });
+  await assert.rejects(
+    () => library.update(character.id, { variants: [{ label: '' }, { label: '现代' }] }),
+    (err) => err.status === 409 && /图片/.test(err.message)
+  );
+  await library.update(character.id, { variants: [{ label: '' }, { label: '古装', id: ancient.id }] });
+  assert.deepEqual(
+    library.publicView(library.get(character.id)).variants.map((variant) => variant.label),
+    ['', '古装']
+  );
+  await cleanup();
+});
+
+test('改标签保留造型 id，顶层编辑写回默认造型', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇', variants: [{ label: '古装' }] });
+  const ancient = library.get(character.id).variants.find((variant) => variant.label === '古装');
+  await library.update(character.id, { variants: [{ label: '' }, { id: ancient.id, label: '仙界官服' }] });
+  assert.equal(library.get(character.id).variants[1].id, ancient.id);
+  assert.equal(library.get(character.id).variants[1].label, '仙界官服');
+  await library.update(character.id, { description: '现代白领', imagePrompt: '白衬衫' });
+  const def = library.get(character.id).variants[0];
+  assert.equal(def.description, '现代白领');
+  assert.equal(def.imagePrompt, '白衬衫');
+  await cleanup();
+});
+
+test('有非默认造型的角色不能直接改成场景', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇', variants: [{ label: '古装' }] });
+  await assert.rejects(
+    () => library.update(character.id, { kind: 'scene' }),
+    (err) => err.status === 409
+  );
+  // Deleting the extra look first is enough.
+  await library.update(character.id, { variants: [] });
+  await library.update(character.id, { kind: 'scene' });
+  assert.equal(library.get(character.id).kind, 'scene');
+  assert.equal(library.get(character.id).variants, undefined);
+  await cleanup();
+});
+
+test('ensureVariant 幂等创建并复用造型', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇' });
+  const a = await library.ensureVariant(character.id, { label: '古装', description: '青灰官服' });
+  const b = await library.ensureVariant(character.id, { label: ' 古装 ' });
+  assert.equal(a.id, b.id);
+  assert.equal(library.get(character.id).variants.length, 2);
+  await cleanup();
+});
+
+test('旧 characters.json 启动时迁移到 v2 且不改时间戳', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-char-migrate-'));
+  const store = new Store(dir);
+  await store.init();
+  const createdAt = 1_600_000_000_000;
+  await store.writeJson('characters.json', {
+    version: 1,
+    characters: [{
+      id: 'char-1',
+      name: '苏念薇',
+      kind: 'character',
+      description: '现代白领',
+      imagePrompt: '白衬衫',
+      sheetLayout: '2x3',
+      sheetViews: ['head_front'],
+      images: [{ id: 'img-1', storedName: 'a.png', ext: '.png', view: 'sheet' }],
+      audios: [],
+      createdAt,
+      updatedAt: createdAt
+    }]
+  });
+  const library = new CharacterLibrary({ store });
+  await library.init();
+  const record = library.get('char-1');
+  assert.equal(record.variants.length, 1);
+  assert.equal(record.variants[0].id, 'default');
+  assert.equal(record.images[0].variantId, 'default');
+  assert.equal(record.updatedAt, createdAt);
+  const disk = await store.readJson('characters.json');
+  assert.equal(disk.version, 2);
+
+  // A second boot sees an already-migrated file and leaves it alone.
+  const again = new CharacterLibrary({ store });
+  await again.init();
+  assert.deepEqual((await store.readJson('characters.json')).characters, disk.characters);
+  await fsp.rm(dir, { recursive: true, force: true });
 });

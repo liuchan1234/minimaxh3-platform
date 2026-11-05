@@ -3,7 +3,28 @@
 // not know (that is its contract for hand-written input), so this runs first
 // and turns "the LLM invented a character" into a real library record.
 
+import { normalizeVariantLabel } from './character-variants.js';
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The extra looks an LLM asset entry declares, normalised and de-duplicated. */
+function declaredVariants(item) {
+  const list = Array.isArray(item?.variants) ? item.variants : [];
+  const result = [];
+  const seen = new Set();
+  for (const variant of list) {
+    if (!variant || typeof variant !== 'object') continue;
+    const label = normalizeVariantLabel(variant.label);
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    result.push({
+      label,
+      description: String(variant.description ?? '').trim(),
+      imagePrompt: String(variant.imagePrompt ?? '').trim()
+    });
+  }
+  return result;
+}
 
 const nameOf = (item) => {
   if (typeof item === 'string') return item.trim();
@@ -56,8 +77,19 @@ function profilesByName(raw) {
     const name = nameOf(item);
     if (!name || UUID.test(name)) return;
     const key = name.toLowerCase();
-    if (profiles.has(key)) return;
-    profiles.set(key, typeof item === 'object' ? item : {});
+    if (!profiles.has(key)) {
+      profiles.set(key, typeof item === 'object'
+        ? { ...item, variants: declaredVariants(item) }
+        : {});
+      return;
+    }
+    // A character can appear in both `characters` and `assets`. Keep the first
+    // profile but never drop looks declared by the later entry.
+    if (!item || typeof item !== 'object') return;
+    const profile = profiles.get(key);
+    const seen = new Set((profile.variants ?? []).map((variant) => variant.label));
+    const extra = declaredVariants(item).filter((variant) => !seen.has(variant.label));
+    if (extra.length) profile.variants = [...(profile.variants ?? []), ...extra];
   };
   for (const item of Array.isArray(raw?.characters) ? raw.characters : []) remember(item);
   for (const item of Array.isArray(raw?.assets) ? raw.assets : []) {
@@ -100,6 +132,7 @@ export async function ensureStoryboardCharacters({
         continue;
       }
       const profile = profiles.get(name.toLowerCase()) ?? {};
+      const variants = declaredVariants(profile);
       try {
         asset = await characters.create({
           name,
@@ -107,7 +140,10 @@ export async function ensureStoryboardCharacters({
           voice: String(profile.voice ?? '').trim(),
           kind: 'character',
           sheetLayout: '2x3',
-          imagePrompt: String(profile.imagePrompt ?? '').trim()
+          imagePrompt: String(profile.imagePrompt ?? '').trim(),
+          // New looks live in the plan until the image runner renders them;
+          // creating them here keeps the library and plan labels aligned.
+          variants: variants.length ? variants : undefined
         });
       } catch (err) {
         warnings.push(`角色「${name}」自动创建失败：${err.message}`);

@@ -4,6 +4,18 @@
 // The LLM is an untrusted source: names must map back to the user's character
 // library, durations are clamped, and the total episode length is enforced.
 
+import {
+  DEFAULT_VARIANT_ID,
+  cleanCharacterVariants,
+  defaultPlanVariant,
+  mergePlanVariants,
+  mirrorPlanDefault,
+  normalizePlanVariant,
+  normalizePlanVariants,
+  planVariantId,
+  variantDisplayLabel
+} from './character-variants.js';
+
 /**
  * Pacing presets: the operator picks the storytelling rhythm, and the model
  * estimates the episode length from the story plus this preset. The ranges are
@@ -366,6 +378,15 @@ export function normalizeStoryboard(raw, options = {}) {
   // ------------------------------------------------------------- asset plan
   const subjects = [];
   const subjectByKey = new Map();
+  // Library snapshot variants carry their generated id; LLM variants only have
+  // a label. The plan links to the former and treats the latter as new looks.
+  const variantInputOf = (raw = {}) => normalizePlanVariant({
+    ...raw,
+    libraryVariantId: raw.libraryVariantId
+      ?? (raw.id && raw.id !== DEFAULT_VARIANT_ID ? String(raw.id) : null),
+    sheet: raw.sheet ?? true,
+    sheetLayout: raw.sheetLayout ?? '2x3'
+  });
   const addSubject = (input = {}) => {
     const kind = kindOf(input.kind);
     const name = text(input.name, 40);
@@ -379,6 +400,15 @@ export function normalizeStoryboard(raw, options = {}) {
       if (!existing.approvedImageId && input.approvedImageId) existing.approvedImageId = input.approvedImageId;
       if (input.requiredViews?.length && !existing.requiredViews.length) {
         existing.requiredViews = uniqueViews(input.requiredViews);
+      }
+      if (kind === 'character' && Array.isArray(input.variants) && input.variants.length) {
+        // The library record is authoritative for shared labels; the LLM may
+        // add looks it invented, which stay plan-only until they are rendered.
+        existing.variants = mergePlanVariants(
+          normalizePlanVariants(existing),
+          input.variants.map(variantInputOf)
+        );
+        mirrorPlanDefault(existing);
       }
       return existing;
     }
@@ -406,6 +436,21 @@ export function normalizeStoryboard(raw, options = {}) {
       requiredViews: input.requiredViews?.length ? uniqueViews(input.requiredViews) : [...sheetViews],
       usedInShots: []
     };
+    if (kind === 'character') {
+      // Every look shares the identity's layout unless the source said
+      // otherwise; the default look mirrors the top-level fields.
+      subject.variants = [defaultPlanVariant(subject)];
+      for (const raw of Array.isArray(input.variants) ? input.variants : []) {
+        const variant = variantInputOf(raw);
+        if (variant.id === DEFAULT_VARIANT_ID) continue;
+        if (subject.variants.some((item) => item.id === variant.id)) continue;
+        if (!variant.sheetViews.length) variant.sheetViews = [...sheetViews];
+        if (!variant.requiredViews.length) variant.requiredViews = [...sheetViews];
+        if (!variant.sheet) variant.sheet = sheetLayout === '2x3';
+        subject.variants.push(variant);
+      }
+      mirrorPlanDefault(subject);
+    }
     subjects.push(subject);
     subjectByKey.set(key, subject);
     return subject;
@@ -419,7 +464,8 @@ export function normalizeStoryboard(raw, options = {}) {
       imagePrompt: asset.imagePrompt,
       libraryId: asset.id,
       sheetLayout: asset.sheetLayout,
-      sheetViews: asset.sheetViews
+      sheetViews: asset.sheetViews,
+      variants: Array.isArray(asset.variants) ? asset.variants : []
     });
   }
 
@@ -444,7 +490,8 @@ export function normalizeStoryboard(raw, options = {}) {
       libraryId: lib?.id,
       sheetLayout: item.sheetLayout ?? lib?.sheetLayout,
       sheetViews: item.sheetViews ?? lib?.sheetViews,
-      requiredViews: item.views ?? item.requiredViews
+      requiredViews: item.views ?? item.requiredViews,
+      variants: Array.isArray(item.variants) ? item.variants : []
     });
   }
 
@@ -535,6 +582,50 @@ export function normalizeStoryboard(raw, options = {}) {
       else warnings.push(`第 ${index + 1} 镜需要的资产「${clean}」没有在资产清单里`);
     }
 
+    // Which look of each on-screen character this shot uses. The key is the
+    // character name (the JSON contract), but an identity subject key is also
+    // accepted so hand-edited clients keep working.
+    const characterVariants = {};
+    const characterKeys = subjectKeys.filter((key) => subjectByKey.get(key)?.kind === 'character');
+    const rawVariants = item.variants && typeof item.variants === 'object' && !Array.isArray(item.variants)
+      ? item.variants
+      : {};
+    for (const [rawName, rawLabel] of Object.entries(rawVariants)) {
+      const variantId = planVariantId(rawLabel);
+      if (variantId === DEFAULT_VARIANT_ID) continue;
+      const named = text(rawName, 80);
+      if (!named) continue;
+      const namePart = named.toLowerCase().startsWith('character:')
+        ? named.slice('character:'.length)
+        : named;
+      const subject = subjectByName(namePart, 'character') ?? subjectByName(named, 'character');
+      if (!subject || subject.kind !== 'character') {
+        warnings.push(`第 ${index + 1} 镜为「${named}」指定了造型，但这个角色不在本镜里，已忽略`);
+        continue;
+      }
+      if (!characterKeys.includes(subject.key)) {
+        warnings.push(`第 ${index + 1} 镜为不在本镜的角色「${subject.name}」指定了造型，已忽略`);
+        continue;
+      }
+      let variant = (subject.variants ?? []).find((entry) => entry.id === variantId);
+      if (!variant) {
+        variant = normalizePlanVariant({
+          label: rawLabel,
+          sheet: subject.sheet,
+          sheetLayout: subject.sheetLayout,
+          sheetViews: subject.sheetViews,
+          requiredViews: subject.requiredViews
+        });
+        subject.variants = [...normalizePlanVariants(subject), variant];
+        mirrorPlanDefault(subject);
+        warnings.push(
+          `第 ${index + 1} 镜引用了新造型「${variantDisplayLabel(rawLabel)}」`
+          + `（角色「${subject.name}」），资产清单里已补一条，请补描述并生图`
+        );
+      }
+      characterVariants[subject.key] = variant.id;
+    }
+
     // Dialogue lines are the canonical form. Old payloads still carry one
     // `speaker` + `dialogue`; they collapse into a single line so downstream
     // code (refs, composer, runner) only ever sees one shape.
@@ -607,6 +698,7 @@ export function normalizeStoryboard(raw, options = {}) {
       duration: clampInt(item.duration, opts.minShotSeconds, opts.maxShotSeconds, 6),
       characterIds,
       subjectKeys,
+      characterVariants,
       speakerId: derived.speakerId ?? characterIds[0] ?? null,
       framing: text(normalizeFraming(item.framing ?? item.shotSize), 40),
       angle: text(normalizeAngle(item.angle ?? item.camera), 40),
@@ -670,11 +762,20 @@ export function normalizeStoryboard(raw, options = {}) {
   shrunk.shots.forEach((shot, index) => {
     for (const key of shot.subjectKeys ?? []) {
       const subject = subjectByKey.get(key);
-      if (subject && !subject.usedInShots.includes(index + 1)) {
-        subject.usedInShots.push(index + 1);
+      if (!subject) continue;
+      if (subject.kind === 'character' && Array.isArray(subject.variants) && subject.variants.length) {
+        const chosen = planVariantId(shot.characterVariants?.[key] ?? DEFAULT_VARIANT_ID);
+        const variant = subject.variants.find((entry) => entry.id === chosen) ?? subject.variants[0];
+        if (!variant.usedInShots.includes(index + 1)) variant.usedInShots.push(index + 1);
+        continue;
       }
+      if (!subject.usedInShots.includes(index + 1)) subject.usedInShots.push(index + 1);
     }
   });
+  // The identity-level usage is the union of every look.
+  for (const subject of subjects) {
+    if (subject.kind === 'character') mirrorPlanDefault(subject);
+  }
 
   const firstLine = String(options.story ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
   const title = text(raw.title, 120) || text(firstLine, 60) || '未命名短剧';
@@ -724,17 +825,38 @@ export function normalizeShotEdit(shot, {
   const knownKeys = new Set(
     characters.map((char) => subjectKey(kindOf(char.kind), char.name))
   );
+  const planByKey = new Map();
   for (const subject of Array.isArray(subjects) ? subjects : []) {
     if (!subject || typeof subject !== 'object') continue;
     const key = subject.name
       ? subjectKey(kindOf(subject.kind), subject.name)
       : String(subject.key ?? '').trim().toLowerCase();
-    if (key) knownKeys.add(key);
+    if (!key) continue;
+    knownKeys.add(key);
+    planByKey.set(key, subject);
   }
   const subjectKeys = Array.isArray(shot.subjectKeys)
     ? [...new Set(shot.subjectKeys.map((key) => String(key).trim().toLowerCase()))]
       .filter((key) => knownKeys.has(key))
     : existing?.subjectKeys ?? [];
+
+  // Keep a look only when this shot still lists that character and the plan
+  // still knows that look. Unknown values are dropped, not errors: an old
+  // client editing a shot must not fail because it never saw variants.
+  const planVariantIds = (key, variantId) => (
+    (planByKey.get(key)?.variants ?? []).some((variant) => variant.id === variantId)
+  );
+  const wantedVariants = cleanCharacterVariants(
+    shot.characterVariants !== undefined ? shot.characterVariants : existing?.characterVariants
+  );
+  const characterVariants = {};
+  for (const [key, variantId] of Object.entries(wantedVariants)) {
+    const subject = planByKey.get(key);
+    if (!subject || kindOf(subject.kind) !== 'character') continue;
+    if (!subjectKeys.includes(key)) continue;
+    if (!planVariantIds(key, variantId)) continue;
+    characterVariants[key] = variantId;
+  }
 
   // Dialogue editing accepts the canonical line array. A legacy client that
   // only posts `dialogue` is folded into one line; an explicit empty array
@@ -794,6 +916,7 @@ export function normalizeShotEdit(shot, {
     duration: clampInt(shot.duration ?? existing?.duration, DEFAULT_OPTIONS.minShotSeconds, maxShotSeconds, 6),
     characterIds,
     subjectKeys,
+    characterVariants,
     speakerId,
     framing: text(normalizeFraming(shot.framing ?? existing?.framing), 40),
     angle: text(normalizeAngle(shot.angle ?? existing?.angle), 40),

@@ -5,6 +5,16 @@
 // Subjects are characters, scenes and props; a character is normally one
 // six-view sheet image (not six files).
 
+import {
+  DEFAULT_VARIANT_ID,
+  canonicalAssetKey,
+  findLibraryVariant,
+  imagesForVariant,
+  normalizePlanVariants,
+  planVariantId,
+  qualifySubjectKey,
+  shotVariantId
+} from './character-variants.js';
 import { MOVEMENT_LABELS, estimateSpeechSeconds, shotDialogueLines } from './drama-schema.js';
 import { normalizeDirectionForPrompt } from './prompt-director.js';
 import { LIMITS, normalizeParams } from './workflow.js';
@@ -104,6 +114,27 @@ function libraryIndex(project) {
   return { byId, byName };
 }
 
+/**
+ * The look this shot uses for one identity. A plan subject carries its looks;
+ * one without a plan entry falls back to the library record's default look, so
+ * legacy projects (and shots that only name character ids) keep working.
+ */
+function lookForShot(key, planned, asset, shot) {
+  const source = planned ?? {
+    kind: 'character',
+    name: asset?.name,
+    description: asset?.description,
+    imagePrompt: asset?.imagePrompt,
+    sheetLayout: asset?.sheetLayout,
+    sheetViews: asset?.sheetViews,
+    variants: Array.isArray(asset?.variants) && asset.variants.length ? asset.variants : undefined
+  };
+  const variants = normalizePlanVariants(source);
+  const wanted = planned ? shotVariantId(shot, key) : DEFAULT_VARIANT_ID;
+  const variant = variants.find((item) => item.id === wanted) ?? variants[0];
+  return { variant, variantCount: variants.length };
+}
+
 /** Resolve the plan subjects a shot actually needs, in picture order. */
 export function shotSubjects(project, shot) {
   const { byId, byName } = libraryIndex(project);
@@ -133,8 +164,35 @@ export function shotSubjects(project, shot) {
     const kind = normalizeKind(planned?.kind ?? asset?.kind);
     const name = planned?.name ?? asset?.name;
     if (!name) continue;
-    const approvedImageId = planned?.approvedImageId ?? null;
+
+    const { variant, variantCount } = kind === 'character'
+      ? lookForShot(key, planned, asset, shot)
+      : { variant: null, variantCount: 0 };
+    // The identity key stays the plan/shot key; only a non-default look adds
+    // `::label`, so every existing prompt record keeps comparing equal.
+    const subjectKey = qualifySubjectKey(key, variant?.id ?? DEFAULT_VARIANT_ID);
+    const libraryLooks = Array.isArray(asset?.variants) && asset.variants.length > 0;
+    const libVariant = kind === 'character' && libraryLooks
+      ? findLibraryVariant(asset, {
+        variantId: variant?.libraryVariantId,
+        label: variant?.label ?? ''
+      })
+      : null;
+
+    const approvedImageId = kind === 'character'
+      ? (variant?.approvedImageId ?? null)
+      : (planned?.approvedImageId ?? null);
     let images = Array.isArray(asset?.images) ? asset.images : [];
+    if (kind === 'character' && asset) {
+      if (libraryLooks) {
+        // Only this shot's look may be handed to H3; another era's costume
+        // would bleed into the frame otherwise.
+        images = libVariant ? imagesForVariant(images, libVariant.id) : [];
+      } else if (variant?.label) {
+        // The plan asks for a look the library record does not have yet.
+        images = [];
+      }
+    }
     // Once a project requires approval, a character contributes exactly the
     // one still the user picked. No approved image means no reference at all,
     // never a silent fallback to whatever was uploaded last. Approval lives on
@@ -144,18 +202,33 @@ export function shotSubjects(project, shot) {
       images = approvedImageId ? images.filter((image) => image.id === approvedImageId) : [];
     }
     subjects.push({
-      key,
+      key: subjectKey,
+      identityKey: key,
       kind,
       name,
+      variantId: variant?.id ?? DEFAULT_VARIANT_ID,
+      variantLabel: variant?.label ?? '',
+      variantCount,
       libraryId: asset?.id ?? planned?.libraryId ?? null,
-      description: planned?.description || asset?.description || '',
+      description: kind === 'character'
+        ? (variant?.description || asset?.description || '')
+        : (planned?.description || asset?.description || ''),
+      imagePrompt: kind === 'character' ? (variant?.imagePrompt ?? '') : '',
       voice: asset?.voice || '',
       approvedImageId,
       approvalRequired,
-      sheet: Boolean(planned?.sheet ?? asset?.sheetLayout === '2x3'),
-      sheetLayout: planned?.sheetLayout ?? asset?.sheetLayout ?? '',
-      sheetViews: planned?.sheetViews ?? asset?.sheetViews ?? [],
-      requiredViews: planned?.requiredViews ?? [],
+      sheet: kind === 'character'
+        ? Boolean(planned ? variant?.sheet : asset?.sheetLayout === '2x3')
+        : Boolean(planned?.sheet ?? asset?.sheetLayout === '2x3'),
+      sheetLayout: kind === 'character'
+        ? (variant?.sheetLayout || asset?.sheetLayout || '')
+        : (planned?.sheetLayout ?? asset?.sheetLayout ?? ''),
+      sheetViews: kind === 'character'
+        ? (variant?.sheetViews?.length ? variant.sheetViews : (asset?.sheetViews ?? []))
+        : (planned?.sheetViews ?? asset?.sheetViews ?? []),
+      requiredViews: kind === 'character'
+        ? (variant?.requiredViews ?? [])
+        : (planned?.requiredViews ?? []),
       images,
       audios: kind === 'character' && Array.isArray(asset?.audios) ? asset.audios : []
     });
@@ -185,11 +258,21 @@ export function resolveShotReferences(project, shot, options = {}) {
       const planned = (project.assetPlan?.subjects ?? []).find((subject) => subject.key === key);
       const approvedImageId = planned?.approvedImageId ?? null;
       const approvalRequired = Boolean(project.assetApprovalRequired && planned);
+      let fallbackImages = fallback.images ?? [];
+      const looks = Array.isArray(fallback.variants) && fallback.variants.length;
+      if (looks) {
+        const def = findLibraryVariant(fallback, { label: '' });
+        fallbackImages = def ? imagesForVariant(fallbackImages, def.id) : [];
+      }
       const images = approvalRequired
-        ? (fallback.images ?? []).filter((image) => image.id === approvedImageId)
-        : (fallback.images ?? []);
+        ? fallbackImages.filter((image) => image.id === approvedImageId)
+        : fallbackImages;
       subjects = [{
         key,
+        identityKey: key,
+        variantId: DEFAULT_VARIANT_ID,
+        variantLabel: '',
+        variantCount: looks ? fallback.variants.length : 1,
         kind: 'character',
         name: fallback.name,
         libraryId: fallback.id,
@@ -212,7 +295,8 @@ export function resolveShotReferences(project, shot, options = {}) {
   const used = [];
   for (const subject of subjects) {
     if (!subject.images.length) {
-      warnings.push(`${KIND_LABEL[subject.kind]}「${subject.name}」还没有图片，已从本镜参考图中跳过`);
+      const look = subject.variantLabel ? `（造型：${subject.variantLabel}）` : '';
+      warnings.push(`${KIND_LABEL[subject.kind]}「${subject.name}」${look}还没有图片，已从本镜参考图中跳过`);
       continue;
     }
     used.push(subject);
@@ -248,7 +332,10 @@ export function resolveShotReferences(project, shot, options = {}) {
       images[cursor] = {
         characterId: subject.libraryId,
         subjectKey: subject.key,
+        identityKey: subject.identityKey,
         subjectName: subject.name,
+        variantId: subject.variantId,
+        variantLabel: subject.variantLabel ?? '',
         kind: subject.kind,
         id: image.id,
         storedName: image.storedName,
@@ -262,7 +349,11 @@ export function resolveShotReferences(project, shot, options = {}) {
     resultSubjects.push({
       id: subject.libraryId,
       key: subject.key,
+      identityKey: subject.identityKey ?? subject.key,
       name: subject.name,
+      variantId: subject.variantId ?? DEFAULT_VARIANT_ID,
+      variantLabel: subject.variantLabel ?? '',
+      variantCount: subject.variantCount ?? 1,
       kind: subject.kind,
       description: subject.description,
       voice: subject.voice,
@@ -394,9 +485,17 @@ function viewList(views) {
     .join(' / ');
 }
 
+/** Only a character with several looks is disambiguated in the prompt. */
+function lookNote(subject) {
+  return subject.variantCount > 1 && subject.variantLabel
+    ? `（造型：${subject.variantLabel}）`
+    : '';
+}
+
 function subjectSentence(subject, label) {
   const range = pictureRange(subject);
   const description = subject.description ? ` ${subject.description}` : '';
+  const name = `${subject.name}${lookNote(subject)}`;
 
   if (subject.kind === 'scene') {
     const views = viewList(subject.requiredViews?.length ? subject.requiredViews : subject.sheetViews);
@@ -408,13 +507,13 @@ function subjectSentence(subject, label) {
   }
   if (subject.sheet && subject.cropView && subject.pictureStart === subject.pictureEnd) {
     const view = VIEW_LABEL[subject.cropView] ?? subject.cropView;
-    return `<Subject ${label.slice(1)}> is ${subject.name} from ${range}, one ${view} view cropped from a 2x3 six-view character sheet. This is the only character reference for this shot; keep the same face, hairstyle, body shape and costume as the sheet.${description}`;
+    return `<Subject ${label.slice(1)}> is ${name} from ${range}, one ${view} view cropped from a 2x3 six-view character sheet. This is the only character reference for this shot; keep the same face, hairstyle, body shape and costume as the sheet for the whole shot.${description}`;
   }
   if (subject.sheet && subject.pictureStart === subject.pictureEnd) {
     const views = viewList(subject.sheetViews) || 'head front / head three-quarter / head back / body front / body three-quarter / body back';
-    return `<Subject ${label.slice(1)}> is ${subject.name} from ${range}, one 2x3 six-view character sheet (${views}). Use only the view that matches this shot's framing and camera angle; keep the same face, hairstyle, body shape and costume as the sheet.${description}`;
+    return `<Subject ${label.slice(1)}> is ${name} from ${range}, one 2x3 six-view character sheet (${views}). Use only the view that matches this shot's framing and camera angle; keep the same face, hairstyle, body shape and costume as the sheet for the whole shot.${description}`;
   }
-  return `<Subject ${label.slice(1)}> is ${subject.name} from ${range}, a character reference. Keep face, hairstyle, body shape and costume identical.${description}`;
+  return `<Subject ${label.slice(1)}> is ${name} from ${range}, a character reference. Keep face, hairstyle, body shape and costume identical within this shot.${description}`;
 }
 
 function retentionSentence(subject, label) {
@@ -424,7 +523,7 @@ function retentionSentence(subject, label) {
   if (subject.kind === 'prop') {
     return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - shape, color, material and markings stay identical.`;
   }
-  return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - face, hairstyle, body shape and costume stay identical to the reference sheet.`;
+  return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - face, hairstyle, body shape and costume stay identical within this shot; the look comes from the reference sheet.`;
 }
 
 /**
@@ -610,6 +709,7 @@ function directedSubjectSentence(subject, label, attributes) {
   const attrs = (Array.isArray(attributes) ? attributes : []).filter(Boolean);
   const description = subject.description ? ` ${subject.description}` : '';
   const preserve = attrs.length ? `, preserving ${joinList(attrs)}` : '';
+  const name = `${subject.name}${lookNote(subject)}`;
 
   if (subject.kind === 'scene') {
     const views = viewList(subject.requiredViews?.length ? subject.requiredViews : subject.sheetViews);
@@ -622,12 +722,12 @@ function directedSubjectSentence(subject, label, attributes) {
   const costume = attrs.length ? ' and the costume shown' : '';
   if (subject.sheet && subject.cropView && subject.pictureStart === subject.pictureEnd) {
     const view = VIEW_LABEL[subject.cropView] ?? subject.cropView;
-    return `<Subject ${number}> is ${subject.name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use the ${view} view cropped for this shot's framing, not the whole sheet as a composition.${description}`;
+    return `<Subject ${number}> is ${name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use the ${view} view cropped for this shot's framing, not the whole sheet as a composition.${description}`;
   }
   if (subject.sheet && subject.pictureStart === subject.pictureEnd) {
-    return `<Subject ${number}> is ${subject.name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use only the view that matches this shot's framing and camera angle, not the whole sheet as a composition.${description}`;
+    return `<Subject ${number}> is ${name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use only the view that matches this shot's framing and camera angle, not the whole sheet as a composition.${description}`;
   }
-  return `<Subject ${number}> is ${subject.name} from ${range}, a character reference${preserve}${costume}. Keep face, hairstyle, body shape and costume identical.${description}`;
+  return `<Subject ${number}> is ${name} from ${range}, a character reference${preserve}${costume}. Keep face, hairstyle, body shape and costume identical within this shot.${description}`;
 }
 
 function directedRetentionSentence(subject, label, appears) {
@@ -637,7 +737,7 @@ function directedRetentionSentence(subject, label, appears) {
   if (subject.kind === 'prop') {
     return `<Subject ${label.slice(1)}> (appears in ${appears}): fully_preserved - shape, color, material and markings stay identical.`;
   }
-  return `<Subject ${label.slice(1)}> (appears in ${appears}): fully_preserved - face, hairstyle, body shape and costume stay identical to the reference sheet.`;
+  return `<Subject ${label.slice(1)}> (appears in ${appears}): fully_preserved - face, hairstyle, body shape and costume stay identical within this shot; the look comes from the reference sheet.`;
 }
 
 /**
@@ -838,8 +938,10 @@ export function assetSig(list, { imageIds = true } = {}) {
   return (Array.isArray(list) ? list : [])
     .map((item) => {
       const ids = item.imageIds ?? (Array.isArray(item.images) ? item.images.map((image) => image.id) : []);
+      // `::default` is the unqualified key; canonicalising keeps prompt records
+      // written before variants from looking stale.
       return [
-        `${item.key}:${item.pictureStart}-${item.pictureEnd}`,
+        `${canonicalAssetKey(item.key)}:${item.pictureStart}-${item.pictureEnd}`,
         imageIds ? ids.join('+') : '',
         (item.audioNumbers ?? []).join('+'),
         (item.audioIds ?? []).join('+')
@@ -905,7 +1007,11 @@ export function buildShotPrefill(project, shot, options = {}) {
     stale: assetsStale || timeStale,
     images: refs.images.map((image, index) => ({
       picture: index + 1,
+      subjectKey: image.subjectKey,
+      identityKey: image.identityKey,
       subjectName: image.subjectName,
+      variantId: image.variantId,
+      variantLabel: image.variantLabel ?? '',
       name: characterUploadName(project.id, image.characterId, image),
       url: `/api/characters/${encodeURIComponent(image.characterId)}/images/${encodeURIComponent(image.storedName)}`,
       mime: mimeOf(image.ext, IMAGE_MIME)
@@ -947,8 +1053,11 @@ export function buildShotPrompt(project, shot, options = {}) {
     refs,
     assets: refs.subjects.map((subject) => ({
       key: subject.key,
+      identityKey: subject.identityKey ?? subject.key,
       name: subject.name,
       kind: subject.kind,
+      variantId: subject.variantId ?? DEFAULT_VARIANT_ID,
+      variantLabel: subject.variantLabel ?? '',
       pictureStart: subject.pictureStart,
       pictureEnd: subject.pictureEnd,
       imageIds: [...(imageIdsBySubject.get(subject.key) ?? [])],

@@ -239,7 +239,11 @@ const SYSTEM_PROMPT = ({
     ? `\n- 本集还有一个旧版总时长上限 ${legacyTargetSeconds} 秒；它只能作为上限，不要把它当作目标时长。`
     : '';
   return `你是中文竖屏短剧分镜师，同时负责列出这一集需要的全部视觉资产。只输出一个 JSON 对象，不要 Markdown、不要解释。
-${styleText ? `画面风格已固定为「${styleText}」。JSON 的 style 字段原样使用这句；所有画面描述和资产 imagePrompt 都必须贴合这个风格，不要写与该风格冲突的质感（例如 3D 风格不要写毛孔、真人风格不要写赛璐璐）。\n` : ''}分镜要求：
+${styleText ? `画面风格已固定为「${styleText}」。JSON 的 style 字段原样使用这句；所有画面描述和资产 imagePrompt 都必须贴合这个风格，不要写与该风格冲突的质感（例如 3D 风格不要写毛孔、真人风格不要写赛璐璐）。\n` : ''}style 字段的边界（很容易写错，必须先看）：
+- style 只写全片统一的视觉风格：画风（真人/3D/动画/水墨等）、媒介与质感、色调、光线质感、镜头语言。
+- style 里绝对不要写服装款式或颜色、场景地点、时代背景、时段（白天/夜晚/清晨/黄昏）、景别、具体人物。这些内容属于造型的 description/imagePrompt 或镜头的 prompt，写进 style 会被拼到所有资产和所有镜头上，导致现代办公室出现古装。
+- 正确示例：「古装职场轻喜剧风格，青灰色调，柔和自然光，中近景为主，电影级质感」；错误示例：「青灰色官服与木构街署，晨光斜洒」——服装、建筑和时段不属于 style。
+分镜要求：
 - 先在 estimatedSeconds 里给出本集总时长（整数秒）：综合剧情信息量、台词量和节奏「${option.key}」估算，再按这个时长拆镜头。节奏参考区间 ${rangeText}，这是参考，不是硬性目标；故事信息多就靠近上限，信息少就短一些。如果剧情明显超过硬上限 ${maxSeconds} 秒，estimatedSeconds 也要如实填写（可以大于上限），平台会据此提示拆成多集。
 - 镜头数量由剧情信息量决定，不要为了凑数拆镜，也不要漏掉关键动作；按「${option.key}」节奏通常 ${option.shotsHint}，最多 ${maxShots} 镜。
 - 所有镜头 duration 之和应接近 estimatedSeconds（误差尽量不超过 10%）；如果 estimatedSeconds 超过硬上限 ${maxSeconds} 秒，镜头之和按硬上限安排。${legacyLine}
@@ -273,9 +277,16 @@ ${styleText ? `画面风格已固定为「${styleText}」。JSON 的 style 字�
 - sound 是环境声/音效，可以留空。
 - scene 是本镜所在场景名，格式固定为「地点-时段」，例如「客厅-夜」。同一个地点、同一时段在全片必须使用完全相同的名字（一个字都不能变），共用同一张场景图；只有地点或时段变化时才换名字。
 - props 是本镜会出现的关键道具名数组；同名道具全片复用同一个名字。
+- variants 是本镜角色使用的造型：{"角色名":"造型标签"}。只写有多套造型、且本镜使用非默认造型的角色；标签必须与 assets 里该角色的 variants.label 完全一致（不能自创新写法）。没写或写空字符串表示默认造型。
 资产要求（assets 数组）：
 - 每个角色一项 kind="character"：用一张 2×3 六视图定妆板（头正面/头侧面/头背面/全身正面/全身侧面/全身背面），不要拆成六张图。
+- 同一角色在不同时代、身份、伪装或年龄阶段出现明显不同造型时，必须用 variants 拆成多套造型；顶层 description/imagePrompt 描述默认造型，variants 只放其余造型。
+  - 每套造型一项 {"label":"造型标签","description":"这套造型的服装/发型/妆容/配饰","imagePrompt":"这套造型的定妆板提示词"}。
+  - label 要简短、稳定、可复用（例如「现代职场」「古装官服」），同一角色内不能重复，全片用完全相同的写法。
+  - 每套造型都要强调是同一个人：同一张脸、同一身材，只换服装、发型、妆容和配饰；不要写成不同的人。
+  - 只有一套造型的角色不要写 variants。
 - 每个场景一项 kind="scene"：单独的场景图，views 写需要哪些视角，例如 wide_establishing / reverse_wide / medium / detail。同一个场景只列一项，名字与 shots 里的 scene 完全一致。
+- 场景和道具没有造型，不要写 variants。
 - 每个关键道具一项 kind="prop"：一张道具图即可。
 - imagePrompt 是给绘图模型的中文提示词，写清外形、服装、材质、光线、背景和构图；角色板要强调同一人物、六视图、纯色背景。
 - 不同角色的外形、年龄、服色和配饰要能一眼区分；除非剧情明确要求统一制服，否则不要给多个角色安排同一种服装颜色或同款服装。官服、制服要写清品级或岗位差异，不要默认成同一种青灰色。
@@ -284,8 +295,12 @@ ${styleText ? `画面风格已固定为「${styleText}」。JSON 的 style 字�
 JSON 结构：
 {"title":"剧名","synopsis":"两句话梗概","style":"画面风格","estimatedSeconds":48,
  "characters":[{"name":"角色名","visual":"外形与服装","voice":"声音特点"}],
- "assets":[{"name":"角色名或场景/道具名","kind":"character|scene|prop","description":"外形/环境描述","imagePrompt":"绘图提示词","views":["head_front"]}],
- "shots":[{"duration":6,"framing":"中景","angle":"平视","movement":"固定","transition":"cut","mood":"克制","prompt":"画面描述","characters":["角色名"],"dialogue_lines":[{"speaker":"角色名","text":"台词","delivery":"压低声音"}],"sound":"环境声","scene":"场景名","props":["道具名"]}]}`;
+ "assets":[{"name":"角色名或场景/道具名","kind":"character|scene|prop","description":"外形/环境描述","imagePrompt":"绘图提示词","views":["head_front"],"variants":[{"label":"造型标签","description":"服装/发型/妆容","imagePrompt":"这套造型的定妆板提示词"}]}],
+ "shots":[{"duration":6,"framing":"中景","angle":"平视","movement":"固定","transition":"cut","mood":"克制","prompt":"画面描述","characters":["角色名"],"variants":{"角色名":"造型标签"},"dialogue_lines":[{"speaker":"角色名","text":"台词","delivery":"压低声音"}],"sound":"环境声","scene":"场景名","props":["道具名"]}]}
+
+示例（同一角色穿越前后两套造型，两镜各用一种）：
+"assets":[{"name":"苏念薇","kind":"character","description":"现代职场女性，白衬衫黑西裤，齐肩短发","imagePrompt":"同一张脸，2×3六视图定妆板，白衬衫黑西裤，纯白背景","variants":[{"label":"古装官服","description":"仙界三处青灰色官服，束发，淡妆","imagePrompt":"同一张脸，2×3六视图定妆板，青灰色官服，束发，纯白背景"}]}],
+"shots":[{"characters":["苏念薇"],"variants":{"苏念薇":"古装官服"},"prompt":"苏念薇穿着青灰官服站在街署门前……"},{"characters":["苏念薇"],"prompt":"苏念薇穿着白衬衫坐在现代办公室……"}]`;
 };
 
 export function buildStoryboardMessages({
@@ -304,7 +319,16 @@ export function buildStoryboardMessages({
     kind: character.kind ?? 'character',
     description: character.description || '（没有更多描述）',
     voice: character.voice || '（未指定）',
-    images: (character.images ?? []).length
+    images: (character.images ?? []).length,
+    // Existing look labels are offered so the model reuses them verbatim
+    // instead of inventing a synonym that would split the same costume.
+    looks: (character.variants ?? [])
+      .filter((variant) => variant && String(variant.label ?? '').trim())
+      .map((variant) => ({
+        label: String(variant.label).trim(),
+        description: variant.description || '',
+        imagePrompt: variant.imagePrompt || ''
+      }))
   }));
 
   const pacingKey = normalizePacing(pacing);
@@ -319,6 +343,7 @@ export function buildStoryboardMessages({
   });
   const user = [
     `已选资产（分镜只能使用这些角色名；kind 为 scene/prop 的资产可以直接在分镜里引用）：\n${JSON.stringify(roles, null, 2)}`,
+    '如果已选资产的 looks 里已经有造型标签，assets 和镜头的 variants 必须优先复用这些 label（一个字都不能改）；只有剧情需要新造型时才新增。',
     aspectRatio ? `画幅：${aspectRatio}` : '',
     `节奏：${pacingKey}（${option.description} ${option.shotsHint}，${option.dialogueHint}）。请先估算本集总时长 estimatedSeconds，再拆镜。`,
     targetSeconds > 0 ? `旧版总时长上限：${targetSeconds} 秒（只作为上限，不要当作目标）。` : '',

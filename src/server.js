@@ -18,6 +18,7 @@ import {
 } from './auth.js';
 import { AssetImageRunner } from './lib/asset-images.js';
 import { Assets } from './lib/assets.js';
+import { mirrorPlanDefault, normalizePlanVariants, planVariantId } from './lib/character-variants.js';
 import { CharacterLibrary, SCENE_VIEWS, SIX_VIEWS } from './lib/characters.js';
 import { Comfy, comfyUrlFor } from './lib/comfy.js';
 import { DramaRunner } from './lib/drama-runner.js';
@@ -1077,9 +1078,9 @@ app.get('/api/characters', requireAuth, (req, res) => {
 
 app.post('/api/characters', requireAuth, async (req, res, next) => {
   try {
-    const { name, description, voice, kind, sheetLayout, sheetViews, imagePrompt } = req.body ?? {};
+    const { name, description, voice, kind, sheetLayout, sheetViews, imagePrompt, variants } = req.body ?? {};
     const character = await characters.create({
-      name, description, voice, kind, sheetLayout, sheetViews, imagePrompt
+      name, description, voice, kind, sheetLayout, sheetViews, imagePrompt, variants
     });
     res.status(201).json({ character: characters.publicView(character) });
   } catch (err) {
@@ -1117,7 +1118,23 @@ app.post('/api/characters/:id/images', requireAuth, (req, res, next) => {
     const character = characters.get(req.params.id);
     if (!character) return res.status(404).json({ error: '角色不存在' });
 
-    const imageOptions = { view: req.body?.view ?? '' };
+    // Multipart fields arrive as strings; characters ignores variantId for
+    // scenes/props and treats an empty value as the default look.
+    const imageOptions = {
+      view: req.body?.view ?? '',
+      variantId: req.body?.variantId ?? ''
+    };
+    // Refuse a multi-file upload that would overflow one look halfway through,
+    // instead of leaving half the batch on disk and erroring on the rest.
+    if (files.length && (character.kind ?? 'character') === 'character') {
+      const variant = characters.variantOf(character, imageOptions.variantId || 'default');
+      if (!variant) return res.status(400).json({ error: '造型不存在，请刷新资产库' });
+      const used = (character.images ?? [])
+        .filter((image) => (image.variantId ?? 'default') === variant.id).length;
+      if (used + files.length > config.characterImagesMax) {
+        return res.status(409).json({ error: `每个造型最多 ${config.characterImagesMax} 张图` });
+      }
+    }
     const addedIds = [];
     if (files.length) {
       for (const file of files) {
@@ -1483,53 +1500,109 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
       style: pickedStyle.text
     });
     const storyboard = analyzed.storyboard;
-    // New characters must be in the project snapshot before update(), whose
-    // shot normaliser filters characterIds against it.
-    const castIds = [...new Set([...(project.characterIds ?? []), ...analyzed.characterIds])]
-      .filter((id) => characters.get(id))
-      .slice(0, config.drama.maxCharacters);
-    project.characterIds = castIds;
-    project.characters = characters.snapshot(castIds);
-    project.styleAuto = String(storyboard.style ?? '').slice(0, 1000);
-    await drama.update(project, {
-      title: storyboard.title,
-      synopsis: storyboard.synopsis,
-      pacing: storyboard.pacing,
-      // A locked preset must survive re-analysis; only an "auto" project takes
-      // the style the model just wrote.
-      ...(pickedStyle.text ? {} : { style: storyboard.style }),
-      shots: storyboard.shots.map((shot) => ({
-        prompt: shot.prompt,
-        duration: shot.duration,
-        characterIds: shot.characterIds,
-        subjectKeys: shot.subjectKeys,
-        speakerId: shot.speakerId,
-        dialogueLines: shot.dialogueLines,
-        framing: shot.framing,
-        angle: shot.angle,
-        dialogue: shot.dialogue,
-        sound: shot.sound
-      }))
+    const before = structuredClone({
+      title: project.title,
+      synopsis: project.synopsis,
+      pacing: project.pacing,
+      style: project.style,
+      styleAuto: project.styleAuto,
+      characterIds: project.characterIds,
+      characters: project.characters,
+      shots: project.shots,
+      assetPlan: project.assetPlan,
+      estimatedSeconds: project.estimatedSeconds,
+      warnings: project.warnings,
+      updatedAt: project.updatedAt
     });
-    // Re-analysis replaces the subject list, but a prompt the user edited for
-    // a still-needed subject should survive under the same key.
-    const promptOverrides = new Map(
-      (project.assetPlan?.subjects ?? [])
-        .filter((subject) => subject.promptOverride)
-        .map((subject) => [subject.key, subject.promptOverride])
-    );
-    project.assetPlan = {
-      subjects: (storyboard.assetPlan?.subjects ?? []).map((subject) => (
-        promptOverrides.has(subject.key)
-          ? { ...subject, promptOverride: promptOverrides.get(subject.key) }
-          : subject
-      ))
-    };
-    project.estimatedSeconds = storyboard.estimatedSeconds ?? null;
-    project.warnings = storyboard.warnings;
-    await drama.refreshAssets(project);
-    await drama.touch(project);
-    res.json(drama.publicView(project));
+    try {
+      // The new plan must be installed before update() normalises the shots:
+      // its shot editor validates look selections against the plan in place,
+      // so an old plan would silently drop every look the model just chose.
+      const previousSubjects = project.assetPlan?.subjects ?? [];
+      const nextSubjects = (storyboard.assetPlan?.subjects ?? []).map((subject) => {
+        if ((subject.kind ?? 'character') !== 'character') {
+          const old = previousSubjects.find((item) => item.key === subject.key);
+          return old?.promptOverride
+            ? { ...subject, promptOverride: old.promptOverride }
+            : subject;
+        }
+        const old = previousSubjects.find((item) => item.key === subject.key);
+        if (!old) return subject;
+        const oldLooks = normalizePlanVariants(old);
+        const looks = normalizePlanVariants(subject).map((look) => {
+          const match = oldLooks.find((item) => item.id === look.id)
+            ?? oldLooks.find((item) => item.label && item.label === look.label);
+          if (!match) return look;
+          // A still, its approval and a custom prompt belong to the look with
+          // the same label; the label is the plan's stable id across analysis.
+          return {
+            ...look,
+            libraryVariantId: match.libraryVariantId ?? look.libraryVariantId,
+            approvedImageId: match.approvedImageId ?? null,
+            ...(match.promptOverride ? { promptOverride: match.promptOverride } : {})
+          };
+        });
+        const merged = { ...subject, variants: looks };
+        return mirrorPlanDefault(merged);
+      });
+      const planByKey = new Map(nextSubjects.map((subject) => [subject.key, subject]));
+      const oldShots = project.shots ?? [];
+      const shots = storyboard.shots.map((shot, index) => {
+        // New analysis wins; otherwise keep the previous shot's look when the
+        // same label still exists. A vanished label falls back to default.
+        const variants = { ...(shot.characterVariants ?? {}) };
+        for (const [key, label] of Object.entries(oldShots[index]?.characterVariants ?? {})) {
+          if (variants[key] !== undefined) continue;
+          const subject = planByKey.get(key);
+          if (!subject) continue;
+          const wanted = planVariantId(label);
+          if (normalizePlanVariants(subject).some((look) => look.id === wanted)) variants[key] = wanted;
+        }
+        return {
+          prompt: shot.prompt,
+          duration: shot.duration,
+          characterIds: shot.characterIds,
+          subjectKeys: shot.subjectKeys,
+          speakerId: shot.speakerId,
+          characterVariants: variants,
+          dialogueLines: shot.dialogueLines,
+          framing: shot.framing,
+          angle: shot.angle,
+          dialogue: shot.dialogue,
+          sound: shot.sound
+        };
+      });
+
+      project.assetPlan = { subjects: nextSubjects };
+      // New characters must be in the project snapshot before update(), whose
+      // shot normaliser filters characterIds against it.
+      const castIds = [...new Set([...(project.characterIds ?? []), ...analyzed.characterIds])]
+        .filter((id) => characters.get(id))
+        .slice(0, config.drama.maxCharacters);
+      project.characterIds = castIds;
+      project.characters = characters.snapshot(castIds);
+      project.styleAuto = String(storyboard.style ?? '').slice(0, 1000);
+      await drama.update(project, {
+        title: storyboard.title,
+        synopsis: storyboard.synopsis,
+        pacing: storyboard.pacing,
+        // A locked preset must survive re-analysis; only an "auto" project takes
+        // the style the model just wrote.
+        ...(pickedStyle.text ? {} : { style: storyboard.style }),
+        shots
+      });
+      project.estimatedSeconds = storyboard.estimatedSeconds ?? null;
+      project.warnings = storyboard.warnings;
+      await drama.refreshAssets(project);
+      await drama.touch(project);
+      res.json(drama.publicView(project));
+    } catch (err) {
+      // A failed analysis must not leave half the old plan replaced; put every
+      // field update() may have touched back before reporting the error.
+      Object.assign(project, before);
+      await drama.persist().catch(() => {});
+      throw err;
+    }
   } catch (err) {
     next(err);
   }
@@ -1539,14 +1612,17 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
   try {
     const project = projectOr404(req, res);
     if (!project) return;
-    const { subjectKey, libraryId, approvedImageId, promptOverride } = req.body ?? {};
+    const { subjectKey, libraryId, approvedImageId, promptOverride, variantId } = req.body ?? {};
     if (!subjectKey) return res.status(400).json({ error: '缺少 subjectKey' });
+    // The default look is the historical behaviour, so an absent variantId
+    // keeps old clients working unchanged.
+    const look = variantId ? String(variantId) : 'default';
     if (promptOverride !== undefined) {
-      await drama.saveAssetPrompt(project, subjectKey, promptOverride);
+      await drama.saveAssetPrompt(project, subjectKey, promptOverride, look);
     } else if (approvedImageId !== undefined) {
       // 采用 one still as the character's look (资产验收).
       if (!approvedImageId) return res.status(400).json({ error: '缺少 approvedImageId' });
-      await drama.approveAssetImage(project, subjectKey, String(approvedImageId));
+      await drama.approveAssetImage(project, subjectKey, String(approvedImageId), { variantId: look });
     } else {
       await drama.mapAsset(project, subjectKey, libraryId ?? null);
     }

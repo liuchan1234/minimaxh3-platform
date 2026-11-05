@@ -2,6 +2,16 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { EXTENSIONS, extensionOf, looksLike } from './media.js';
+import {
+  DEFAULT_VARIANT_ID,
+  findLibraryVariant,
+  imagesForVariant,
+  mirrorDefaultLibraryVariant,
+  newLibraryVariantId,
+  normalizeLibraryVariant,
+  normalizeLibraryVariants,
+  normalizeVariantLabel
+} from './character-variants.js';
 
 const bad = (status, message) => Object.assign(new Error(message), { status });
 
@@ -66,16 +76,43 @@ export class CharacterLibrary {
     await fsp.mkdir(path.join(this.root, '.tmp'), { recursive: true });
     const data = await this.store.readJson('characters.json', { characters: [] });
     this.characters = Array.isArray(data?.characters) ? data.characters : [];
+    let migrated = false;
     for (const character of this.characters) {
-      if (!Array.isArray(character.images)) character.images = [];
-      if (!Array.isArray(character.audios)) character.audios = [];
-      // Existing records predate kinds and sheets; treat them as characters.
-      if (!KINDS.includes(character.kind)) character.kind = 'character';
+      if (this.migrateRecord(character)) migrated = true;
     }
+    // Only rewrite when the on-disk shape actually changed, so a restart does
+    // not touch timestamps or version on an already-migrated file.
+    if (migrated || data?.version !== 2) await this.persist();
+  }
+
+  /**
+   * Bring one record up to the variants schema in place. Returns true when
+   * anything changed. Images are never dropped: legacy pictures simply become
+   * part of the default look, even if that exceeds today's per-look cap.
+   */
+  migrateRecord(character) {
+    const before = JSON.stringify(character);
+    if (!Array.isArray(character.images)) character.images = [];
+    if (!Array.isArray(character.audios)) character.audios = [];
+    // Existing records predate kinds and sheets; treat them as characters.
+    if (!KINDS.includes(character.kind)) character.kind = 'character';
+
+    if (character.kind === 'character') {
+      character.variants = normalizeLibraryVariants(character);
+      mirrorDefaultLibraryVariant(character);
+      for (const image of character.images) {
+        if (!image.variantId) image.variantId = DEFAULT_VARIANT_ID;
+      }
+    } else {
+      // Scenes/props have no looks; strip anything a partial write left behind.
+      delete character.variants;
+      for (const image of character.images) delete image.variantId;
+    }
+    return before !== JSON.stringify(character);
   }
 
   persist() {
-    return this.store.writeJson('characters.json', { version: 1, characters: this.characters });
+    return this.store.writeJson('characters.json', { version: 2, characters: this.characters });
   }
 
   list() {
@@ -96,10 +133,25 @@ export class CharacterLibrary {
       imagePrompt: character.imagePrompt ?? '',
       sheetLayout: character.sheetLayout ?? '',
       sheetViews: Array.isArray(character.sheetViews) ? character.sheetViews : [],
+      ...(character.kind === 'character'
+        ? {
+          variants: (character.variants ?? []).map((variant) => ({
+            id: variant.id,
+            label: variant.label ?? '',
+            description: variant.description ?? '',
+            imagePrompt: variant.imagePrompt ?? '',
+            sheetLayout: variant.sheetLayout ?? '',
+            sheetViews: Array.isArray(variant.sheetViews) ? [...variant.sheetViews] : []
+          }))
+        }
+        : {}),
       images: (character.images ?? []).map((image) => ({
         id: image.id,
         size: image.size ?? 0,
         view: image.view ?? '',
+        ...(character.kind === 'character'
+          ? { variantId: image.variantId ?? DEFAULT_VARIANT_ID }
+          : {}),
         originalName: image.originalName ?? '',
         url: `/api/characters/${character.id}/images/${encodeURIComponent(image.storedName)}`
       })),
@@ -125,7 +177,51 @@ export class CharacterLibrary {
     return trimmed;
   }
 
-  async create({ name, description = '', voice = '', kind = 'character', sheetLayout, sheetViews, imagePrompt = '' } = {}) {
+  /**
+   * Normalise a client-provided variants array. Ids are preserved by label so
+   * a label edit never orphans that look's images; duplicate labels are a hard
+   * 409 instead of a silent merge. Looks that still own images cannot be
+   * dropped by omission.
+   */
+  variantInput(character, variants, { previous = [] } = {}) {
+    if (!Array.isArray(variants)) throw bad(400, 'variants 必须是数组');
+    const previousIdByLabel = new Map(
+      previous.map((variant) => [normalizeVariantLabel(variant.label), variant.id])
+    );
+    const seen = new Set();
+    const input = variants.map((item) => {
+      if (!item || typeof item !== 'object') throw bad(400, '造型格式不正确');
+      const label = normalizeVariantLabel(item.label);
+      if (label) {
+        if (seen.has(label)) throw bad(409, `造型「${label}」重复`);
+        seen.add(label);
+      }
+      const id = label
+        ? String(item.id ?? '').trim() || previousIdByLabel.get(label) || newLibraryVariantId()
+        : DEFAULT_VARIANT_ID;
+      return { ...item, id, label };
+    });
+    const next = normalizeLibraryVariants({ ...character, variants: input });
+    for (const prev of previous) {
+      if (prev.id === DEFAULT_VARIANT_ID) continue;
+      if (next.some((variant) => variant.id === prev.id)) continue;
+      if (imagesForVariant(character.images, prev.id).length) {
+        throw bad(409, `造型「${prev.label || '默认造型'}」还有图片，先删除图片再删除造型`);
+      }
+    }
+    return next;
+  }
+
+  async create({
+    name,
+    description = '',
+    voice = '',
+    kind = 'character',
+    sheetLayout,
+    sheetViews,
+    imagePrompt = '',
+    variants
+  } = {}) {
     if (this.characters.length >= this.maxCharacters) {
       throw bad(409, `资产库最多 ${this.maxCharacters} 个资产`);
     }
@@ -144,6 +240,10 @@ export class CharacterLibrary {
       createdAt: now,
       updatedAt: now
     };
+    if (normalizedKind === 'character') {
+      character.variants = this.variantInput(character, Array.isArray(variants) ? variants : []);
+      mirrorDefaultLibraryVariant(character);
+    }
     this.characters.push(character);
     await fsp.mkdir(this.dirFor(character.id), { recursive: true });
     await this.persist();
@@ -153,20 +253,32 @@ export class CharacterLibrary {
   async update(id, patch = {}) {
     const character = this.get(id);
     if (!character) throw bad(404, '资产不存在');
+    const before = structuredClone(character);
+    const previousAudios = Array.isArray(character.audios) ? character.audios : [];
+    const previousVariants = normalizeLibraryVariants(character);
+    let evictedAudios = [];
+
     if (patch.name !== undefined) character.name = this.assertName(patch.name, id);
     if (patch.description !== undefined) character.description = String(patch.description).trim().slice(0, 600);
     if (patch.voice !== undefined) character.voice = String(patch.voice).trim().slice(0, 200);
     if (patch.imagePrompt !== undefined) character.imagePrompt = String(patch.imagePrompt).trim().slice(0, 1000);
-    const previousKind = character.kind;
-    const previousAudios = Array.isArray(character.audios) ? character.audios : [];
-    let evictedAudios = [];
     if (patch.kind !== undefined && KINDS.includes(patch.kind) && patch.kind !== character.kind) {
+      // Dropping extra looks would silently discard their pictures, so the
+      // user has to flatten the character first.
+      if (character.kind === 'character' && patch.kind !== 'character') {
+        const looks = previousVariants.filter((variant) => variant.label);
+        if (looks.length) {
+          throw bad(409, `这个角色有 ${looks.length} 个造型，请先删除造型再改成场景/道具`);
+        }
+      }
       character.kind = patch.kind;
       Object.assign(character, sheetDefaults(patch.kind, {}));
       // Voice clips belong to characters; scenes and props must not keep them.
       if (patch.kind !== 'character') {
         evictedAudios = previousAudios;
         character.audios = [];
+        delete character.variants;
+        for (const image of character.images ?? []) delete image.variantId;
       }
     }
     if (patch.sheetLayout !== undefined || patch.sheetViews !== undefined) {
@@ -175,18 +287,73 @@ export class CharacterLibrary {
         sheetViews: patch.sheetViews
       }));
     }
+
+    if (character.kind === 'character') {
+      if (patch.variants !== undefined) {
+        character.variants = this.variantInput(character, patch.variants, { previous: previousVariants });
+      } else {
+        // Top-level edits always mean the default look.
+        const variants = normalizeLibraryVariants(character);
+        variants[0] = {
+          ...variants[0],
+          description: character.description,
+          imagePrompt: character.imagePrompt,
+          sheetLayout: character.sheetLayout,
+          sheetViews: character.sheetViews
+        };
+        character.variants = variants;
+      }
+      mirrorDefaultLibraryVariant(character);
+    }
+
     character.updatedAt = Date.now();
     try {
       await this.persist();
     } catch (err) {
-      character.kind = previousKind;
-      character.audios = previousAudios;
+      for (const key of Object.keys(character)) delete character[key];
+      Object.assign(character, before);
       throw err;
     }
     for (const audio of evictedAudios) {
       await fsp.rm(path.join(this.dirFor(id), audio.storedName), { force: true }).catch(() => {});
     }
     return character;
+  }
+
+  /** One look of a library record, by generated id (default included). */
+  variantOf(characterOrId, variantId = DEFAULT_VARIANT_ID) {
+    const character = typeof characterOrId === 'string' ? this.get(characterOrId) : characterOrId;
+    if (!character) return null;
+    return findLibraryVariant(character, { variantId }) ?? null;
+  }
+
+  /**
+   * Idempotently create or reuse one look while the image runner works. Matches
+   * by linked id first, then by label; returns the library variant.
+   */
+  async ensureVariant(characterOrId, { label = '', description = '', imagePrompt = '', sheetLayout = '', sheetViews = [] } = {}) {
+    const character = typeof characterOrId === 'string' ? this.get(characterOrId) : characterOrId;
+    if (!character) throw bad(404, '资产不存在');
+    if ((character.kind ?? 'character') !== 'character') return null;
+    const wanted = normalizeVariantLabel(label);
+    const variants = normalizeLibraryVariants(character);
+    const hit = variants.find((variant) => normalizeVariantLabel(variant.label) === wanted);
+    if (hit) {
+      character.variants = variants;
+      return hit;
+    }
+    const variant = normalizeLibraryVariant({
+      id: newLibraryVariantId(),
+      label: wanted,
+      description,
+      imagePrompt,
+      sheetLayout,
+      sheetViews
+    });
+    character.variants = [...variants, variant];
+    character.updatedAt = Date.now();
+    await this.persist();
+    return variant;
   }
 
   async remove(id, { isReferenced = () => false } = {}) {
@@ -221,11 +388,26 @@ export class CharacterLibrary {
     return path.join(this.dirFor(id), name);
   }
 
-  async addImageFromPath(id, tempFile, originalName = 'image.png', { view = '' } = {}) {
+  async addImageFromPath(id, tempFile, originalName = 'image.png', { view = '', variantId } = {}) {
     const character = this.get(id);
     if (!character) throw bad(404, '资产不存在');
-    if (character.images.length >= this.imagesPerCharacter) {
-      throw bad(409, `每个资产最多 ${this.imagesPerCharacter} 张图`);
+    const isCharacter = (character.kind ?? 'character') === 'character';
+    let branch = DEFAULT_VARIANT_ID;
+    let branchLabel = '';
+    if (isCharacter) {
+      const variants = normalizeLibraryVariants(character);
+      const wanted = String(variantId ?? '').trim() || DEFAULT_VARIANT_ID;
+      const variant = variants.find((item) => item.id === wanted);
+      if (!variant) throw bad(400, '造型不存在，请刷新资产库');
+      character.variants = variants;
+      branch = variant.id;
+      branchLabel = variant.label;
+    }
+    const branchImages = isCharacter ? imagesForVariant(character.images, branch) : character.images;
+    if (branchImages.length >= this.imagesPerCharacter) {
+      throw bad(409, isCharacter && branchLabel
+        ? `每个造型最多 ${this.imagesPerCharacter} 张图`
+        : `每个资产最多 ${this.imagesPerCharacter} 张图`);
     }
 
     const ext = extensionOf(originalName) || extensionOf(tempFile);
@@ -254,6 +436,7 @@ export class CharacterLibrary {
       originalName: String(originalName ?? '').slice(0, 200),
       view: String(view ?? '').trim().slice(0, 40)
     };
+    if (isCharacter) image.variantId = branch;
     character.images.push(image);
     character.updatedAt = Date.now();
     try {
@@ -410,11 +593,26 @@ export class CharacterLibrary {
         imagePrompt: character.imagePrompt ?? '',
         sheetLayout: character.sheetLayout ?? '',
         sheetViews: Array.isArray(character.sheetViews) ? [...character.sheetViews] : [],
+        ...(character.kind === 'character'
+          ? {
+            variants: (character.variants ?? []).map((variant) => ({
+              id: variant.id,
+              label: variant.label ?? '',
+              description: variant.description ?? '',
+              imagePrompt: variant.imagePrompt ?? '',
+              sheetLayout: variant.sheetLayout ?? '',
+              sheetViews: Array.isArray(variant.sheetViews) ? [...variant.sheetViews] : []
+            }))
+          }
+          : {}),
         images: (character.images ?? []).map((image) => ({
           id: image.id,
           storedName: image.storedName,
           ext: image.ext,
           view: image.view ?? '',
+          ...(character.kind === 'character'
+            ? { variantId: image.variantId ?? DEFAULT_VARIANT_ID }
+            : {}),
           originalName: image.originalName ?? ''
         })),
         audios: (character.audios ?? []).map((audio) => ({

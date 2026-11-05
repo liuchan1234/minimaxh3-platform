@@ -19,6 +19,17 @@ import {
   stageForDisplayStep,
   canDeleteProject
 } from './drama-flow.js';
+import {
+  DEFAULT_VARIANT_ID,
+  activeVariantId,
+  collectShotVariants,
+  normalizeVariantLabel,
+  planVariantRows,
+  rowVariantId,
+  shotVariantOptions,
+  shotVariantValue,
+  variantDisplayLabel
+} from './variant-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
@@ -36,6 +47,12 @@ const DEFAULT_PACINGS = [
 ];
 const DEFAULT_PACING = '标准';
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
+// Mirrors the server's SIX_VIEWS so a look created from the library form gets
+// the same six-view sheet as one created with the default layout.
+const SIX_VIEWS = [
+  'head_front', 'head_three_quarter', 'head_back',
+  'body_front', 'body_three_quarter', 'body_back'
+];
 const AUDIO_ACCEPT = 'audio/mpeg,audio/wav,audio/x-wav,audio/flac,audio/mp4,audio/ogg,audio/aac';
 // Fallbacks only: the real lists come from /api/config so server and UI agree.
 const FRAMINGS = ['大特写', '特写', '近景', '中近景', '中景', '全景', '远景'];
@@ -83,10 +100,13 @@ const state = {
   pendingDetail: null,
   pickOpen: false,
   pickKey: null,
+  pickVariantId: DEFAULT_VARIANT_ID,
   pickSelected: null,
   pickAssets: [],
   pickLoading: false,
   pickError: '',
+  // Active look tab per asset-plan subject key (asset stage only).
+  assetTab: {},
   // Qwen asset-image tasks for the open project (server-side queue mirror).
   imageTasks: [],
   imageSig: ''
@@ -102,6 +122,14 @@ const characterSig = (list) => list
     character.updatedAt,
     character.kind,
     character.images.length,
+    (character.images ?? []).map((image) => image.variantId ?? '').join(','),
+    (character.variants ?? []).map((variant) => [
+      variant.id,
+      variant.label,
+      variant.sheetLayout,
+      variant.description?.length ?? 0,
+      variant.imagePrompt?.length ?? 0
+    ].join('~')).join(','),
     (character.audios ?? []).map((audio) => audio.id).join(',')
   ].join(':'))
   .join('|');
@@ -114,7 +142,19 @@ const detailSig = (project) => [
   project.updatedAt,
   project.error ?? '',
   project.result?.size ?? 0,
-  (project.assetPlan?.subjects ?? []).map((subject) => `${subject.key}:${subject.libraryId}:${subject.imageCount}:${subject.audioCount ?? 0}:${(subject.audios ?? []).map((audio) => audio.id).join('+')}:${subject.approvedImageId ?? ''}:${subject.approved ? 1 : 0}:${subject.used ? 1 : 0}`).join(','),
+  (project.assetPlan?.subjects ?? []).map((subject) => {
+    const looks = (subject.variants ?? []).map((row) => [
+      row.variantId,
+      row.libraryVariantId ?? '',
+      row.imageCount,
+      row.approvedImageId ?? '',
+      row.approved ? 1 : 0,
+      row.used ? 1 : 0,
+      row.missing ? 1 : 0,
+      (row.imagePromptFinal ?? '').length
+    ].join('~')).join('+');
+    return `${subject.key}:${subject.libraryId}:${subject.imageCount}:${subject.audioCount ?? 0}:${(subject.audios ?? []).map((audio) => audio.id).join('+')}:${subject.approvedImageId ?? ''}:${subject.approved ? 1 : 0}:${subject.used ? 1 : 0}:${looks}`;
+  }).join(','),
   project.shots.map((shot) => [
     shot.id,
     shot.status,
@@ -122,6 +162,7 @@ const detailSig = (project) => [
     shot.promptUpdatedAt ?? 0,
     (shot.promptFinal ?? '').length,
     shot.error ?? '',
+    JSON.stringify(shot.characterVariants ?? {}),
     (shot.dialogueLines ?? []).map((line) => `${line.speakerId ?? ''}>${line.text ?? ''}>${line.delivery ?? ''}`).join('~')
   ].join(':')).join(',')
 ].join('|');
@@ -432,7 +473,7 @@ function syncCreateMode() {
 
 function imageHint() {
   const max = state.config?.drama?.characterImagesMax ?? 6;
-  return `每个素材最多 ${max} 张；角色建议 1 张六视图板`;
+  return `每个素材 / 每个角色造型最多 ${max} 张；角色建议每个造型 1 张六视图板`;
 }
 
 // ------------------------------------------------------------------ style presets
@@ -571,16 +612,55 @@ function renderCharacters() {
   const maxAudios = state.config?.drama?.characterAudiosMax ?? 1;
   container.innerHTML = state.characters.map((character) => {
     const kind = character.kind ?? 'character';
-    const images = character.images.map((image) => `
+    const looks = kind === 'character' && Array.isArray(character.variants) && character.variants.length > 1
+      ? character.variants
+      : null;
+    const thumb = (image) => `
       <span class="thumb" title="${escapeHtml((image.view ? (VIEW_LABEL[image.view] ?? image.view) : '') || image.originalName || '')}">
         <img src="${escapeHtml(image.url)}" alt="${escapeHtml(character.name)}" loading="lazy">
         <button class="thumb-remove" type="button" data-char-image="${escapeHtml(image.id)}" title="删除这张图">×</button>
       </span>
-    `).join('');
-    const add = character.images.length < max
-      ? `<label class="thumb thumb-add" title="添加图片">＋<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-char-add="${escapeHtml(character.id)}"></label>`
-      : '';
-    const sheet = kind === 'character' && character.sheetLayout === '2x3'
+    `;
+    const imageGrid = (list, variantId = '') => {
+      const images = list.map(thumb).join('');
+      const add = list.length < max
+        ? `<label class="thumb thumb-add" title="添加图片">＋<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-char-add="${escapeHtml(character.id)}"${variantId ? ` data-variant-id="${escapeHtml(variantId)}"` : ''}></label>`
+        : '';
+      return `<div class="character-images">${images}${add}</div>`;
+    };
+    const lookSection = (look) => {
+      const list = (character.images ?? [])
+        .filter((image) => (image.variantId ?? DEFAULT_VARIANT_ID) === look.id);
+      return `
+        <div class="variant-row" data-variant-id="${escapeHtml(look.id)}">
+          <div class="variant-row-head">
+            <b>${escapeHtml(variantDisplayLabel(look.label))}</b>
+            ${look.sheetLayout === '2x3' ? '<span class="kind-badge">六视图板</span>' : ''}
+            <span class="muted tiny">${list.length} / ${max} 张</span>
+          </div>
+          <p class="tiny muted">${escapeHtml(look.description || '没有描述')}</p>
+          ${look.imagePrompt ? `<details class="plan-prompt"><summary>生图提示词</summary><p class="tiny muted">${escapeHtml(look.imagePrompt)}</p></details>` : ''}
+          ${imageGrid(list, look.id)}
+        </div>
+      `;
+    };
+    const knownIds = new Set((looks ?? []).map((look) => look.id));
+    const leftovers = looks
+      ? (character.images ?? []).filter((image) => !knownIds.has(image.variantId ?? DEFAULT_VARIANT_ID))
+      : [];
+    const body = looks
+      ? `<div class="variant-section">${looks.map(lookSection).join('')}
+          ${leftovers.length ? `
+            <div class="variant-row">
+              <div class="variant-row-head"><b>未归属造型</b><span class="muted tiny">${leftovers.length} 张</span></div>
+              <p class="tiny muted">这些图的造型已不存在，可以删除或重新归到上面的造型。</p>
+              ${imageGrid(leftovers)}
+            </div>` : ''}
+        </div>`
+      : `<p class="tiny muted">${escapeHtml(character.description || '没有描述')}</p>
+         ${kind === 'character' && character.sheetLayout === '2x3' ? '<p class="tiny muted">头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</p>' : ''}
+         ${imageGrid(character.images ?? [])}`;
+    const sheet = !looks && kind === 'character' && character.sheetLayout === '2x3'
       ? '<span class="kind-badge">六视图板</span>'
       : '';
     const audios = character.audios ?? [];
@@ -599,18 +679,19 @@ function renderCharacters() {
           <input type="file" accept="${AUDIO_ACCEPT}" hidden data-char-audio-add="${escapeHtml(character.id)}">
         </label>
       </div>` : '';
+    const countLabel = looks
+      ? `${looks.length} 个造型 · ${character.images.length} 张图`
+      : `${character.images.length} / ${max} 张`;
     return `
       <div class="character-card" data-char-id="${escapeHtml(character.id)}">
         <div class="character-head">
           <b>${escapeHtml(character.name)}</b>
           <span class="kind-badge ${escapeHtml(kind)}">${escapeHtml(KIND_LABEL[kind] ?? kind)}</span>
           ${sheet}
-          <span class="muted tiny">${character.images.length} / ${max} 张</span>
+          <span class="muted tiny">${countLabel}</span>
         </div>
-        <p class="tiny muted">${escapeHtml(character.description || '没有描述')}</p>
         ${kind === 'character' && character.voice ? `<p class="tiny muted">声音：${escapeHtml(character.voice)}</p>` : ''}
-        ${sheet ? '<p class="tiny muted">头正 / 头侧 / 头背 / 全身正 / 全身侧 / 全身背</p>' : ''}
-        <div class="character-images">${images}${add}</div>
+        ${body}
         ${audioBlock}
         <div class="job-actions">
           <button class="ghost small" type="button" data-char-edit="${escapeHtml(character.id)}">改资料</button>
@@ -646,7 +727,72 @@ function syncCharKind() {
   $('char-sheet-row').classList.toggle('hidden', kind !== 'character');
   const audioRow = $('char-audio-row');
   if (audioRow) audioRow.classList.toggle('hidden', kind !== 'character');
+  const variants = $('char-variants');
+  if (variants) variants.classList.toggle('hidden', kind !== 'character');
   $('char-voice').placeholder = kind === 'character' ? '声音特点（文字描述）' : '声音特点（仅角色用）';
+}
+
+/** One editable look row in the library form (never the default look). */
+function variantRowHtml(variant = {}, { hasImages = false } = {}) {
+  const layout = variant.sheetLayout === '' ? '' : '2x3';
+  return `
+    <div class="variant-row" data-variant-row data-variant-id="${escapeHtml(variant.id ?? '')}">
+      <div class="row wrap">
+        <input type="text" maxlength="40" value="${escapeHtml(variant.label ?? '')}" placeholder="造型名称（如 古装官服）" data-variant-label>
+        <select class="char-kind" data-variant-sheet aria-label="造型图形式">
+          <option value="2x3"${layout === '2x3' ? ' selected' : ''}>六视图角色板</option>
+          <option value=""${layout === '' ? ' selected' : ''}>单张定妆照</option>
+        </select>
+        <button class="btn ghost sm danger" type="button" data-variant-remove${hasImages ? ' disabled' : ''} title="${hasImages ? '这个造型还有图片，先删除图片再删造型' : '删除造型'}">×</button>
+      </div>
+      <textarea rows="2" maxlength="600" placeholder="这套造型的外形：服装、发型、妆容、年龄感……" data-variant-desc>${escapeHtml(variant.description ?? '')}</textarea>
+      <textarea rows="2" maxlength="1000" placeholder="这套造型的生图提示词（可选）" data-variant-prompt>${escapeHtml(variant.imagePrompt ?? '')}</textarea>
+    </div>
+  `;
+}
+
+/** Extra looks of the character being edited; the default look is the form. */
+function renderVariantEditor(character = null) {
+  const rows = $('char-variant-rows');
+  if (!rows) return;
+  const looks = (character?.variants ?? []).filter((variant) => variant.id !== DEFAULT_VARIANT_ID);
+  rows.innerHTML = looks.map((variant) => {
+    const hasImages = (character?.images ?? [])
+      .some((image) => (image.variantId ?? DEFAULT_VARIANT_ID) === variant.id);
+    return variantRowHtml(variant, { hasImages });
+  }).join('');
+}
+
+/** Read the extra looks from the form; duplicate/empty labels are rejected. */
+function collectVariantRows() {
+  const editing = state.charEditId
+    ? state.characters.find((item) => item.id === state.charEditId)
+    : null;
+  const byId = new Map((editing?.variants ?? []).map((variant) => [variant.id, variant]));
+  const rows = [...$('char-variant-rows').querySelectorAll('[data-variant-row]')];
+  const result = [];
+  const seen = new Set();
+  for (const row of rows) {
+    const label = row.querySelector('[data-variant-label]').value.trim();
+    if (!label) throw new Error('造型名称不能为空');
+    const normalized = normalizeVariantLabel(label);
+    if (!normalized) throw new Error('造型名称不能是「默认」');
+    if (seen.has(normalized)) throw new Error(`造型「${normalized}」重复`);
+    seen.add(normalized);
+    const sheetLayout = row.querySelector('[data-variant-sheet]').value;
+    const existing = byId.get(row.dataset.variantId);
+    result.push({
+      ...(row.dataset.variantId ? { id: row.dataset.variantId } : {}),
+      label,
+      description: row.querySelector('[data-variant-desc]').value.trim(),
+      imagePrompt: row.querySelector('[data-variant-prompt]').value.trim(),
+      sheetLayout,
+      sheetViews: sheetLayout === '2x3'
+        ? (existing?.sheetViews?.length ? existing.sheetViews : [...SIX_VIEWS])
+        : []
+    });
+  }
+  return result;
 }
 
 function audioHint() {
@@ -665,6 +811,7 @@ function resetCharacterForm() {
   $('char-submit').textContent = '添加素材';
   $('char-cancel').classList.add('hidden');
   $('char-file-hint').textContent = imageHint();
+  renderVariantEditor();
   showCharError('');
 }
 
@@ -673,15 +820,23 @@ async function reloadCharacters() {
   setCharacters(data.characters ?? []);
 }
 
-async function uploadCharacterImages(id, files) {
+async function uploadCharacterImages(id, files, variantId = '') {
   if (!files.length) return;
   const character = state.characters.find((item) => item.id === id);
   const max = state.config?.drama?.characterImagesMax ?? 6;
-  if (character && character.images.length + files.length > max) {
-    throw new Error(`每个素材最多 ${max} 张图`);
+  const lookId = (character?.kind ?? 'character') === 'character'
+    ? (variantId || DEFAULT_VARIANT_ID)
+    : DEFAULT_VARIANT_ID;
+  const used = (character?.images ?? [])
+    .filter((image) => (image.variantId ?? DEFAULT_VARIANT_ID) === lookId).length;
+  if (character && used + files.length > max) {
+    throw new Error((character.kind ?? 'character') === 'character'
+      ? `每个造型最多 ${max} 张图`
+      : `每个素材最多 ${max} 张图`);
   }
   const body = new FormData();
   for (const file of files) body.append('files', file);
+  if ((character?.kind ?? 'character') === 'character') body.append('variantId', lookId);
   await api(`/api/characters/${id}/images`, { method: 'POST', body });
   await reloadCharacters();
 }
@@ -710,21 +865,44 @@ async function onCharacterSubmit(event) {
   button.disabled = true;
   let createdNow = false;
   try {
+    const editing = state.charEditId
+      ? state.characters.find((item) => item.id === state.charEditId)
+      : null;
+    const extra = kind === 'character' ? collectVariantRows() : [];
+    const existingVariants = editing?.variants ?? [];
+    const defaultLook = existingVariants.find((variant) => variant.id === DEFAULT_VARIANT_ID);
+    // Send variants only when the character actually has extra looks, so the
+    // plain single-look path keeps using the top-level fields (and defaults).
+    const needsVariants = kind === 'character' && (extra.length > 0 || existingVariants.length > 1);
+    const variants = needsVariants
+      ? [
+        {
+          id: DEFAULT_VARIANT_ID,
+          label: '',
+          description,
+          imagePrompt: defaultLook?.imagePrompt ?? '',
+          sheetLayout,
+          sheetViews: sheetLayout === '2x3'
+            ? (defaultLook?.sheetViews?.length ? defaultLook.sheetViews : [...SIX_VIEWS])
+            : []
+        },
+        ...extra
+      ]
+      : undefined;
+    const body = { name, description, voice, kind, sheetLayout, ...(variants ? { variants } : {}) };
+
     let character;
     if (state.charEditId) {
       character = (await api(`/api/characters/${state.charEditId}`, {
         method: 'PATCH',
-        body: { name, description, voice, kind, sheetLayout }
+        body
       })).character;
     } else {
       if (!files.length) {
         const ok = confirm('还没有图片，这个素材暂时不能用于生成。仍然添加吗？');
         if (!ok) return;
       }
-      character = (await api('/api/characters', {
-        method: 'POST',
-        body: { name, description, voice, kind, sheetLayout }
-      })).character;
+      character = (await api('/api/characters', { method: 'POST', body })).character;
       createdNow = true;
     }
     if (files.length) await uploadCharacterImages(character.id, files);
@@ -751,6 +929,7 @@ function editCharacter(id) {
   $('char-desc').value = character.description;
   $('char-voice').value = character.voice;
   $('char-sheet').value = character.sheetLayout === '' ? '' : '2x3';
+  renderVariantEditor(character);
   syncCharKind();
   const audioCount = (character.audios ?? []).length;
   $('char-audio-hint').textContent = audioCount
@@ -890,7 +1069,7 @@ function applyDetail(project, { force = false } = {}) {
 // ------------------------------------------------------- asset image tasks
 
 const imageTaskSig = (tasks) => tasks
-  .map((task) => `${task.id}:${task.status}:${task.progress}`)
+  .map((task) => `${task.id}:${task.status}:${task.progress}:${task.variantKey ?? ''}`)
   .join('|');
 
 function setImageTasks(tasks) {
@@ -905,11 +1084,13 @@ function setImageTasks(tasks) {
   renderStage(state.current, { force: true });
 }
 
-/** Newest task for one plan subject, if the queue has touched it. */
-function imageTaskFor(key) {
+/** Newest task for one plan look, if the queue has touched it. */
+function imageTaskFor(key, variantId = DEFAULT_VARIANT_ID) {
   let found = null;
   for (const task of state.imageTasks) {
-    if (task.subjectKey === key) found = task;
+    if (task.subjectKey !== key) continue;
+    if ((task.variantId || DEFAULT_VARIANT_ID) !== variantId) continue;
+    found = task;
   }
   return found;
 }
@@ -1129,7 +1310,14 @@ function renderStoryboardStage(project, readOnly) {
 }
 
 function pendingCharactersOf(project) {
-  return (project.assetPlan?.subjects ?? []).filter((subject) => (
+  const plan = project.assetPlan;
+  // Gates are per look: an unused look never blocks, one used look without a
+  // confirmed still does.
+  if (Array.isArray(plan?.missing) && Array.isArray(plan?.unapproved)) {
+    return [...plan.missing, ...plan.unapproved]
+      .filter((row) => row.kind === 'character' && row.used);
+  }
+  return (plan?.subjects ?? []).filter((subject) => (
     subject.kind === 'character'
     && subject.used
     && (!subject.hasImage || (subject.approvalRequired && !subject.approved))
@@ -1141,8 +1329,9 @@ function renderAssetsStage(project, readOnly) {
   const subjects = plan.subjects ?? [];
   const characters = subjects.filter((subject) => (subject.kind ?? 'character') === 'character');
   const others = subjects.filter((subject) => (subject.kind ?? 'character') !== 'character');
-  const approvedCharacters = characters.filter((subject) => (
-    subject.approvalRequired ? subject.approved : subject.hasImage
+  const characterLooks = characters.flatMap((subject) => planVariantRows(subject));
+  const approvedCharacters = characterLooks.filter((row) => (
+    row.approvalRequired ? row.approved : row.hasImage
   ));
   const imagedOthers = others.filter((subject) => subject.hasImage);
   const missing = plan.missing ?? [];
@@ -1155,7 +1344,7 @@ function renderAssetsStage(project, readOnly) {
       ? '还有角色或场景缺图。可以上传，也可以让 AI 生成。'
       : '图片齐了，可以进入下一步。';
   const chips = [
-    { label: `角色定妆照 ${approvedCharacters.length}/${characters.length} 已确认`, tone: approvedCharacters.length < characters.length ? 'warn' : 'ok' },
+    { label: `角色定妆照 ${approvedCharacters.length}/${characterLooks.length} 已确认`, tone: approvedCharacters.length < characterLooks.length ? 'warn' : 'ok' },
     { label: `场景与道具 ${imagedOthers.length}/${others.length} 有图`, tone: imagedOthers.length < others.length ? 'warn' : 'ok' }
   ];
   const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
@@ -1598,36 +1787,56 @@ function durationLine(project) {
 
 // ------------------------------------------------------------------ asset plan
 
-function planViews(subject) {
-  if (subject.kind === 'scene') {
-    return subject.requiredViews?.length ? subject.requiredViews : subject.sheetViews;
+function planViews(row) {
+  if (row.kind === 'scene') {
+    return row.requiredViews?.length ? row.requiredViews : row.sheetViews;
   }
-  if (subject.kind === 'character' && subject.sheet) return subject.sheetViews;
+  if (row.kind === 'character' && row.sheet) return row.sheetViews;
   return [];
 }
 
-/** One plan subject: big previews, "用这张" and upload/regenerate in a menu. */
-function subjectCard(subject, { readOnly, canGen, gateBlocked, approval = true }) {
-  const kind = subject.kind ?? 'character';
-  const approvalRequired = approval && Boolean(subject.approvalRequired);
-  const approvedId = subject.approvedImageId ?? '';
-  const views = planViews(subject);
+/** A look's name in warnings and toasts: 「苏念薇（古装官服）」. */
+function lookDisplayName(row) {
+  const name = row?.name ?? '';
+  return row?.variantLabel ? `${name}（${row.variantLabel}）` : name;
+}
+
+/** Status badges for one look; the identity-level card aggregates them. */
+function lookStatus(row, approvalRequired) {
+  const pending = Boolean(approvalRequired && row.used && row.hasImage && !row.approved);
+  return {
+    pending,
+    html: [
+      row.missing ? '<span class="prompt-stale">缺图</span>' : '',
+      pending ? '<span class="prompt-stale">待确认</span>' : '',
+      row.approved && approvalRequired ? '<span class="status-chip ok">已确认</span>' : ''
+    ].join('')
+  };
+}
+
+/** Images, still picker and prompt editor for one look (or a scene/prop). */
+function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true, showLookLabel = false } = {}) {
+  const kind = row.kind ?? 'character';
+  const variantId = rowVariantId(row);
+  const approvalRequired = approval && Boolean(row.approvalRequired);
+  const approvedId = row.approvedImageId ?? '';
+  const views = planViews(row);
   const viewText = views.length
     ? ` · ${views.map((view) => VIEW_LABEL[view] ?? view).join(' / ')}`
     : '';
   const requirement = kind === 'character'
-    ? (subject.sheet ? '六视图角色板（一张图，2×3）' : '角色参考图')
+    ? (row.sheet ? '六视图角色板（一张图，2×3）' : '角色参考图')
     : kind === 'scene' ? '场景图（可按视角分张上传）' : '道具图';
-  const task = imageTaskFor(subject.key);
+  const task = imageTaskFor(subject.key, variantId);
   const taskRunning = Boolean(task) && ['queued', 'running'].includes(task.status);
   const taskFailed = task?.status === 'failed';
 
-  const images = subject.images.map((image) => {
+  const images = (row.images ?? []).map((image) => {
     const approved = approvalRequired && approvedId === image.id;
     const adopt = approvalRequired
       ? readOnly
         ? (approved ? '<span class="adopt-btn is-approved">✓ 已用这张</span>' : '')
-        : `<button class="btn ${approved ? 'ghost' : 'primary'} sm adopt-btn${approved ? ' is-approved' : ''}" type="button" data-approve-image="${escapeHtml(subject.key)}" data-image-id="${escapeHtml(image.id)}"${approved ? ' disabled' : ''}>${approved ? '✓ 已用这张' : '用这张'}</button>`
+        : `<button class="btn ${approved ? 'ghost' : 'primary'} sm adopt-btn${approved ? ' is-approved' : ''}" type="button" data-approve-image="${escapeHtml(subject.key)}" data-image-id="${escapeHtml(image.id)}" data-variant-id="${escapeHtml(variantId)}"${approved ? ' disabled' : ''}>${approved ? '✓ 已用这张' : '用这张'}</button>`
       : '';
     return `
       <figure class="asset-shot${approved ? ' is-approved' : ''}">
@@ -1643,11 +1852,11 @@ function subjectCard(subject, { readOnly, canGen, gateBlocked, approval = true }
 
   const upload = readOnly ? '' : `
     <label class="upload-btn small">＋ 上传图片
-      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-asset-upload="${escapeHtml(subject.key)}">
+      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden data-asset-upload="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">
     </label>
   `;
   const pick = !readOnly && state.config?.r2
-    ? `<button class="btn ghost sm" type="button" data-asset-pick="${escapeHtml(subject.key)}">从素材库选择</button>`
+    ? `<button class="btn ghost sm" type="button" data-asset-pick="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">从素材库选择</button>`
     : '';
   const viewPicker = !readOnly && kind === 'scene' && views.length
     ? `<select class="char-kind" data-asset-view="${escapeHtml(subject.key)}" aria-label="这张图的视角">
@@ -1655,9 +1864,11 @@ function subjectCard(subject, { readOnly, canGen, gateBlocked, approval = true }
         ${views.map((view) => `<option value="${escapeHtml(view)}">${escapeHtml(VIEW_LABEL[view] ?? view)}</option>`).join('')}
       </select>`
     : '';
-  const genLabel = taskFailed ? '重试生成' : (subject.hasImage ? '再生成一张' : 'AI 生成图片');
+  const genLabel = taskFailed ? '重试生成' : (row.hasImage ? '再生成一张' : 'AI 生成图片');
+  // Qualified keys address one look; the server treats a plain key as default.
+  const genKey = row.variantKey ?? subject.key;
   const gen = canGen
-    ? `<button class="btn ghost sm" type="button" data-action="gen-asset" data-key="${escapeHtml(subject.key)}"${taskRunning || gateBlocked ? ' disabled' : ''}${gateBlocked ? ' title="先把角色定妆照确认完，再生成场景和道具"' : ''}>${genLabel}</button>`
+    ? `<button class="btn ghost sm" type="button" data-action="gen-asset" data-key="${escapeHtml(genKey)}" data-variant-id="${escapeHtml(variantId)}"${taskRunning || gateBlocked ? ' disabled' : ''}${gateBlocked ? ' title="先把角色定妆照确认完，再生成场景和道具"' : ''}>${genLabel}</button>`
     : '';
   const tools = upload || pick || gen || viewPicker
     ? `<details class="asset-more">
@@ -1672,42 +1883,91 @@ function subjectCard(subject, { readOnly, canGen, gateBlocked, approval = true }
       : gateBlocked
         ? '<p class="plan-task muted">先把上面的角色定妆照确认完，再生成场景和道具。</p>'
         : '';
-  const finalPrompt = subject.imagePromptFinal || subject.imagePrompt || '';
-  const customPrompt = Boolean(subject.imagePromptCustom);
+  const finalPrompt = row.imagePromptFinal || row.imagePrompt || '';
+  const customPrompt = Boolean(row.imagePromptCustom);
   const prompt = finalPrompt
     ? `<details class="plan-prompt">
         <summary>最终生图提示词（含画面风格）${customPrompt ? ' · 已自定义' : ''}</summary>
-        <textarea rows="9" spellcheck="false" data-image-prompt="${escapeHtml(subject.key)}">${escapeHtml(finalPrompt)}</textarea>
-        ${subject.imageNegative ? `<p class="muted tiny">负向：${escapeHtml(subject.imageNegative)}</p>` : ''}
+        <textarea rows="9" spellcheck="false" data-image-prompt="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">${escapeHtml(finalPrompt)}</textarea>
+        ${row.imageNegative ? `<p class="muted tiny">负向：${escapeHtml(row.imageNegative)}</p>` : ''}
         <div class="prompt-actions">
-          <button class="btn ghost sm" type="button" data-save-image-prompt="${escapeHtml(subject.key)}">保存提示词</button>
-          <button class="btn ghost sm" type="button" data-reset-image-prompt="${escapeHtml(subject.key)}"${customPrompt ? '' : ' disabled'}>恢复自动提示词</button>
-          <button class="btn ghost sm" type="button" data-copy-image-prompt="${escapeHtml(subject.key)}">复制</button>
+          <button class="btn ghost sm" type="button" data-save-image-prompt="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">保存提示词</button>
+          <button class="btn ghost sm" type="button" data-reset-image-prompt="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}"${customPrompt ? '' : ' disabled'}>恢复自动提示词</button>
+          <button class="btn ghost sm" type="button" data-copy-image-prompt="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">复制</button>
         </div>
       </details>`
     : '';
-  const pending = approvalRequired && subject.used && subject.hasImage && !subject.approved;
+  const lookPrefix = showLookLabel && kind === 'character'
+    ? `${variantDisplayLabel(row.variantLabel)} · `
+    : '';
+  const usedInShots = row.usedInShots ?? [];
 
   return `
-    <article class="asset-card${subject.missing ? ' missing' : ''}${pending ? ' pending' : ''}" data-plan-key="${escapeHtml(subject.key)}">
+    <p class="asset-meta">${escapeHtml(lookPrefix)}${escapeHtml(requirement)}${escapeHtml(viewText)}${usedInShots.length ? ` · 用于第 ${usedInShots.join('、')} 镜` : ' · 未使用'}</p>
+    <div class="asset-shots">${images || '<span class="muted tiny">还没有图片</span>'}</div>
+    ${taskState}
+    <div class="asset-card-foot">
+      ${tools}
+      ${row.inLibrary ? '<span class="muted tiny">已在素材库</span>' : '<span class="muted tiny">上传后自动加入素材库</span>'}
+    </div>
+    ${prompt}
+  `;
+}
+
+/** One look (or scene/prop) card: header badges plus the shared body. */
+function lookCard(subject, row, options) {
+  const kind = row.kind ?? 'character';
+  const variantId = rowVariantId(row);
+  const approvalRequired = options.approval !== false && Boolean(row.approvalRequired);
+  const { pending, html } = lookStatus(row, approvalRequired);
+  return `
+    <article class="asset-card${row.missing ? ' missing' : ''}${pending ? ' pending' : ''}" data-plan-key="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">
       <div class="asset-card-head">
         <span class="kind-badge ${escapeHtml(kind)}">${escapeHtml(KIND_LABEL[kind] ?? kind)}</span>
         <b class="asset-name">${escapeHtml(subject.name)}</b>
-        ${subject.missing ? '<span class="prompt-stale">缺图</span>' : ''}
-        ${pending ? '<span class="prompt-stale">待确认</span>' : ''}
-        ${subject.approved && approvalRequired ? '<span class="status-chip ok">已确认</span>' : ''}
-        ${subject.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${subject.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
+        ${html}
+        ${row.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${row.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
       </div>
-      <p class="asset-meta">${escapeHtml(requirement)}${escapeHtml(viewText)}${subject.usedInShots.length ? ` · 用于第 ${subject.usedInShots.join('、')} 镜` : ' · 未使用'}</p>
-      <div class="asset-shots">${images || '<span class="muted tiny">还没有图片</span>'}</div>
-      ${taskState}
-      <div class="asset-card-foot">
-        ${tools}
-        ${subject.inLibrary ? '<span class="muted tiny">已在素材库</span>' : '<span class="muted tiny">上传后自动加入素材库</span>'}
-      </div>
-      ${prompt}
+      ${lookBody(row, subject, options)}
     </article>
   `;
+}
+
+/** A character with several looks: identity header, look chips, one panel. */
+function variantSubjectCard(subject, rows, options) {
+  const activeId = activeVariantId(rows, state.assetTab[subject.key]);
+  const active = rows.find((row) => rowVariantId(row) === activeId) ?? rows[0];
+  const chips = rows.map((row) => {
+    const id = rowVariantId(row);
+    const approvalRequired = options.approval !== false && Boolean(row.approvalRequired);
+    const { pending } = lookStatus(row, approvalRequired);
+    const badge = row.missing ? '缺图' : pending ? '待确认' : (row.approved && approvalRequired ? '✓' : '');
+    return `<button class="variant-chip${id === activeId ? ' active' : ''}" type="button" role="tab" aria-selected="${id === activeId}" data-variant-tab="${escapeHtml(id)}" data-plan-key="${escapeHtml(subject.key)}">
+      <span>${escapeHtml(variantDisplayLabel(row.variantLabel))}</span>
+      ${badge ? `<span class="variant-badge">${escapeHtml(badge)}</span>` : ''}
+    </button>`;
+  }).join('');
+  return `
+    <article class="asset-card variant-card" data-plan-key="${escapeHtml(subject.key)}" data-variant-card>
+      <div class="asset-card-head">
+        <span class="kind-badge character">角色</span>
+        <b class="asset-name">${escapeHtml(subject.name)}</b>
+        <span class="kind-badge">${rows.length} 个造型</span>
+        ${subject.hasAudio ? `<span class="kind-badge" title="说话时附带该角色的声音参考（${subject.audioCount ?? 1} 条）">🎙 已配音</span>` : ''}
+      </div>
+      <div class="variant-chips" role="tablist" aria-label="${escapeHtml(subject.name)}的造型">${chips}</div>
+      ${lookBody(active, subject, { ...options, showLookLabel: true })}
+    </article>
+  `;
+}
+
+/** One plan subject: one card per look, with chips when a character has several. */
+function subjectCard(subject, options = {}) {
+  const looks = (subject.kind ?? 'character') === 'character' && Array.isArray(subject.variants)
+    ? subject.variants
+    : null;
+  if (looks && looks.length > 1) return variantSubjectCard(subject, looks, options);
+  return lookCard(subject, looks?.[0] ?? subject, options);
 }
 
 function assetGroup(title, note, subjects, options) {
@@ -1733,8 +1993,10 @@ function assetPlanBlock(project, { readOnly = false, approval = true } = {}) {
   const otherGroups = groups.filter((group) => group.kind !== 'character');
   const characters = characterGroup?.items ?? [];
   const others = otherGroups.flatMap((group) => group.items);
-  const approved = characters.filter((subject) => (
-    approval && subject.approvalRequired ? subject.approved : subject.hasImage
+  const characterLooks = characters.flatMap((subject) => planVariantRows(subject));
+  const multiLook = characterLooks.length > characters.length;
+  const approved = characterLooks.filter((row) => (
+    approval && row.approvalRequired ? row.approved : row.hasImage
   )).length;
   const imaged = others.filter((subject) => subject.hasImage).length;
   const canGen = Boolean(state.config?.drama?.imageGen) && editable(project) && !readOnly;
@@ -1748,19 +2010,22 @@ function assetPlanBlock(project, { readOnly = false, approval = true } = {}) {
   const pending = state.imageTasks.filter((task) => (
     task.projectId === project.id && ['queued', 'running'].includes(task.status)
   )).length;
+  const activeName = activeTask?.variantLabel
+    ? `${activeTask.name}（${activeTask.variantLabel}）`
+    : (activeTask?.name ?? '');
   const taskStrip = activeTask
-    ? `<p class="plan-tasks"><span class="spinner" aria-hidden="true"></span>生图队列 ${pending} 张，正在处理「${escapeHtml(activeTask.name)}」。完成后会自动刷新。</p>`
+    ? `<p class="plan-tasks"><span class="spinner" aria-hidden="true"></span>生图队列 ${pending} 张，正在处理「${escapeHtml(activeName)}」。完成后会自动刷新。</p>`
     : '';
 
   return `
     ${taskStrip}
     ${assetGroup(
       approval
-        ? `A. 角色定妆照（${approved}/${characters.length} 已确认）`
-        : `A. 角色定妆照（${approved}/${characters.length} 有图）`,
+        ? `A. 角色定妆照（${approved}/${characterLooks.length}${multiLook ? ' 个造型' : ''} 已确认）`
+        : `A. 角色定妆照（${approved}/${characterLooks.length}${multiLook ? ' 个造型' : ''} 有图）`,
       approval
-        ? '先确认每个角色的长相：点「用这张」。每镜只会引用选中的那一张。'
-        : '自动生成会用每个角色最新的图；没图的角色会在开始后自动补图。',
+        ? `先确认每个角色的长相：点「用这张」。每镜只会引用选中的那一张。${multiLook ? '多造型角色每个造型单独确认。' : ''}`
+        : `自动生成会用每个角色最新的图；没图的角色会在开始后自动补图。${multiLook ? '每个造型单独出图。' : ''}`,
       characters,
       { readOnly, canGen, gateBlocked: false, approval }
     )}
@@ -1774,7 +2039,7 @@ function assetPlanBlock(project, { readOnly = false, approval = true } = {}) {
         { readOnly, canGen, gateBlocked: gateActive, approval }
       )
       : ''}
-    ${unapproved.length && !isViewing(project) ? `<p class="plan-warning">还有 ${unapproved.length} 个角色没有选定妆照：${unapproved.slice(0, 6).map((subject) => `「${subject.name}」`).join('、')}。点图片下的「用这张」。</p>` : ''}
+    ${unapproved.length && !isViewing(project) ? `<p class="plan-warning">还有 ${unapproved.length} 个角色造型没有选定妆照：${unapproved.slice(0, 6).map((row) => `「${lookDisplayName(row)}」`).join('、')}。点图片下的「用这张」。</p>` : ''}
   `;
 }
 
@@ -1885,9 +2150,10 @@ function shotReferenceChips(shot) {
     const pictures = ref.pictureStart === ref.pictureEnd
       ? `P${ref.pictureStart}`
       : `P${ref.pictureStart}-${ref.pictureEnd}`;
+    const look = ref.variantLabel ? `（${escapeHtml(ref.variantLabel)}）` : '';
     return `<span class="ref-chip${image ? '' : ' no-image'}">
       ${image ? `<img src="${escapeHtml(image.url)}" alt="">` : ''}
-      ${escapeHtml(ref.name)} · ${pictures}
+      ${escapeHtml(ref.name)}${look} · ${pictures}
     </span>`;
   }).join('') || '<span class="muted tiny">本镜还没有可用参考图</span>';
 }
@@ -1900,11 +2166,21 @@ function shotSubjectChecks(project, shot, ro) {
     // Without a library record the server cannot resolve this key, so keep it
     // disabled instead of saving a binding that silently disappears.
     const unbound = !subject.libraryId;
+    const looks = subject.kind === 'character' ? shotVariantOptions(subject, key) : [];
+    const selected = shotVariantValue(shot, key);
+    const lookSelect = looks.length
+      ? `<select class="variant-select" data-shot-variant="${escapeHtml(key)}" aria-label="${escapeHtml(subject.name)}的造型"${ro || !checked ? ' disabled' : ''}>
+          ${looks.map((look) => `<option value="${escapeHtml(look.id)}"${look.id === selected ? ' selected' : ''}>${escapeHtml(look.label)}</option>`).join('')}
+        </select>`
+      : '';
     return `
-      <label class="check${unbound ? ' muted' : ''}"${unbound ? ' title="先在角色与场景图里补图，才能绑定到这一镜"' : ''}>
-        <input type="checkbox" data-shot-subject="${escapeHtml(key)}" data-subject-id="${escapeHtml(subject.libraryId ?? '')}" ${checked ? 'checked' : ''}${ro}${unbound ? ' disabled' : ''}>
-        ${escapeHtml(subject.name)}${unbound ? '（待补图）' : ''}
-      </label>
+      <span class="shot-char">
+        <label class="check${unbound ? ' muted' : ''}"${unbound ? ' title="先在角色与场景图里补图，才能绑定到这一镜"' : ''}>
+          <input type="checkbox" data-shot-subject="${escapeHtml(key)}" data-subject-id="${escapeHtml(subject.libraryId ?? '')}" ${checked ? 'checked' : ''}${ro}${unbound ? ' disabled' : ''}>
+          ${escapeHtml(subject.name)}${unbound ? '（待补图）' : ''}
+        </label>
+        ${lookSelect}
+      </span>
     `;
   }).join('') || '<span class="muted tiny">还没有可绑定的角色或场景</span>';
 }
@@ -2169,6 +2445,7 @@ function collectShots() {
       duration: Number(shot.duration),
       characterIds: [...shot.characterIds],
       subjectKeys: [...(shot.subjectKeys ?? [])],
+      characterVariants: collectShotVariants(shot, state.current.assetPlan?.subjects ?? []),
       speakerId: shot.speakerId ?? null,
       framing: shot.framing ?? '',
       angle: shot.angle ?? '',
@@ -2636,36 +2913,94 @@ async function ensureLibraryAsset(subject) {
   return asset;
 }
 
-async function uploadPlanImage(key, files, view = '') {
+/**
+ * Make sure the library record owns the look a plan row describes, then return
+ * that library look id. New looks are created from the plan metadata; the plan
+ * is re-mapped afterwards so `libraryVariantId` links them.
+ */
+async function ensureLibraryLook(subject, variantId = DEFAULT_VARIANT_ID) {
+  const asset = await ensureLibraryAsset(subject);
+  const wanted = variantId || DEFAULT_VARIANT_ID;
+  if (wanted === DEFAULT_VARIANT_ID) return { asset, libraryVariantId: DEFAULT_VARIANT_ID };
+
+  const planLook = planVariantRows(subject).find((row) => rowVariantId(row) === wanted) ?? null;
+  if (!planLook) throw new Error('这个造型已经不在资产清单里');
+  const label = normalizeVariantLabel(planLook.variantLabel ?? '');
+  const data = await api('/api/characters');
+  const fresh = (data.characters ?? []).find((item) => item.id === asset.id) ?? asset;
+  let look = (fresh.variants ?? []).find((item) => normalizeVariantLabel(item.label) === label);
+  if (!look) {
+    const updated = (await api(`/api/characters/${asset.id}`, {
+      method: 'PATCH',
+      body: {
+        variants: [
+          ...(fresh.variants ?? []),
+          {
+            label,
+            description: planLook.description ?? '',
+            imagePrompt: planLook.imagePrompt ?? '',
+            sheetLayout: planLook.sheetLayout === '2x3' ? '2x3' : '',
+            sheetViews: planLook.sheetViews ?? []
+          }
+        ]
+      }
+    })).character;
+    look = (updated.variants ?? []).find((item) => normalizeVariantLabel(item.label) === label);
+  }
+  if (!look) throw new Error('造型创建失败，请稍后重试');
+
+  // Re-bind the plan so libraryVariantId points at this look.
+  const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
+    method: 'PATCH',
+    body: { subjectKey: subject.key, libraryId: asset.id }
+  });
+  state.current = project;
+  state.detailSig = detailSig(project);
+  await reloadCharacters();
+  return { asset, libraryVariantId: look.id };
+}
+
+/** Name shown in toasts for the look a plan row addresses. */
+function planLookName(subject, variantId = DEFAULT_VARIANT_ID) {
+  const row = planVariantRows(subject)
+    .find((item) => rowVariantId(item) === (variantId || DEFAULT_VARIANT_ID));
+  return lookDisplayName({ name: subject?.name ?? '', variantLabel: row?.variantLabel });
+}
+
+async function uploadPlanImage(key, files, view = '', variantId = DEFAULT_VARIANT_ID) {
   if (!files.length) return;
   const subject = findPlanSubject(key);
   if (!subject) return;
   if (state.dirty && !(await saveProject({ silent: true }))) return;
   try {
-    const asset = await ensureLibraryAsset(subject);
+    const look = await ensureLibraryLook(subject, variantId);
     const body = new FormData();
     for (const file of files) body.append('files', file);
     if (view) body.append('view', view);
-    const res = await api(`/api/characters/${asset.id}/images`, { method: 'POST', body });
+    if ((subject.kind ?? 'character') === 'character') {
+      body.append('variantId', look.libraryVariantId);
+    }
+    const res = await api(`/api/characters/${look.asset.id}/images`, { method: 'POST', body });
     await reloadCharacters();
-    const adopted = await adoptNewImage(subject, res);
+    const adopted = await adoptNewImage(subject, res, variantId);
     await reloadDetail();
+    const who = planLookName(subject, variantId);
     flash(adopted
-      ? `已上传并自动选用这张作为「${subject.name}」的定妆照；点其他图的「用这张」可以更换`
-      : `已添加 ${files.length} 张图到「${subject.name}」`);
+      ? `已上传并自动选用这张作为「${who}」的定妆照；点其他图的「用这张」可以更换`
+      : `已添加 ${files.length} 张图到「${who}」`);
   } catch (err) {
     showDetailError(err.message);
   }
 }
 
-/** Save an edited image prompt for one subject; empty restores the generated one. */
-async function savePlanPrompt(key, promptOverride) {
+/** Save an edited image prompt for one look; empty restores the generated one. */
+async function savePlanPrompt(key, promptOverride, variantId = DEFAULT_VARIANT_ID) {
   if (!state.current) return;
   if (state.dirty && !(await saveProject({ silent: true }))) return;
   try {
     const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
       method: 'PATCH',
-      body: { subjectKey: key, promptOverride }
+      body: { subjectKey: key, promptOverride, variantId: variantId || DEFAULT_VARIANT_ID }
     });
     applyProject(project);
     flash(promptOverride
@@ -2676,18 +3011,18 @@ async function savePlanPrompt(key, promptOverride) {
   }
 }
 
-/** Accept one still as the only image this subject contributes to shots. */
-async function approvePlanImage(key, imageId) {
+/** Accept one still as the only image this look contributes to shots. */
+async function approvePlanImage(key, imageId, variantId = DEFAULT_VARIANT_ID) {
   if (!state.current || !imageId) return;
   if (state.dirty && !(await saveProject({ silent: true }))) return;
   try {
     const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
       method: 'PATCH',
-      body: { subjectKey: key, approvedImageId: imageId }
+      body: { subjectKey: key, approvedImageId: imageId, variantId: variantId || DEFAULT_VARIANT_ID }
     });
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === key);
     applyProject(project);
-    flash(`已选用这张作为「${subject?.name ?? ''}」的定妆照；其他镜头会引用这一张`);
+    flash(`已选用这张作为「${planLookName(subject, variantId)}」的定妆照；其他镜头会引用这一张`);
   } catch (err) {
     showDetailError(err.message);
   }
@@ -2698,7 +3033,7 @@ async function approvePlanImage(key, imageId) {
  * judged; take it automatically. Failures leave the image pending instead of
  * failing the upload.
  */
-async function adoptNewImage(subject, res) {
+async function adoptNewImage(subject, res, variantId = DEFAULT_VARIANT_ID) {
   if (subject?.kind !== 'character' || !subject.approvalRequired) return '';
   const addedIds = Array.isArray(res?.addedIds) ? res.addedIds : [];
   const imageId = addedIds.at(-1);
@@ -2706,7 +3041,7 @@ async function adoptNewImage(subject, res) {
   try {
     const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
       method: 'PATCH',
-      body: { subjectKey: subject.key, approvedImageId: imageId }
+      body: { subjectKey: subject.key, approvedImageId: imageId, variantId: variantId || DEFAULT_VARIANT_ID }
     });
     state.current = project;
     state.detailSig = detailSig(project);
@@ -2717,18 +3052,19 @@ async function adoptNewImage(subject, res) {
   }
 }
 
-function openAssetPicker(key) {
+function openAssetPicker(key, variantId = DEFAULT_VARIANT_ID) {
   if (!state.config?.r2) return showDetailError('没有配置素材库');
   const subject = findPlanSubject(key);
   if (!subject) return;
   state.pickOpen = true;
   state.pickKey = key;
+  state.pickVariantId = variantId || DEFAULT_VARIANT_ID;
   state.pickSelected = null;
   state.pickAssets = [];
   state.pickLoading = true;
   state.pickError = '';
   const views = subject.requiredViews ?? [];
-  $('drama-pick-title').textContent = `为「${subject.name}」选择图片`;
+  $('drama-pick-title').textContent = `为「${planLookName(subject, state.pickVariantId)}」选择图片`;
   $('drama-pick-view-row').classList.toggle('hidden', !views.length);
   $('drama-pick-view').innerHTML = [
     '<option value="">不标注视角</option>',
@@ -2792,19 +3128,20 @@ async function confirmAssetPick() {
   const subject = findPlanSubject(state.pickKey);
   if (!subject) return closeAssetPicker();
   if (state.dirty && !(await saveProject({ silent: true }))) return;
+  const variantId = state.pickVariantId || DEFAULT_VARIANT_ID;
   try {
-    const asset = await ensureLibraryAsset(subject);
-    const res = await api(`/api/characters/${asset.id}/images`, {
-      method: 'POST',
-      body: { assetId: state.pickSelected, view: $('drama-pick-view').value }
-    });
+    const look = await ensureLibraryLook(subject, variantId);
+    const body = { assetId: state.pickSelected, view: $('drama-pick-view').value };
+    if ((subject.kind ?? 'character') === 'character') body.variantId = look.libraryVariantId;
+    const res = await api(`/api/characters/${look.asset.id}/images`, { method: 'POST', body });
     closeAssetPicker();
     await reloadCharacters();
-    const adopted = await adoptNewImage(subject, res);
+    const adopted = await adoptNewImage(subject, res, variantId);
     await reloadDetail();
+    const who = planLookName(subject, variantId);
     flash(adopted
-      ? `已选用这张作为「${subject.name}」的定妆照`
-      : `已把所选图片加入「${subject.name}」`);
+      ? `已选用这张作为「${who}」的定妆照`
+      : `已把所选图片加入「${who}」`);
   } catch (err) {
     state.pickError = err.message;
     renderAssetPicker();
@@ -2823,6 +3160,14 @@ function bind() {
     $('char-file-hint').textContent = count
       ? `已选 ${count} 张${count > max ? '（超过上限）' : ''}`
       : imageHint();
+  });
+  $('character-form').addEventListener('click', (event) => {
+    if (event.target.closest('[data-variant-add]')) {
+      $('char-variant-rows')?.insertAdjacentHTML('beforeend', variantRowHtml());
+      return;
+    }
+    const remove = event.target.closest('[data-variant-remove]');
+    if (remove) remove.closest('[data-variant-row]')?.remove();
   });
   $('char-audio-files').addEventListener('change', () => {
     const names = [...$('char-audio-files').files].map((file) => file.name);
@@ -2853,8 +3198,15 @@ function bind() {
     (imageInput ?? audioInput).value = '';
     if (!files.length) return;
     try {
-      if (imageInput) await uploadCharacterImages(imageInput.dataset.charAdd, files);
-      else await uploadCharacterAudio(audioInput.dataset.charAudioAdd, files);
+      if (imageInput) {
+        await uploadCharacterImages(
+          imageInput.dataset.charAdd,
+          files,
+          imageInput.dataset.variantId ?? ''
+        );
+      } else {
+        await uploadCharacterAudio(audioInput.dataset.charAudioAdd, files);
+      }
       if (state.currentId) await reloadDetailSaved();
     } catch (err) {
       showError(err.message);
@@ -2972,17 +3324,17 @@ function bind() {
     if (action === 'gen-asset') return startAssetImages([button.dataset.key]);
     if (action === 'gen-assets-missing') return startAssetImages(null);
     if (action === 'gen-assets-characters') {
-      // Only characters without a still: characters that merely await 采用 must
-      // be accepted in the thumbnails, not silently regenerated.
+      // Only looks without a still: characters that merely await 采用 must be
+      // accepted in the thumbnails, not silently regenerated.
       const keys = (state.current?.assetPlan?.missing ?? [])
-        .filter((subject) => subject.kind === 'character')
-        .map((subject) => subject.key);
+        .filter((row) => row.kind === 'character')
+        .map((row) => row.variantKey ?? row.key);
       return startAssetImages(keys);
     }
     if (action === 'gen-assets-others') {
       const keys = (state.current?.assetPlan?.missing ?? [])
-        .filter((subject) => subject.kind !== 'character')
-        .map((subject) => subject.key);
+        .filter((row) => row.kind !== 'character')
+        .map((row) => row.variantKey ?? row.key);
       return startAssetImages(keys);
     }
     if (action === 'stage') {
@@ -3151,6 +3503,13 @@ function bind() {
 
   $('detail-assets').addEventListener('click', (event) => {
     if (!state.current) return;
+    const tab = event.target.closest('[data-variant-tab]');
+    if (tab) {
+      state.assetTab[tab.dataset.planKey] = tab.dataset.variantTab;
+      state.panelSig = '';
+      renderStage(state.current, { force: true });
+      return;
+    }
     const preview = event.target.closest('[data-preview-src]');
     if (preview) {
       window.dispatchEvent(new CustomEvent('h3:preview', {
@@ -3163,24 +3522,43 @@ function bind() {
       return;
     }
     const approve = event.target.closest('[data-approve-image]');
-    if (approve) return approvePlanImage(approve.dataset.approveImage, approve.dataset.imageId);
+    if (approve) {
+      return approvePlanImage(
+        approve.dataset.approveImage,
+        approve.dataset.imageId,
+        approve.dataset.variantId || DEFAULT_VARIANT_ID
+      );
+    }
     const pick = event.target.closest('[data-asset-pick]');
-    if (pick) return openAssetPicker(pick.dataset.assetPick);
+    if (pick) {
+      return openAssetPicker(pick.dataset.assetPick, pick.dataset.variantId || DEFAULT_VARIANT_ID);
+    }
     const savePrompt = event.target.closest('[data-save-image-prompt]');
     if (savePrompt) {
       const box = savePrompt.closest('.plan-prompt')?.querySelector('textarea');
-      return savePlanPrompt(savePrompt.dataset.saveImagePrompt, box?.value ?? '');
+      return savePlanPrompt(
+        savePrompt.dataset.saveImagePrompt,
+        box?.value ?? '',
+        savePrompt.dataset.variantId || DEFAULT_VARIANT_ID
+      );
     }
     const resetPrompt = event.target.closest('[data-reset-image-prompt]');
     if (resetPrompt) {
-      return savePlanPrompt(resetPrompt.dataset.resetImagePrompt, '');
+      return savePlanPrompt(
+        resetPrompt.dataset.resetImagePrompt,
+        '',
+        resetPrompt.dataset.variantId || DEFAULT_VARIANT_ID
+      );
     }
     const copy = event.target.closest('[data-copy-image-prompt]');
     if (copy) {
       const subject = findPlanSubject(copy.dataset.copyImagePrompt);
+      const variantId = copy.dataset.variantId || DEFAULT_VARIANT_ID;
       const box = copy.closest('.plan-prompt')?.querySelector('textarea');
-      const text = box?.value ?? subject?.imagePromptFinal ?? subject?.imagePrompt ?? '';
-      return copyText(text, `已复制「${subject?.name ?? ''}」的最终生图提示词`);
+      const row = planVariantRows(subject)
+        .find((item) => rowVariantId(item) === variantId);
+      const text = box?.value ?? row?.imagePromptFinal ?? row?.imagePrompt ?? '';
+      return copyText(text, `已复制「${planLookName(subject, variantId)}」的最终生图提示词`);
     }
   });
 
@@ -3190,9 +3568,15 @@ function bind() {
     const files = [...input.files];
     input.value = '';
     if (!files.length) return;
-    const row = input.closest('.plan-row');
-    const view = row?.querySelector('[data-asset-view]')?.value ?? '';
-    uploadPlanImage(input.dataset.assetUpload, files, view);
+    // Scenes put the view picker inside the same card; characters have none.
+    const card = input.closest('.asset-card');
+    const view = card?.querySelector('[data-asset-view]')?.value ?? '';
+    uploadPlanImage(
+      input.dataset.assetUpload,
+      files,
+      view,
+      input.dataset.variantId || DEFAULT_VARIANT_ID
+    );
   });
 
   $('drama-pick-close').addEventListener('click', closeAssetPicker);
@@ -3249,6 +3633,23 @@ function onShotInput(event) {
     return;
   }
 
+  // Look selector: only non-default choices are stored, so default-only shots
+  // keep saving exactly the fields they always did.
+  if (event.target.dataset.shotVariant !== undefined) {
+    const key = event.target.dataset.shotVariant;
+    const variantId = event.target.value || DEFAULT_VARIANT_ID;
+    const subject = (state.current.assetPlan?.subjects ?? []).find((item) => item.key === key);
+    const known = planVariantRows(subject).some((row) => rowVariantId(row) === variantId);
+    const map = { ...(shot.characterVariants ?? {}) };
+    if (!known || variantId === DEFAULT_VARIANT_ID) delete map[key];
+    else map[key] = variantId;
+    shot.characterVariants = map;
+    state.dirty = true;
+    renderActionBar(state.current);
+    syncDetailChrome(state.current);
+    return;
+  }
+
   if (event.target.dataset.field) {
     const field = event.target.dataset.field;
     if (field === 'duration' || field === 'seed') {
@@ -3265,6 +3666,11 @@ function onShotInput(event) {
     if (event.target.checked) keys.add(key);
     else keys.delete(key);
     shot.subjectKeys = [...keys];
+    if (!event.target.checked && shot.characterVariants?.[key]) {
+      const map = { ...shot.characterVariants };
+      delete map[key];
+      shot.characterVariants = map;
+    }
 
     if (id) {
       const ids = new Set(shot.characterIds ?? []);
@@ -3329,6 +3735,7 @@ function addShot() {
     speakerId: null,
     characterIds: [...(inherit?.characterIds ?? [])],
     subjectKeys: [...(inherit?.subjectKeys ?? [])],
+    characterVariants: { ...(inherit?.characterVariants ?? {}) },
     promptFinal: '',
     promptSource: null,
     promptUpdatedAt: null,

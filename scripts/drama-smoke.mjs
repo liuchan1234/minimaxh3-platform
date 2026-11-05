@@ -106,6 +106,162 @@ check('伪造图片被拒绝', rejected.status === 400, `status=${rejected.statu
 const preview = await call(uploaded.data.character?.images?.[0]?.url ?? '/api/characters/nope/images/nope');
 check('定妆图可读取', preview.status === 200, `status=${preview.status}`);
 
+// ---------------------------------------------------------------- character looks
+//
+// One identity can own several costumes. Each look has its own image count,
+// approval and prompt; shots select the look they need. The mock LLM answers a
+// transmigration story with a second "古装官服" look on the lead.
+
+const jsonHeaders = { 'Content-Type': 'application/json' };
+const lookName = `造型角色${Date.now()}`;
+const lookLabel = '古装官服';
+const lookStory = `${lookName}原本是现代公司的职员，一场意外后穿越到仙界人事局三处。
+${lookName}：这份仙籍，我今晚必须核完。
+同事：你先把官服换上再说。`;
+const looksCreated = await json('/api/characters', {
+  method: 'POST',
+  headers: jsonHeaders,
+  body: JSON.stringify({
+    name: lookName,
+    description: '现代职场女性，白衬衫黑西裤，齐肩短发',
+    imagePrompt: '同一张脸，2×3六视图定妆板，白衬衫黑西裤，纯白背景',
+    variants: [{
+      label: lookLabel,
+      description: '仙界三处青灰色官服，束发，淡妆',
+      imagePrompt: '同一张脸，2×3六视图定妆板，青灰色官服，束发，纯白背景'
+    }]
+  })
+});
+const lookCharacter = looksCreated.data.character;
+check('创建带造型的角色',
+  looksCreated.status === 201 && lookCharacter?.variants?.length === 2
+  && lookCharacter.variants[0]?.id === 'default'
+  && lookCharacter.variants[1]?.label === lookLabel,
+  `status=${looksCreated.status} looks=${(lookCharacter?.variants ?? []).map((item) => item.label || '默认').join('/')}`);
+if (!lookCharacter) {
+  console.error('带造型的角色没有创建成功，后续造型测试跳过');
+  process.exit(1);
+}
+const lookVariant = lookCharacter.variants.find((item) => item.label === lookLabel);
+
+const duplicatedLook = await json(`/api/characters/${lookCharacter.id}`, {
+  method: 'PATCH',
+  headers: jsonHeaders,
+  body: JSON.stringify({
+    variants: [
+      { id: 'default', label: '' },
+      { id: lookVariant.id, label: lookLabel },
+      { label: lookLabel }
+    ]
+  })
+});
+check('重复造型标签被拒绝', duplicatedLook.status === 409,
+  `status=${duplicatedLook.status} error=${duplicatedLook.data.error ?? ''}`);
+
+const lookImages = new FormData();
+lookImages.append('variantId', lookVariant.id);
+lookImages.append('files', new Blob([PNG_1X1], { type: 'image/png' }), 'look.png');
+const lookUploaded = await json(`/api/characters/${lookCharacter.id}/images`, {
+  method: 'POST',
+  body: lookImages
+});
+const lookImagesAfter = lookUploaded.data.character?.images ?? [];
+check('按造型上传图片且互不串组',
+  lookUploaded.status === 201
+  && lookImagesAfter.filter((image) => image.variantId === lookVariant.id).length === 1
+  && lookImagesAfter.filter((image) => (image.variantId ?? 'default') === 'default').length === 0,
+  `status=${lookUploaded.status} images=${lookImagesAfter.map((image) => image.variantId ?? 'default').join(',')}`);
+
+const lookProjectRes = await json('/api/drama/projects', {
+  method: 'POST',
+  headers: jsonHeaders,
+  body: JSON.stringify({
+    story: lookStory,
+    characterIds: [lookCharacter.id],
+    mode: 'manual',
+    pacing: '标准',
+    params: { aspect_ratio: '9:16 (Portrait)', megapixels: 0.3, steps: 8 }
+  })
+});
+const lookProject = lookProjectRes.data;
+const identityKey = `character:${lookName.toLowerCase()}`;
+const lookSubject = (lookProject.assetPlan?.subjects ?? []).find((subject) => subject.key === identityKey);
+check('两世分镜给角色拆出两套造型',
+  lookProjectRes.status === 201
+  && lookSubject?.variants?.length === 2
+  && lookSubject.variants.some((look) => look.variantLabel === lookLabel),
+  `status=${lookProjectRes.status} looks=${(lookSubject?.variants ?? []).map((look) => look.variantLabel || '默认').join('/')}`);
+const firstShotLook = lookProject.shots?.[0]?.characterVariants?.[identityKey];
+const secondShotLook = lookProject.shots?.[1]?.characterVariants?.[identityKey];
+check('镜头各自声明造型（古装 / 默认）',
+  lookProject.shots?.length >= 2
+  && firstShotLook === lookLabel
+  && secondShotLook === undefined,
+  `shot1=${firstShotLook ?? '默认'} shot2=${secondShotLook ?? '默认'}`);
+
+const planLook = lookSubject?.variants?.find((look) => look.variantLabel === lookLabel);
+const lookImage = planLook?.images?.[0];
+if (lookImage) {
+  const adopted = await json(`/api/drama/projects/${lookProject.id}/asset-plan`, {
+    method: 'PATCH',
+    headers: jsonHeaders,
+    body: JSON.stringify({
+      subjectKey: identityKey,
+      approvedImageId: lookImage.id,
+      variantId: lookLabel
+    })
+  });
+  const adoptedLook = (adopted.data.assetPlan?.subjects ?? [])
+    .find((subject) => subject.key === identityKey)
+    ?.variants?.find((look) => look.variantLabel === lookLabel);
+  const defaultLook = (adopted.data.assetPlan?.subjects ?? [])
+    .find((subject) => subject.key === identityKey)
+    ?.variants?.find((look) => look.variantId === 'default');
+  check('采用图只落在指定造型',
+    adopted.status === 200 && adoptedLook?.approved === true && defaultLook?.approved !== true,
+    `status=${adopted.status} look=${adoptedLook?.approved} default=${defaultLook?.approved}`);
+} else {
+  console.log('SKIP  造型图没有进入项目计划，跳过造型采用检查');
+}
+
+const overrideText = '青灰官服，束发玉冠，腰佩三处玉牌，同一张脸';
+const overrideRes = await json(`/api/drama/projects/${lookProject.id}/asset-plan`, {
+  method: 'PATCH',
+  headers: jsonHeaders,
+  body: JSON.stringify({ subjectKey: identityKey, promptOverride: overrideText, variantId: lookLabel })
+});
+const promptLook = (overrideRes.data.assetPlan?.subjects ?? [])
+  .find((subject) => subject.key === identityKey)
+  ?.variants?.find((look) => look.variantLabel === lookLabel);
+const promptDefault = (overrideRes.data.assetPlan?.subjects ?? [])
+  .find((subject) => subject.key === identityKey)
+  ?.variants?.find((look) => look.variantId === 'default');
+check('自定义生图提示词只写进指定造型',
+  overrideRes.status === 200
+  && promptLook?.imagePromptCustom === true
+  && promptLook?.imagePromptFinal?.includes(overrideText)
+  && promptDefault?.imagePromptCustom !== true,
+  `status=${overrideRes.status} look=${promptLook?.imagePromptCustom} default=${promptDefault?.imagePromptCustom}`);
+
+const reanalyzed = await json(`/api/drama/projects/${lookProject.id}/reanalyze`, {
+  method: 'POST',
+  headers: jsonHeaders,
+  body: '{}'
+});
+const reSubject = (reanalyzed.data.assetPlan?.subjects ?? []).find((subject) => subject.key === identityKey);
+const reLook = reSubject?.variants?.find((look) => look.variantLabel === lookLabel);
+const reDefault = reSubject?.variants?.find((look) => look.variantId === 'default');
+check('重新分析保留造型级提示词与镜头选择',
+  reanalyzed.status === 200
+  && reLook?.imagePromptCustom === true
+  && reLook?.imagePromptFinal?.includes(overrideText)
+  && reDefault?.imagePromptCustom !== true
+  && reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] === lookLabel,
+  `status=${reanalyzed.status} prompt=${reLook?.imagePromptCustom} shot=${reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] ?? '默认'}`);
+
+const lookProjectRemoved = await json(`/api/drama/projects/${lookProject.id}`, { method: 'DELETE' });
+check('删除造型测试项目', lookProjectRemoved.status === 200, `status=${lookProjectRemoved.status}`);
+
 // ---------------------------------------------------------------- project
 
 const story = `雨夜，急诊科医生苏晚在走廊尽头拦住病人家属。对方转身要走，她伸手挡住电梯门。
@@ -651,6 +807,8 @@ const removed = await json(`/api/drama/projects/${project.id}`, { method: 'DELET
 check('删除项目', removed.status === 200, `status=${removed.status}`);
 const removedCharacter = await json(`/api/characters/${character.id}`, { method: 'DELETE' });
 check('删除角色', removedCharacter.status === 200, `status=${removedCharacter.status}`);
+const removedLookCharacter = await json(`/api/characters/${lookCharacter.id}`, { method: 'DELETE' });
+check('删除带造型的角色', removedLookCharacter.status === 200, `status=${removedLookCharacter.status}`);
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');
 process.exit(failures ? 1 : 0);
