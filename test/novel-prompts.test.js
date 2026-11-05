@@ -235,6 +235,125 @@ test('项目级提示词覆盖会替换默认模板', () => {
   assert.equal(messages[0].content, '只写8卷的短大纲');
 });
 
+function multiVolumeProject() {
+  const data = project();
+  data.settings.planSegmentSize = 20;
+  data.artifacts.outline.raw = '# 大纲';
+  data.artifacts.characters.raw = '# 人物';
+  data.volumes = [
+    {
+      number: 1,
+      startChapter: 1,
+      endChapter: 50,
+      outline: { raw: '# 第一卷', updatedAt: 1 },
+      segments: [
+        { from: 1, to: 20, raw: '# 段1', updatedAt: 1 },
+        { from: 21, to: 40, raw: '# 段21', updatedAt: 1 }
+      ],
+      createdAt: 0
+    },
+    {
+      number: 2,
+      startChapter: 51,
+      endChapter: 100,
+      outline: { raw: '# 第二卷', updatedAt: 1 },
+      segments: [{ from: 51, to: 70, raw: '# 段51', updatedAt: 1 }],
+      createdAt: 0
+    }
+  ];
+  data.currentVolume = 2;
+  data.currentSegmentFrom = 51;
+  return data;
+}
+
+test('默认提示词包含卷范围与分段说明', () => {
+  assert.match(
+    DEFAULT_PROMPTS.volume,
+    /本卷为全书第 \{\{volumeStartChapter\}\}[–-]\{\{volumeEndChapter\}\} 章/
+  );
+  assert.match(DEFAULT_PROMPTS.chapterPlan, /本段属于第 \{\{volume\}\} 卷/);
+  assert.match(
+    DEFAULT_PROMPTS.chapterPlan,
+    /全书第 \{\{volumeStartChapter\}\}[–-]\{\{volumeEndChapter\}\} 章/
+  );
+});
+
+test('novelVariables 产出目标卷范围和显式分段', () => {
+  const data = multiVolumeProject();
+  const vars = novelVariables(data, { volume: 2, from: 71, to: 90 });
+  assert.equal(vars.volume, 2);
+  assert.equal(vars.volumeStartChapter, 51);
+  assert.equal(vars.volumeEndChapter, 100);
+  assert.equal(vars.volumeChapters, 50);
+  assert.equal(vars.fromChapter, 71);
+  assert.equal(vars.toChapter, 90);
+
+  const selected = novelVariables(data, { volume: 2 });
+  assert.equal(selected.fromChapter, 51);
+  assert.equal(selected.toChapter, 70);
+});
+
+test('第 2 卷章纲只重放本卷卷纲和前一段', () => {
+  const data = multiVolumeProject();
+  const messages = buildNovelMessages(data, 'chapterPlan', { volume: 2, from: 71 });
+  const assistant = messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content);
+  assert.deepEqual(assistant, ['# 大纲', '# 人物', '# 第二卷', '# 段51']);
+  assert.ok(!assistant.includes('# 第一卷'));
+  assert.ok(!assistant.includes('# 段21'));
+
+  const previousPlan = messages.find((message) => (
+    message.node === 'chapterPlan' && message.from === 51 && message.role === 'assistant'
+  ));
+  assert.equal(previousPlan.content, '# 段51');
+  assert.equal(previousPlan.to, 70);
+
+  const target = messages.at(-1);
+  assert.match(target.content, /输出第 71 到第 90 章/);
+  assert.match(target.content, /本段属于第 2 卷（全书第 51–100 章）/);
+  assert.equal(target.volume, 2);
+  assert.equal(target.from, 71);
+  assert.equal(target.to, 90);
+});
+
+test('第 2 卷正文只重放本卷卷纲和本章段纲', () => {
+  const data = multiVolumeProject();
+  const messages = buildNovelMessages(data, 'chapter', { chapter: 55 });
+  const assistant = messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content);
+  assert.deepEqual(assistant, ['# 大纲', '# 人物', '# 第二卷', '# 段51']);
+  assert.ok(!assistant.includes('# 第一卷'));
+  assert.ok(!assistant.includes('# 段1'));
+
+  const volumeMessage = messages.find((message) => message.node === 'volume');
+  assert.equal(volumeMessage.volume, 2);
+  const planMessage = messages.find((message) => message.node === 'chapterPlan');
+  assert.equal(planMessage.from, 51);
+  assert.equal(planMessage.to, 70);
+  assert.match(messages.at(-1).content, /输出第 55 章/);
+});
+
+test('第 2 卷卷纲重放第 1 卷卷纲和最后一段', () => {
+  const data = multiVolumeProject();
+  const messages = buildNovelMessages(data, 'volume', { volume: 2 });
+  const assistant = messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content);
+  assert.deepEqual(assistant, ['# 大纲', '# 人物', '# 第一卷', '# 段21']);
+
+  const lastPlan = messages.find((message) => (
+    message.node === 'chapterPlan' && message.from === 21
+  ));
+  assert.equal(lastPlan.volume, 1);
+  assert.equal(lastPlan.to, 40);
+
+  const target = messages.at(-1);
+  assert.match(target.content, /请重新生成第 2 卷的大纲/);
+  assert.match(target.content, /本卷为全书第 51–100 章（共 50 章）/);
+});
+
 test('parseChapterPlan 解析表格并跳过表头', () => {
   const rows = parseChapterPlan([
     '| 章 | 爆款标题 | 核心事件 | 结尾钩子 |',

@@ -73,6 +73,43 @@ async function seedChapters(manager, count) {
   }
 }
 
+function planRows(from, to, label = '标题') {
+  return [
+    '| 章 | 爆款标题 | 核心事件 | 结尾钩子 |',
+    '| --- | --- | --- | --- |',
+    ...Array.from({ length: to - from + 1 }, (_, position) => {
+      const index = from + position;
+      return `| ${index} | ${label}${index} | 事件${index} | 钩子${index} |`;
+    })
+  ].join('\n');
+}
+
+/**
+ * One project with two planned volumes. Volume 1 has a 1..N plan, volume 2
+ * has an outline and a plan for the next N chapters. The current volume is 2.
+ */
+async function twoVolumeProject(manager, llm, chaptersPerVolume = 20) {
+  const project = await manager.create({
+    brief: '测试',
+    volumes: 2,
+    chaptersPerVolume
+  });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', planRows(1, chaptersPerVolume)];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+
+  await manager.createVolume(id);
+  llm.replies = ['# 卷纲2'];
+  await manager.generate(id, { node: 'volume', volume: 2 });
+  const start = chaptersPerVolume + 1;
+  llm.replies = [planRows(start, start + chaptersPerVolume - 1)];
+  await manager.generate(id, { node: 'chapterPlan', volume: 2 });
+  return { id, project: manager.require(id) };
+}
+
 test('新建项目初始化章节和阶段', async () => {
   const { manager, cleanup } = await setup();
   const project = await manager.create({
@@ -379,5 +416,426 @@ test('持久化后重新载入项目', async () => {
   const loaded = second.require(project.id);
   assert.equal(loaded.chapters[0].content, '持久化正文');
   assert.equal(loaded.settings.chaptersPerVolume, 3);
+  await cleanup();
+});
+
+test('按卷懒建：默认只创建第一卷，下一卷手动创建', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 2, chaptersPerVolume: 50 });
+  assert.equal(project.volumes.length, 1);
+  assert.equal(project.volumes[0].startChapter, 1);
+  assert.equal(project.volumes[0].endChapter, 50);
+  assert.equal(project.chapters.length, 50);
+  assert.equal(project.settings.planSegmentSize, 20);
+
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', planRows(1, 20)];
+  await manager.generate(project.id, { node: 'outline' });
+  await manager.generate(project.id, { node: 'characters' });
+  await manager.generate(project.id, { node: 'volume' });
+  await manager.generate(project.id, { node: 'chapterPlan' });
+
+  const second = await manager.createVolume(project.id);
+  assert.equal(second.volumes.length, 2);
+  assert.equal(second.volumes[1].startChapter, 51);
+  assert.equal(second.volumes[1].endChapter, 100);
+  assert.equal(second.currentVolume, 2);
+  assert.equal(second.currentSegmentFrom, 51);
+  assert.equal(second.stage, 'volume');
+  assert.equal(second.chapters.length, 100);
+  assert.equal(second.chapters[99].index, 100);
+
+  await assert.rejects(
+    manager.createVolume(project.id),
+    (err) => err.status === 409 && /卷数上限/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('卷切换会校验卷号并重算阶段', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 2, chaptersPerVolume: 5 });
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', PLAN_TABLE];
+  await manager.generate(project.id, { node: 'outline' });
+  await manager.generate(project.id, { node: 'characters' });
+  await manager.generate(project.id, { node: 'volume' });
+  await manager.generate(project.id, { node: 'chapterPlan' });
+
+  const second = await manager.createVolume(project.id);
+  assert.equal(second.currentVolume, 2);
+  assert.equal(second.stage, 'volume');
+
+  const first = await manager.update(project.id, { currentVolume: 1 });
+  assert.equal(first.currentVolume, 1);
+  assert.equal(first.stage, 'writing');
+  assert.equal(first.volumes[0].endChapter, 5);
+  assert.equal(first.volumes[1].startChapter, 6);
+
+  await assert.rejects(
+    manager.update(project.id, { currentVolume: 9 }),
+    (err) => err.status === 400
+  );
+  const back = await manager.update(project.id, { currentVolume: 2 });
+  assert.equal(back.currentVolume, 2);
+  assert.equal(back.stage, 'volume');
+  await cleanup();
+});
+
+test('50 章卷按 20 章一段生成章纲', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 1, chaptersPerVolume: 50 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲'];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+
+  llm.replies = [planRows(1, 20)];
+  let result = await manager.generate(id, { node: 'chapterPlan' });
+  assert.equal(result.project.artifacts.chapterPlan.from, 1);
+  assert.equal(result.project.artifacts.chapterPlan.to, 20);
+  assert.equal(result.project.chapters[0].title, '标题1');
+  assert.equal(result.project.chapters[19].title, '标题20');
+  assert.equal(result.project.chapters[20].title, '');
+
+  llm.replies = [planRows(21, 40)];
+  result = await manager.generate(id, { node: 'chapterPlan', from: 21 });
+  assert.equal(result.project.chapters[20].title, '标题21');
+  assert.equal(result.project.chapters[20].plan, '事件21；钩子21');
+  assert.equal(result.project.chapters[39].title, '标题40');
+  assert.equal(result.project.volumes[0].segments.length, 2);
+
+  llm.replies = [planRows(41, 50)];
+  result = await manager.generate(id, { node: 'chapterPlan', from: 41 });
+  assert.equal(result.project.chapters[40].title, '标题41');
+  assert.equal(result.project.chapters[49].title, '标题50');
+  assert.equal(result.project.chapters.length, 50);
+  assert.equal(result.project.volumes[0].segments.length, 3);
+  assert.equal(result.project.volumes[0].segments[2].from, 41);
+  assert.equal(result.project.volumes[0].segments[2].to, 50);
+  assert.equal(result.project.currentSegmentFrom, 41);
+
+  await assert.rejects(
+    manager.generate(id, { node: 'chapterPlan' }),
+    (err) => err.status === 409 && /全部分段/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('模型按本段 1..N 编号时映射到全局章号', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 1, chaptersPerVolume: 40 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲', PLAN_TABLE];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+
+  llm.replies = [planRows(1, 20, '局部')];
+  const result = await manager.generate(id, { node: 'chapterPlan', from: 21 });
+  assert.equal(result.project.chapters[20].title, '局部1');
+  assert.equal(result.project.chapters[20].plan, '事件1；钩子1');
+  assert.equal(result.project.chapters[39].title, '局部20');
+  assert.equal(result.project.chapters[0].title, '她重生了');
+  await cleanup();
+});
+
+test('重新生成分段不会覆盖手写细纲和别的段', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 1, chaptersPerVolume: 40 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲', planRows(1, 20)];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+  llm.replies = [planRows(21, 40)];
+  await manager.generate(id, { node: 'chapterPlan', from: 21 });
+
+  await manager.saveChapter(id, 25, { plan: '手写25' });
+  const firstRaw = manager.require(id).volumes[0].segments[0].raw;
+
+  llm.replies = [planRows(1, 20, '重')];
+  const regenerated = await manager.generate(id, { node: 'chapterPlan', from: 21 });
+  const volume = regenerated.project.volumes[0];
+  assert.equal(volume.segments[0].raw, firstRaw);
+  assert.equal(regenerated.project.chapters[0].title, '标题1');
+  assert.equal(regenerated.project.chapters[24].plan, '手写25');
+  assert.equal(regenerated.project.chapters[24].planSource, 'manual');
+  assert.equal(regenerated.project.chapters[25].plan, '事件6；钩子6');
+  assert.equal(regenerated.project.chapters[25].planSource, 'auto');
+  await cleanup();
+});
+
+test('未生成分段时需要先写手写细纲才能写正文', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 2, chaptersPerVolume: 20 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', planRows(1, 20)];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+  await manager.createVolume(id);
+  llm.replies = ['# 卷纲2'];
+  await manager.generate(id, { node: 'volume', volume: 2 });
+
+  await assert.rejects(
+    manager.generate(id, { node: 'chapter', chapter: 21 }),
+    (err) => err.status === 409 && /章纲/.test(err.message)
+  );
+
+  await manager.saveChapter(id, 21, { plan: '手写21' });
+  llm.replies = ['第21章正文'];
+  const written = await manager.generate(id, { node: 'chapter', chapter: 21 });
+  assert.equal(written.project.chapters[20].content, '第21章正文');
+  assert.equal(written.project.currentVolume, 2);
+
+  llm.replies = [planRows(21, 40)];
+  await manager.generate(id, { node: 'chapterPlan', volume: 2, from: 21 });
+  llm.replies = ['第22章正文'];
+  const next = await manager.generate(id, { node: 'chapter', chapter: 22 });
+  assert.equal(next.project.chapters[21].content, '第22章正文');
+  await cleanup();
+});
+
+test('跨卷正文上下文只带本卷卷纲和本段章纲', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const { id } = await twoVolumeProject(manager, llm, 20);
+
+  const context = manager.context(id, { node: 'chapter', chapter: 25 });
+  const assistant = context.messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content);
+  assert.ok(assistant.includes('# 大纲'));
+  assert.ok(assistant.includes('# 人物'));
+  assert.ok(assistant.includes('# 卷纲2'));
+  assert.ok(assistant.some((text) => text.includes('| 21 | 标题21 |')));
+  assert.ok(!assistant.includes('# 卷纲1'));
+  assert.ok(!assistant.some((text) => text.includes('| 20 | 标题20 |')));
+
+  assert.ok(context.messages.some((message) => (
+    message.node === 'volume' && message.volume === 2
+  )));
+  assert.ok(context.messages.some((message) => (
+    message.node === 'chapterPlan' && message.volume === 2
+      && message.from === 21 && message.to === 40
+  )));
+  assert.match(context.messages.at(-1).content, /输出第 25 章《标题25》/);
+  await cleanup();
+});
+
+test('跨卷写作的摘要窗口仍按全书位置计算', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const { id } = await twoVolumeProject(manager, llm, 12);
+  await seedChapters(manager, 12);
+
+  llm.replies = ['第13章正文'];
+  const result = await manager.generate(id, { node: 'chapter', chapter: 13 });
+  assert.equal(result.summarized, 2);
+  assert.equal(result.project.chapters[0].summary, '第1章摘要');
+  assert.equal(result.project.chapters[1].summary, '第2章摘要');
+  assert.equal(result.project.chapters[2].summary, '');
+  assert.equal(result.project.chapters[12].content, '第13章正文');
+  assert.equal(result.project.currentVolume, 2);
+
+  const summaryCalls = llm.calls.filter((call) => call.stream === false);
+  assert.equal(summaryCalls.length, 2);
+  assert.ok(summaryCalls.some((call) => call.messages[0].content.includes('第1章正文')));
+  await cleanup();
+});
+
+test('第 2 卷卷纲重放第 1 卷卷纲和最后一段，缺上一卷时拒绝', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 2, chaptersPerVolume: 50 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', planRows(1, 50)];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+  await manager.createVolume(id);
+
+  llm.replies = ['# 卷纲2'];
+  await manager.generate(id, { node: 'volume', volume: 2 });
+  const call = llm.calls.at(-1);
+  const texts = call.messages.map((message) => message.content);
+  assert.ok(texts.includes('# 卷纲1'));
+  assert.ok(texts.some((text) => text.includes('| 1 | 标题1 |')));
+  assert.match(call.messages.at(-1).content, /本卷为全书第 51–100 章/);
+
+  await manager.saveArtifact(id, 'volume', '', { volume: 1 });
+  await assert.rejects(
+    manager.generate(id, { node: 'volume', volume: 2 }),
+    (err) => err.status === 409 && /上一卷卷纲/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('旧格式数据迁移为第一卷并保留章节内容', async () => {
+  const { dir, manager, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', chaptersPerVolume: 5 });
+  await manager.saveChapter(project.id, 1, { plan: '旧细纲', content: '旧正文' });
+
+  const file = path.join(dir, 'novels.json');
+  const data = JSON.parse(await fsp.readFile(file, 'utf8'));
+  const stored = data.projects.find((item) => item.id === project.id);
+  delete stored.volumes;
+  delete stored.currentVolume;
+  delete stored.currentSegmentFrom;
+  stored.artifacts.volume = { raw: '# 旧卷纲', volume: 1, updatedAt: 111 };
+  stored.artifacts.chapterPlan = { raw: PLAN_TABLE, from: 1, to: 5, updatedAt: 222 };
+  stored.chapters[0].summary = '旧摘要';
+  stored.chapters[0].summaryAt = 333;
+  stored.chapters[0].planSource = 'manual';
+  await fsp.writeFile(file, JSON.stringify(data));
+
+  const second = new NovelManager({ store: new Store(dir), llm: new FakeLlm() });
+  await second.init();
+  let loaded = second.require(project.id);
+  assert.equal(loaded.volumes.length, 1);
+  assert.equal(loaded.volumes[0].number, 1);
+  assert.equal(loaded.volumes[0].startChapter, 1);
+  assert.equal(loaded.volumes[0].endChapter, 5);
+  assert.equal(loaded.volumes[0].outline.raw, '# 旧卷纲');
+  assert.equal(loaded.volumes[0].segments.length, 1);
+  assert.equal(loaded.volumes[0].segments[0].from, 1);
+  assert.equal(loaded.volumes[0].segments[0].to, 5);
+  assert.equal(loaded.currentVolume, 1);
+  assert.equal(loaded.currentSegmentFrom, 1);
+  assert.equal(loaded.chapters[0].content, '旧正文');
+  assert.equal(loaded.chapters[0].summary, '旧摘要');
+  assert.equal(loaded.chapters[0].summaryAt, 333);
+  assert.equal(loaded.chapters[0].planSource, 'manual');
+  assert.equal(loaded.artifacts.volume, undefined);
+  assert.equal(loaded.artifacts.chapterPlan, undefined);
+
+  const shown = second.publicProject(loaded);
+  assert.equal(shown.artifacts.volume.raw, '# 旧卷纲');
+  assert.equal(shown.artifacts.chapterPlan.raw, PLAN_TABLE);
+  assert.equal(shown.artifacts.chapterPlan.from, 1);
+  assert.equal(shown.artifacts.chapterPlan.to, 5);
+
+  const third = new NovelManager({ store: new Store(dir), llm: new FakeLlm() });
+  await third.init();
+  loaded = third.require(project.id);
+  assert.equal(loaded.volumes.length, 1);
+  assert.equal(loaded.volumes[0].segments.length, 1);
+  assert.equal(loaded.chapters[0].content, '旧正文');
+  await cleanup();
+});
+
+test('修改设置只调整最后一卷，不丢有数据的章节', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 2, chaptersPerVolume: 20 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', planRows(1, 20)];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+  await manager.createVolume(id);
+  llm.replies = ['# 卷纲2'];
+  await manager.generate(id, { node: 'volume', volume: 2 });
+
+  let updated = await manager.update(id, { settings: { chaptersPerVolume: 10 } });
+  assert.equal(updated.volumes[0].endChapter, 20);
+  assert.equal(updated.volumes[1].endChapter, 30);
+  assert.equal(updated.chapters.length, 30);
+
+  updated = await manager.update(id, { settings: { chaptersPerVolume: 20 } });
+  assert.equal(updated.volumes[1].endChapter, 40);
+  assert.equal(updated.chapters.length, 40);
+
+  await manager.saveChapter(id, 35, { content: '第三十五章' });
+  updated = await manager.update(id, { settings: { chaptersPerVolume: 10 } });
+  assert.equal(updated.volumes[0].endChapter, 20);
+  assert.equal(updated.volumes[1].endChapter, 35);
+  assert.equal(updated.chapters.length, 35);
+  assert.equal(updated.chapters[34].content, '第三十五章');
+
+  updated = await manager.update(id, { settings: { volumes: 1 } });
+  assert.equal(updated.volumes.length, 2);
+  assert.equal(updated.currentVolume, 2);
+  await assert.rejects(
+    manager.createVolume(id),
+    (err) => err.status === 409 && /卷数上限/.test(err.message)
+  );
+  await cleanup();
+});
+
+test('过期标记按当前卷计算', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const { id } = await twoVolumeProject(manager, llm, 20);
+
+  let project = await manager.update(id, { currentVolume: 1 });
+  assert.equal(project.stale.chapterPlan, false);
+  assert.equal(project.stale.chapters, false);
+
+  await manager.saveChapter(id, 1, { content: '第一卷正文' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  project = await manager.saveArtifact(id, 'volume', '# 新卷纲1', { volume: 1 });
+  assert.equal(project.currentVolume, 1);
+  assert.equal(project.stale.volume, false);
+  assert.equal(project.stale.chapterPlan, true);
+  assert.equal(project.stale.chapters, true);
+
+  project = await manager.update(id, { currentVolume: 2 });
+  assert.equal(project.stale.volume, false);
+  assert.equal(project.stale.chapterPlan, false);
+  assert.equal(project.stale.chapters, false);
+  await cleanup();
+});
+
+test('导出多卷卷纲、分段章纲与全局排序正文', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const { id } = await twoVolumeProject(manager, llm, 20);
+  await manager.saveChapter(id, 1, { content: '第一卷正文' });
+  await manager.saveChapter(id, 25, { content: '第二卷正文' });
+
+  const exported = manager.exportProject(id);
+  assert.match(exported.markdown, /## 第1卷卷纲/);
+  assert.match(exported.markdown, /## 第2卷卷纲/);
+  assert.match(exported.markdown, /## 第1卷 第1[–-]20章章纲/);
+  assert.match(exported.markdown, /## 第2卷 第21[–-]40章章纲/);
+  assert.match(exported.markdown, /### 第1章 标题1/);
+  assert.match(exported.markdown, /### 第25章 标题25/);
+  assert.ok(exported.markdown.indexOf('### 第1章') < exported.markdown.indexOf('### 第25章'));
+  await cleanup();
+});
+
+test('artifact 写入支持卷号与分段起点', async () => {
+  const { manager, llm, cleanup } = await setup();
+  const project = await manager.create({ brief: '测试', volumes: 2, chaptersPerVolume: 50 });
+  const id = project.id;
+  llm.replies = ['# 大纲', '# 人物', '# 卷纲1', planRows(1, 20)];
+  await manager.generate(id, { node: 'outline' });
+  await manager.generate(id, { node: 'characters' });
+  await manager.generate(id, { node: 'volume' });
+  await manager.generate(id, { node: 'chapterPlan' });
+
+  let saved = await manager.saveArtifact(id, 'chapterPlan', planRows(1, 20, '局部'), {
+    volume: 1,
+    from: 21
+  });
+  assert.equal(saved.volumes[0].segments.length, 2);
+  assert.equal(saved.volumes[0].segments[1].from, 21);
+  assert.equal(saved.volumes[0].segments[1].to, 40);
+  assert.equal(saved.currentSegmentFrom, 21);
+  assert.equal(saved.chapters[20].title, '局部1');
+  assert.equal(saved.chapters[20].plan, '事件1；钩子1');
+
+  await assert.rejects(
+    manager.saveArtifact(id, 'chapterPlan', planRows(21, 40), { volume: 1, from: 25 }),
+    (err) => err.status === 400
+  );
+
+  saved = await manager.saveArtifact(id, 'volume', '# 新卷纲1', { volume: 1 });
+  assert.equal(saved.volumes[0].outline.raw, '# 新卷纲1');
+
+  await manager.createVolume(id);
+  saved = await manager.saveArtifact(id, 'volume', '# 新卷纲2', { volume: 2 });
+  assert.equal(saved.currentVolume, 2);
+  assert.equal(saved.volumes[1].outline.raw, '# 新卷纲2');
   await cleanup();
 });

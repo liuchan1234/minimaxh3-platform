@@ -167,6 +167,35 @@
   overflow: auto;
 }
 
+.novel-volume-bar {
+  display: flex;
+  align-items: end;
+  gap: 6px;
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.novel-volume-select {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.novel-volume-select select {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-elev);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+}
+
+.novel-volume-bar .btn { flex: 0 0 auto; }
+
 .novel-stepper {
   display: flex;
   flex-direction: column;
@@ -313,6 +342,33 @@
   gap: 6px;
   flex-wrap: wrap;
 }
+
+.novel-segment-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.novel-segment-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.novel-segment-chip:hover { border-color: var(--accent); color: var(--text); }
+.novel-segment-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.novel-segment-chip.pending { border-style: dashed; }
+.novel-segment-chip.pending.active { border-style: solid; }
+.novel-segment-chip:disabled { opacity: .55; cursor: default; }
 
 .novel-warning {
   padding: 8px 10px;
@@ -643,6 +699,8 @@
     position: static;
     max-height: none;
   }
+  .novel-volume-bar { flex-wrap: wrap; }
+  .novel-volume-select { flex: 1 1 140px; }
   .novel-stepper {
     flex-direction: row;
     overflow-x: auto;

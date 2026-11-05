@@ -106,8 +106,11 @@ function novelReply(messages) {
   }
 
   if (/爆款标题/.test(lastUser)) {
-    const rows = Array.from({ length: 20 }, (_, position) => {
-      const index = position + 1;
+    const range = lastUser.match(/输出第\s*(\d+)\s*到第\s*(\d+)\s*章/);
+    const from = range ? Number(range[1]) : 1;
+    const to = range ? Math.max(from, Number(range[2])) : 20;
+    const rows = Array.from({ length: to - from + 1 }, (_, position) => {
+      const index = from + position;
       return `| ${index} | 第${index}章标题 | 第${index}章核心事件 | 打脸 | 林晚、总监 | 无 | 新伏笔${index} | 门外传来一句话 | 3000 |`;
     });
     return ['| 章 | 爆款标题 | 核心事件 | 冲突/爽点 | 出场人物 | 必须回收的伏笔 | 必须埋设的伏笔 | 结尾钩子 | 预计字数 |',
@@ -115,8 +118,11 @@ function novelReply(messages) {
   }
 
   if (/卷的大纲/.test(lastUser)) {
-    const rows = Array.from({ length: 50 }, (_, position) => {
-      const index = position + 1;
+    const range = lastUser.match(/本卷为全书第\s*(\d+)\s*[–-]\s*(\d+)\s*章/);
+    const from = range ? Number(range[1]) : 1;
+    const to = range ? Math.max(from, Number(range[2])) : 50;
+    const rows = Array.from({ length: to - from + 1 }, (_, position) => {
+      const index = from + position;
       return `| ${index} | 第${index}章标题 | 第${index}章一句话事件 | 职场冲突 | 当众反击 | 林晚、总监 | 无 | 新伏笔${index} | 门外站着总监 |`;
     });
     return ['| 章 | 标题 | 一句话事件 | 核心冲突 | 爽点 | 结尾钩子 | 出场人物 | 埋设或回收的伏笔 |',

@@ -74,6 +74,52 @@ function chapterAt(index) {
   return (state.project?.chapters ?? []).find((item) => item.index === Number(index)) ?? null;
 }
 
+function currentVolumeRecord() {
+  const project = state.project;
+  if (!project) return null;
+  return (project.volumes ?? []).find((volume) => volume.number === project.currentVolume)
+    ?? project.volumes?.[0]
+    ?? null;
+}
+
+function currentSegments(volume = currentVolumeRecord()) {
+  return [...(volume?.segments ?? [])].sort((a, b) => a.from - b.from);
+}
+
+function chaptersOfVolume(volume = currentVolumeRecord()) {
+  const chapters = state.project?.chapters ?? [];
+  if (!volume) return chapters;
+  return chapters.filter((chapter) => (
+    chapter.index >= volume.startChapter && chapter.index <= volume.endChapter
+  ));
+}
+
+function segmentForChapter(index, volume = currentVolumeRecord()) {
+  return currentSegments(volume).find((segment) => (
+    Number(index) >= segment.from && Number(index) <= segment.to
+  )) ?? null;
+}
+
+function nextSegmentRecord(volume = currentVolumeRecord()) {
+  if (!volume) return null;
+  const segments = currentSegments(volume);
+  const start = segments.length ? segments.at(-1).to + 1 : volume.startChapter;
+  if (start > volume.endChapter) return null;
+  const size = Math.max(5, Math.min(100, Number(state.project?.settings?.planSegmentSize) || 20));
+  return { from: start, to: Math.min(volume.endChapter, start + size - 1) };
+}
+
+/** The selected segment, falling back to the next pending one. */
+function currentSegment() {
+  const volume = currentVolumeRecord();
+  if (!volume) return null;
+  const from = Number(state.project?.currentSegmentFrom);
+  return currentSegments(volume).find((segment) => segment.from === from)
+    ?? nextSegmentRecord(volume)
+    ?? currentSegments(volume).at(-1)
+    ?? null;
+}
+
 function fmtElapsed(ms) {
   const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
   return total >= 60 ? `${Math.floor(total / 60)} 分 ${total % 60} 秒` : `${total} 秒`;
@@ -181,7 +227,7 @@ function renderProjects() {
       <p class="novel-card-excerpt">${escapeHtml(project.brief || '还没有简介')}</p>
       <div class="novel-progress" data-progress="${pct}"><span></span></div>
       <div class="novel-card-foot">
-        <span class="muted tiny">${written} / ${total} 章 · ${fmtNumber(project.wordCount)} 字</span>
+        <span class="muted tiny">${(project.volumeCount ?? 1) > 1 ? `第 ${project.currentVolume ?? 1}/${project.volumeCount} 卷 · ` : ''}${written} / ${total} 章 · ${fmtNumber(project.wordCount)} 字</span>
         <button class="btn primary sm" type="button" data-open="${escapeHtml(project.id)}">继续创作</button>
       </div>
     </article>`;
@@ -232,7 +278,7 @@ async function openProject(id, { replace = false } = {}) {
 }
 
 function firstOpenChapter() {
-  const chapters = state.project?.chapters ?? [];
+  const chapters = chaptersOfVolume();
   const empty = chapters.find((chapter) => !trim(chapter.content));
   return (empty ?? chapters.at(-1))?.index ?? 1;
 }
@@ -243,12 +289,15 @@ function stageInfo(key) {
   if (key === 'volume') {
     return {
       ...STAGE_META.volume,
-      label: `第 ${project.artifacts.volume.volume} 卷卷纲`
+      label: `第 ${currentVolumeRecord()?.number ?? 1} 卷卷纲`
     };
   }
   if (key === 'chapterPlan') {
-    const { from, to } = project.artifacts.chapterPlan;
-    return { ...STAGE_META.chapterPlan, label: `第 ${from}–${to} 章章纲` };
+    const segment = currentSegment();
+    return {
+      ...STAGE_META.chapterPlan,
+      label: segment ? `第 ${segment.from}–${segment.to} 章章纲` : '章纲'
+    };
   }
   return STAGE_META[key] ?? { label: key, hint: '' };
 }
@@ -257,11 +306,16 @@ function metaText() {
   const project = state.project;
   const settings = project.settings;
   const progress = project.progress ?? {};
+  const volume = currentVolumeRecord();
+  const targetChapters = settings.volumes * settings.chaptersPerVolume;
   const bits = [
     `${settings.genre} · ${settings.audience} · ${settings.tone}`,
-    `目标 ${Math.round(settings.targetWords / 10_000)} 万字 · ${settings.volumes} 卷 × ${settings.chaptersPerVolume} 章 · 每章约 ${settings.wordsPerChapter} 字`,
+    `目标 ${Math.round(settings.targetWords / 10_000)} 万字 · ${settings.volumes} 卷 × ${settings.chaptersPerVolume} 章（共 ${targetChapters} 章）· 每章约 ${settings.wordsPerChapter} 字`,
+    volume
+      ? `第 ${volume.number} 卷 · 第 ${volume.startChapter}–${volume.endChapter} 章 · 已建 ${project.volumes.length} 卷`
+      : '',
     `已写 ${progress.written ?? 0} / ${progress.total ?? 0} 章 · ${fmtNumber(progress.words ?? 0)} 字`
-  ];
+  ].filter(Boolean);
   if (state.config?.model) bits.push(`模型 ${state.config.model}`);
   return bits.join(' ｜ ');
 }
@@ -277,18 +331,40 @@ function renderChrome() {
   if (!project) return;
   $('novel-title').textContent = project.title;
   $('novel-meta').textContent = metaText();
+  renderVolumeBar();
   renderStepper();
   renderChapters();
 }
 
+function renderVolumeBar() {
+  const project = state.project;
+  const select = $('novel-volume-select');
+  const next = $('novel-next-volume');
+  if (!project || !select || !next) return;
+  const volumes = project.volumes ?? [];
+  select.innerHTML = volumes.map((volume) => (
+    `<option value="${volume.number}"${volume.number === project.currentVolume ? ' selected' : ''}>`
+    + `第 ${volume.number} 卷 · ${volume.startChapter}–${volume.endChapter} 章</option>`
+  )).join('');
+  select.disabled = state.busy;
+  const last = volumes.at(-1);
+  const atLimit = volumes.length >= project.settings.volumes;
+  const noOutline = !last || !trim(last.outline?.raw);
+  next.disabled = state.busy || atLimit || noOutline;
+  next.title = atLimit
+    ? `已达到设置的 ${project.settings.volumes} 卷上限`
+    : (noOutline ? '先生成当前卷卷纲' : `创建第 ${volumes.length + 1} 卷`);
+}
+
 function renderStepper() {
   const project = state.project;
+  const volume = currentVolumeRecord();
   const done = {
     outline: Boolean(rawOf('outline')),
     characters: Boolean(rawOf('characters')),
-    volume: Boolean(rawOf('volume')),
-    chapterPlan: Boolean(rawOf('chapterPlan')),
-    writing: (project.progress?.written ?? 0) > 0
+    volume: Boolean(trim(volume?.outline?.raw)),
+    chapterPlan: currentSegments(volume).some((segment) => trim(segment.raw)),
+    writing: chaptersOfVolume(volume).some((chapter) => trim(chapter.content))
   };
   $('novel-stepper').innerHTML = STAGE_ORDER.map((key, index) => {
     const active = state.stage === key;
@@ -302,17 +378,18 @@ function renderStepper() {
 }
 
 function renderChapters() {
-  const project = state.project;
   const root = $('novel-chapters');
-  const started = Boolean(rawOf('chapterPlan'))
-    || project.chapters.some((chapter) => trim(chapter.plan) || trim(chapter.content));
-  if (!started) {
+  const volume = currentVolumeRecord();
+  const chapters = chaptersOfVolume(volume);
+  const started = currentSegments(volume).some((segment) => trim(segment.raw))
+    || chapters.some((chapter) => trim(chapter.plan) || trim(chapter.content));
+  if (!started || !volume) {
     root.innerHTML = '';
     return;
   }
-  const written = project.progress?.written ?? 0;
-  root.innerHTML = `<div class="novel-chapters-head">章节 · 已写 ${written} / ${project.chapters.length}</div>`
-    + project.chapters.map((chapter) => {
+  const written = chapters.filter((chapter) => trim(chapter.content)).length;
+  root.innerHTML = `<div class="novel-chapters-head">第 ${volume.number} 卷 · 已写 ${written} / ${chapters.length} 章</div>`
+    + chapters.map((chapter) => {
       const status = CHAPTER_STATE[chapter.status] ?? CHAPTER_STATE.empty;
       const detail = trim(chapter.content)
         ? `${countWords(chapter.content)} 字`
@@ -338,17 +415,33 @@ function renderMain() {
 
 // ------------------------------------------------------------------ artifacts
 
-function prereqReason(node, chapter = null) {
+function prereqReason(node, target = null) {
   if (!state.config?.llmEnabled) return '服务端未配置 DEEPSEEK_API_KEY';
+  const options = target && typeof target === 'object' ? target : { chapter: target };
   if (node === 'outline') return '';
   if (node === 'characters') return rawOf('outline') ? '' : '先生成故事总纲';
   if (node === 'volume') {
-    return rawOf('outline') && rawOf('characters') ? '' : '先生成故事总纲和人物设定';
+    if (!rawOf('outline') || !rawOf('characters')) return '先生成故事总纲和人物设定';
+    const number = Number(options.volume) || currentVolumeRecord()?.number || 1;
+    if (number > 1) {
+      const previous = (state.project?.volumes ?? []).find((volume) => volume.number === number - 1);
+      if (!trim(previous?.outline?.raw)) return '先生成上一卷卷纲，作为本卷交接';
+    }
+    return '';
   }
-  if (node === 'chapterPlan') return rawOf('volume') ? '' : '先生成本卷卷纲';
+  if (node === 'chapterPlan') {
+    return trim(currentVolumeRecord()?.outline?.raw) ? '' : '先生成本卷卷纲';
+  }
   if (node === 'chapter') {
-    const plan = trim(chapterAt(chapter)?.plan);
-    return rawOf('chapterPlan') || plan ? '' : '先生成章纲，或手写本章细纲';
+    const index = Number(options.chapter) || state.activeChapter;
+    const chapter = chapterAt(index);
+    const volume = state.project?.volumes?.find((item) => (
+      index >= item.startChapter && index <= item.endChapter
+    ));
+    const segment = segmentForChapter(index, volume);
+    return trim(segment?.raw) || trim(chapter?.plan)
+      ? ''
+      : '先生成本章所在分段的章纲，或手写本章细纲';
   }
   return '';
 }
@@ -362,13 +455,49 @@ function staleWarning(key) {
   return '';
 }
 
+function renderSegmentBar() {
+  const volume = currentVolumeRecord();
+  if (!volume) return '';
+  const segments = currentSegments(volume);
+  const current = currentSegment();
+  const next = nextSegmentRecord(volume);
+  const chips = segments.map((segment) => (
+    `<button class="novel-segment-chip done${current?.from === segment.from ? ' active' : ''}"`
+    + ` type="button" data-segment-from="${segment.from}"${state.busy ? ' disabled' : ''}>`
+    + `${segment.from}–${segment.to}</button>`
+  ));
+  if (next && !segments.some((segment) => segment.from === next.from)) {
+    chips.push(
+      `<button class="novel-segment-chip pending${current?.from === next.from ? ' active' : ''}"`
+      + ` type="button" data-segment-from="${next.from}"${state.busy ? ' disabled' : ''}>`
+      + `待生成 ${next.from}–${next.to}</button>`
+    );
+  }
+  return `<div class="novel-segment-bar">${chips.join('')}</div>`;
+}
+
 function renderArtifact(key) {
   const info = stageInfo(key);
   const artifact = state.project.artifacts[key];
   const raw = String(artifact.raw ?? '');
-  const reason = prereqReason(key);
+  const volume = currentVolumeRecord();
+  const segment = key === 'chapterPlan' ? currentSegment() : null;
+  const next = key === 'chapterPlan' ? nextSegmentRecord(volume) : null;
+  const reason = prereqReason(key, { volume: volume?.number });
   const warning = staleWarning(key);
-  const generateLabel = raw ? '重新生成' : `生成${info.label}`;
+  let generateLabel;
+  if (key === 'chapterPlan') generateLabel = raw ? '重新生成本段' : '生成本段';
+  else if (key === 'volume') generateLabel = raw ? '重新生成' : `生成第 ${volume?.number ?? 1} 卷卷纲`;
+  else generateLabel = raw ? '重新生成' : `生成${info.label}`;
+  const volumeAttr = key === 'volume' || key === 'chapterPlan'
+    ? ` data-volume="${volume?.number ?? 1}"`
+    : '';
+  const fromAttr = key === 'chapterPlan' && segment ? ` data-from="${segment.from}"` : '';
+  const nextButton = key === 'chapterPlan' && next && next.from !== segment?.from
+    ? `<button class="btn ghost sm" type="button" data-action="generate" data-node="chapterPlan"
+        data-volume="${volume?.number ?? 1}" data-from="${next.from}" ${reason ? 'disabled' : ''}
+        title="${escapeHtml(reason)}">生成下一段 ${next.from}–${next.to}</button>`
+    : '';
 
   return `<section class="card novel-stage">
     <div class="novel-stage-head">
@@ -378,11 +507,13 @@ function renderArtifact(key) {
       </div>
       <div class="novel-stage-actions">
         <button class="btn ghost sm" type="button" data-action="prompt" data-node="${key}">提示词</button>
-        <button class="btn ghost sm" type="button" data-action="context" data-node="${key}">上下文</button>
-        <button class="btn primary sm" type="button" data-action="generate" data-node="${key}"
+        <button class="btn ghost sm" type="button" data-action="context" data-node="${key}"${volumeAttr}${fromAttr}>上下文</button>
+        ${nextButton}
+        <button class="btn primary sm" type="button" data-action="generate" data-node="${key}"${volumeAttr}${fromAttr}
           ${reason ? 'disabled' : ''} title="${escapeHtml(reason)}">${escapeHtml(generateLabel)}</button>
       </div>
     </div>
+    ${key === 'chapterPlan' ? renderSegmentBar() : ''}
     ${reason && !raw ? `<p class="muted tiny">${escapeHtml(reason)}</p>` : ''}
     ${warning ? `<div class="novel-warning">${escapeHtml(warning)}</div>` : ''}
     ${raw
@@ -405,7 +536,9 @@ function renderArtifact(key) {
 
 function renderWriting() {
   const project = state.project;
-  const chapter = chapterAt(state.activeChapter) ?? project.chapters[0];
+  const volume = currentVolumeRecord();
+  const chapters = chaptersOfVolume(volume);
+  const chapter = chapters.find((item) => item.index === state.activeChapter) ?? chapters[0];
   if (!chapter) {
     return '<section class="card novel-stage"><div class="novel-prereq">还没有章节位置。</div></section>';
   }
@@ -414,10 +547,12 @@ function renderWriting() {
   const target = project.settings.wordsPerChapter;
   const reason = prereqReason('chapter', chapter.index);
   const warning = staleWarning('writing');
-  const hasPlanRaw = Boolean(rawOf('chapterPlan'));
+  const hasPlanRaw = Boolean(trim(segmentForChapter(chapter.index, volume)?.raw));
   const generateLabel = trim(chapter.content) ? '重新生成本章' : '生成本章';
   const index = chapter.index;
-  const total = project.chapters.length;
+  const total = chapters.length;
+  const firstIndex = volume?.startChapter ?? chapters[0].index;
+  const lastIndex = volume?.endChapter ?? chapters.at(-1).index;
 
   return `<section class="card novel-stage">
     <div class="novel-chapter-head">
@@ -433,13 +568,13 @@ function renderWriting() {
       </div>
     </div>
     <div class="novel-chapter-meta">
-      <span>${chapterIndexLabel(index)} · 共 ${total} 章</span>
+      <span>第 ${volume?.number ?? 1} 卷 · 第 ${index - firstIndex + 1} 章（全书第 ${index} 章）· 本卷共 ${total} 章</span>
       <span id="chapter-status" class="novel-status-chip ${info.cls}">${info.label}</span>
       <span id="chapter-wordcount" class="novel-word-count"></span>
       ${reason ? `<span class="muted tiny">${escapeHtml(reason)}</span>` : ''}
     </div>
     ${warning ? `<div class="novel-warning">${escapeHtml(warning)}</div>` : ''}
-    ${!hasPlanRaw ? '<div class="novel-warning">还没有章纲。可以先去「章纲」生成，也可以直接在下面手写本章细纲。</div>' : ''}
+    ${!hasPlanRaw ? '<div class="novel-warning">本段章纲尚未生成，可以先去「章纲」生成，或手写本章细纲。</div>' : ''}
     <label class="field">
       <span>本章细纲</span>
       <textarea id="chapter-plan" class="novel-textarea novel-chapter-plan" rows="5"
@@ -452,8 +587,8 @@ function renderWriting() {
     </label>
     <div class="novel-writing-foot">
       <div class="row">
-        <button class="btn ghost sm" type="button" data-action="chapter-nav" data-delta="-1" ${index <= 1 ? 'disabled' : ''}>← 上一章</button>
-        <button class="btn ghost sm" type="button" data-action="chapter-nav" data-delta="1" ${index >= total ? 'disabled' : ''}>下一章 →</button>
+        <button class="btn ghost sm" type="button" data-action="chapter-nav" data-delta="-1" ${index <= firstIndex ? 'disabled' : ''}>← 上一章</button>
+        <button class="btn ghost sm" type="button" data-action="chapter-nav" data-delta="1" ${index >= lastIndex ? 'disabled' : ''}>下一章 →</button>
       </div>
       <div class="row">
         <span class="muted tiny">目标 ${target} 字 · 修改后约 1.5 秒自动保存</span>
@@ -561,12 +696,24 @@ function scheduleArtifactSave(textarea) {
 async function saveArtifactText(textarea, { silent = false } = {}) {
   if (!textarea || !document.contains(textarea) || !state.project) return true;
   const key = textarea.id.replace(/^artifact-/, '');
-  if (!state.project.artifacts?.[key]) return true;
-  if (textarea.value === state.project.artifacts[key].raw) return true;
+  if (!state.project.artifacts?.[key] && key !== 'volume' && key !== 'chapterPlan') return true;
+  const volume = currentVolumeRecord();
+  const segment = key === 'chapterPlan' ? currentSegment() : null;
+  let currentRaw = '';
+  if (key === 'volume') currentRaw = String(volume?.outline?.raw ?? '');
+  else if (key === 'chapterPlan') currentRaw = String(segment?.raw ?? '');
+  else currentRaw = String(state.project.artifacts?.[key]?.raw ?? '');
+  if (textarea.value === currentRaw) return true;
+  const body = { raw: textarea.value };
+  if (key === 'volume') body.volume = volume?.number;
+  if (key === 'chapterPlan' && segment) {
+    body.volume = volume?.number;
+    body.from = segment.from;
+  }
   try {
     const data = await api(`/api/novels/${state.project.id}/artifacts/${key}`, {
       method: 'PATCH',
-      body: { raw: textarea.value }
+      body
     });
     state.project = data.project;
     renderChrome();
@@ -600,8 +747,10 @@ function beginBusy(label) {
   const tick = () => setStatus(`${label}… ${Math.round((Date.now() - startedAt) / 1000)} 秒`, 'busy');
   tick();
   state.timer = setInterval(tick, 1000);
-  for (const button of document.querySelectorAll('[data-action="generate"], [data-action="generate-chapter"]')) {
-    button.disabled = true;
+  for (const element of document.querySelectorAll(
+    '[data-action="generate"], [data-action="generate-chapter"], #novel-volume-select, #novel-next-volume, [data-segment-from]'
+  )) {
+    element.disabled = true;
   }
   return true;
 }
@@ -611,8 +760,15 @@ function endBusy() {
   state.timer = null;
   state.busy = false;
   setStatus('');
+  for (const element of document.querySelectorAll('[data-segment-from]')) {
+    element.disabled = false;
+  }
+  renderVolumeBar();
   for (const button of document.querySelectorAll('[data-action="generate"]')) {
-    button.disabled = Boolean(prereqReason(button.dataset.node));
+    const options = {};
+    if (button.dataset.volume) options.volume = Number(button.dataset.volume);
+    if (button.dataset.from) options.from = Number(button.dataset.from);
+    button.disabled = Boolean(prereqReason(button.dataset.node, options));
   }
   const chapterButton = document.querySelector('[data-action="generate-chapter"]');
   if (chapterButton) chapterButton.disabled = Boolean(prereqReason('chapter', state.activeChapter));
@@ -630,24 +786,34 @@ function unwrapGeneration(data) {
   return data;
 }
 
-async function generateNode(node) {
-  const reason = prereqReason(node);
+function segmentLabel(from) {
+  const volume = currentVolumeRecord();
+  const size = Math.max(5, Math.min(100, Number(state.project?.settings?.planSegmentSize) || 20));
+  const to = Math.min(volume?.endChapter ?? from + size - 1, from + size - 1);
+  return `第 ${from}–${to} 章章纲`;
+}
+
+async function generateNode(node, options = {}) {
+  const reason = prereqReason(node, options);
   if (reason) {
     toast(reason, { type: 'error' });
     return;
   }
-  const label = `正在生成${stageInfo(node).label}`;
+  const targetLabel = node === 'chapterPlan' && options.from
+    ? segmentLabel(Number(options.from))
+    : stageInfo(node).label;
+  const label = `正在生成${targetLabel}`;
   if (!beginBusy(label)) return;
   try {
     const data = unwrapGeneration(await api(`/api/novels/${state.project.id}/generate`, {
       method: 'POST',
-      body: { node }
+      body: { node, ...options }
     }));
     state.project = data.project;
     state.stage = node;
     renderAll();
     endBusy();
-    toast(`${stageInfo(node).label}已生成 · ${fmtElapsed(data.elapsedMs)}`);
+    toast(`${targetLabel}已生成 · ${fmtElapsed(data.elapsedMs)}`);
   } catch (err) {
     endBusy();
     setStatus(err.message, 'error');
@@ -739,7 +905,10 @@ async function onMainClick(event) {
   const action = button.dataset.action;
 
   if (action === 'generate') {
-    await generateNode(button.dataset.node);
+    const options = {};
+    if (button.dataset.volume) options.volume = Number(button.dataset.volume);
+    if (button.dataset.from) options.from = Number(button.dataset.from);
+    await generateNode(button.dataset.node, options);
     return;
   }
   if (action === 'generate-chapter') {
@@ -772,13 +941,84 @@ async function onMainClick(event) {
     if (!(await flushSave())) return;
     const delta = Number(button.dataset.delta) || 0;
     const next = state.activeChapter + delta;
+    const volume = currentVolumeRecord();
     if (!chapterAt(next)) return;
+    if (volume && (next < volume.startChapter || next > volume.endChapter)) return;
     state.activeChapter = next;
     state.stage = 'writing';
     state.version = 0;
     state.dirty = false;
     renderAll();
     $('novel-main').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+async function onSegmentClick(event) {
+  const chip = event.target.closest('[data-segment-from]');
+  if (!chip || chip.disabled || !state.project || state.busy) return;
+  const from = Number(chip.dataset.segmentFrom);
+  if (from === Number(state.project.currentSegmentFrom)) return;
+  if (!(await flushSave())) return;
+  try {
+    const data = await api(`/api/novels/${state.project.id}`, {
+      method: 'PATCH',
+      body: { currentSegmentFrom: from }
+    });
+    state.project = data.project;
+    state.stage = 'chapterPlan';
+    state.dirty = false;
+    renderAll();
+  } catch (err) {
+    toast(err.message, { type: 'error' });
+  }
+}
+
+async function onVolumeChange(event) {
+  const number = Number(event.target.value);
+  if (!state.project || !number || number === state.project.currentVolume) return;
+  if (!(await flushSave())) {
+    renderVolumeBar();
+    return;
+  }
+  try {
+    const data = await api(`/api/novels/${state.project.id}`, {
+      method: 'PATCH',
+      body: { currentVolume: number }
+    });
+    state.project = data.project;
+    state.stage = data.project.stage;
+    state.activeChapter = firstOpenChapter();
+    state.version = 0;
+    state.dirty = false;
+    renderAll();
+  } catch (err) {
+    toast(err.message, { type: 'error' });
+    renderVolumeBar();
+  }
+}
+
+async function createNextVolume() {
+  if (!state.project) return;
+  if (!(await flushSave())) return;
+  const volume = currentVolumeRecord();
+  const unwritten = chaptersOfVolume(volume).filter((chapter) => !trim(chapter.content)).length;
+  if (unwritten && !window.confirm(
+    `第 ${volume?.number ?? 1} 卷还有 ${unwritten} 章没有正文，仍要创建下一卷吗？`
+  )) return;
+  try {
+    const data = await api(`/api/novels/${state.project.id}/volumes`, {
+      method: 'POST',
+      body: {}
+    });
+    state.project = data.project;
+    state.stage = 'volume';
+    state.activeChapter = firstOpenChapter();
+    state.version = 0;
+    state.dirty = false;
+    renderAll();
+    toast(`已创建第 ${data.project.currentVolume} 卷，请先生成本卷卷纲`);
+  } catch (err) {
+    toast(err.message, { type: 'error' });
   }
 }
 
@@ -844,6 +1084,14 @@ const ROLE_LABEL = { user: '提示词', assistant: '模型输出' };
 async function openContext(node, chapter = null) {
   const params = new URLSearchParams({ node });
   if (chapter) params.set('chapter', String(chapter));
+  if (node === 'volume' || node === 'chapterPlan') {
+    const volume = currentVolumeRecord();
+    if (volume) params.set('volume', String(volume.number));
+  }
+  if (node === 'chapterPlan') {
+    const segment = currentSegment();
+    if (segment) params.set('from', String(segment.from));
+  }
   $('novel-context-summary').textContent = '正在组装上下文…';
   $('novel-context-list').innerHTML = '';
   openModal('novel-context-dialog');
@@ -863,12 +1111,16 @@ async function openContext(node, chapter = null) {
     $('novel-context-list').innerHTML = data.messages.map((message) => {
       const role = message.summary ? '前情摘要' : (ROLE_LABEL[message.role] ?? message.role);
       const roleClass = message.summary ? 'summary' : message.role;
-      const chapterText = message.chapter ? ` · 第 ${message.chapter} 章` : '';
-      const nodeText = message.node ? ` · ${stageInfo(message.node).label}` : '';
+      const labelBits = [];
+      if (message.node === 'volume') labelBits.push(`第 ${message.volume ?? '?'} 卷卷纲`);
+      else if (message.node === 'chapterPlan') {
+        labelBits.push(message.from ? `第 ${message.from}–${message.to} 章章纲` : '章纲');
+      } else if (message.node) labelBits.push(stageInfo(message.node).label);
+      if (message.chapter) labelBits.push(`第 ${message.chapter} 章`);
       return `<details class="novel-context-item"${message.current ? ' open' : ''}>
         <summary>
           <span class="novel-context-role ${roleClass}">${role}</span>
-          <span>${escapeHtml(nodeText.replace(/^ · /, ''))}${chapterText}</span>
+          <span>${escapeHtml(labelBits.join(' · '))}</span>
           <span class="muted tiny">${message.chars} 字${message.current ? ' · 本次请求' : ''}</span>
         </summary>
         <pre>${escapeHtml(message.content)}</pre>
@@ -903,6 +1155,7 @@ function fillForm(project) {
     targetWordsWan: Math.round((Number(settings.targetWords) || 0) / 10_000),
     volumes: settings.volumes,
     chaptersPerVolume: settings.chaptersPerVolume,
+    planSegmentSize: settings.planSegmentSize,
     wordsPerChapter: settings.wordsPerChapter,
     partsPerVolume: settings.partsPerVolume,
     maxCharacters: settings.maxCharacters,
@@ -919,14 +1172,17 @@ function fillForm(project) {
 function updateVolumeHint() {
   const volumes = Math.max(1, Number(formValue('volumes')) || 1);
   const chapters = Math.max(1, Number(formValue('chaptersPerVolume')) || 1);
+  const segment = Math.max(5, Number(formValue('planSegmentSize')) || 20);
   const words = Math.max(500, Number(formValue('wordsPerChapter')) || 500);
   const targetWan = Math.max(1, Number(formValue('targetWordsWan')) || 0);
   const chaptersTotal = volumes * chapters;
   const plannedWan = (chaptersTotal * words) / 10_000;
   const mismatch = targetWan && Math.abs(plannedWan - targetWan) > Math.max(2, targetWan * 0.15);
+  const note = state.editingId ? ' · 已建卷范围不变，章数只影响最后一卷和后续卷' : '';
   $('novel-volume-hint').textContent =
-    `按当前设置：${chaptersTotal} 章 · 约 ${plannedWan.toFixed(0)} 万字`
-    + (mismatch ? `（和总字数 ${targetWan} 万不一致，模型会按目标字数压缩或扩写）` : '');
+    `按当前设置：${chaptersTotal} 章 · 每卷约 ${Math.ceil(chapters / segment)} 段章纲 · 约 ${plannedWan.toFixed(0)} 万字`
+    + (mismatch ? `（和总字数 ${targetWan} 万不一致，模型会按目标字数压缩或扩写）` : '')
+    + note;
 }
 
 function openCreate() {
@@ -974,6 +1230,7 @@ function collectSettings() {
     targetWords: Math.round(wan * 10_000),
     volumes: number('volumes'),
     chaptersPerVolume: number('chaptersPerVolume'),
+    planSegmentSize: number('planSegmentSize'),
     wordsPerChapter: number('wordsPerChapter'),
     partsPerVolume: number('partsPerVolume'),
     maxCharacters: number('maxCharacters'),
@@ -996,16 +1253,6 @@ async function onSubmitCreate(event) {
     return;
   }
 
-  if (state.editingId) {
-    const nextCount = Math.max(1, settings.chaptersPerVolume);
-    const lost = state.project.chapters.filter((chapter) => (
-      chapter.index > nextCount && (trim(chapter.content) || trim(chapter.plan))
-    )).length;
-    if (lost && !window.confirm(
-      `每卷章数改成 ${nextCount} 章会删除第 ${nextCount + 1} 章之后 ${lost} 个已有细纲或正文的章节，确定吗？`
-    )) return;
-  }
-
   button.disabled = true;
   try {
     if (state.editingId) {
@@ -1014,7 +1261,8 @@ async function onSubmitCreate(event) {
         body: { title, settings }
       });
       state.project = data.project;
-      state.activeChapter = Math.min(state.activeChapter, data.project.chapters.length);
+      state.stage = data.project.stage;
+      state.activeChapter = firstOpenChapter();
       closeModal('novel-create-dialog');
       renderAll();
       toast('设置已保存');
@@ -1219,6 +1467,9 @@ function bind() {
 
   $('novel-stepper').addEventListener('click', onStageClick);
   $('novel-chapters').addEventListener('click', onChapterClick);
+  $('novel-volume-select').addEventListener('change', onVolumeChange);
+  $('novel-next-volume').addEventListener('click', createNextVolume);
+  $('novel-main').addEventListener('click', onSegmentClick);
   $('novel-main').addEventListener('click', onMainClick);
   $('novel-main').addEventListener('input', onMainInput);
 

@@ -62,22 +62,22 @@
 
 独立页面 `/novel`，数据单独存在 `/data/novels.json`，和短剧互不影响。
 
-1. **新建**：填一句话创意，按需改题材、受众、文风、主角、爽点、感情线、总字数 / 卷数 / 每卷章数 / 每章字数、视角、禁忌。默认 80 万字、8 卷、每卷 50 章；界面上会实时算出「按当前设置一共多少章、多少万字」。
+1. **新建**：填一句话创意，按需改题材、受众、文风、主角、爽点、感情线、总字数 / 卷数 / 每卷章数 / 每段章纲章数 / 每章字数、视角、禁忌。默认 80 万字、8 卷、每卷 50 章、每 20 章一段章纲；界面上会实时算出「按当前设置一共多少章、多少万字」。
 2. **故事总纲**：参考热门同类小说的设定和爽点，产出主线起承转合、分卷卷纲、反派升级节奏和爽点节奏表。
 3. **人物设定**：按出场顺序输出主要人物表（外貌锚点、说话方式、核心欲望、秘密、各卷状态变化、写崩禁忌）。
-4. **卷纲**：把第一卷拆成具体的章节事件、冲突、爽点和每章结尾钩子。V1 只生成第 1 卷；后续卷在 V1.5 接上。
-5. **章纲**：为第 1–20 章生成爆款标题、核心事件、伏笔和结尾钩子。表格会被解析出来，自动预填每章的标题和细纲；原始 Markdown 仍是唯一事实来源，手改表格后点保存会重新同步。
-6. **正文**：逐章生成 3000 字左右，按细纲写、起承转合、结尾留悬念。每章都能手改并自动保存（约 1.5 秒），也可以定稿。点「生成本章」前如果前面有章没写，会提醒；重新生成会覆盖当前正文并二次确认。
+4. **卷纲**：每卷单独一份，章节使用全书全局编号。新建项目只创建第 1 卷；写完当前卷后点侧栏「下一卷」，创建并切换到下一卷，再手动生成它的卷纲。生成第 N 卷卷纲时只重放第 N-1 卷的卷纲和最后一段章纲，作为交接。
+5. **章纲**：按 **20 章一段**生成（1–20、21–40、41–50……），每段只重放本卷卷纲和该段之前最近 2 段。表格会被解析出来，自动预填该段每章的标题和细纲；原始 Markdown 仍是唯一事实来源，手改表格后点保存会重新同步。已生成段用 chip 切换，也可以只重新生成某一段；本段生成后才会出现「生成下一段」。
+6. **正文**：逐章生成 3000 字左右，按细纲写、起承转合、结尾留悬念。每章都能手改并自动保存（约 1.5 秒），也可以定稿。章节列表只显示当前卷，章号仍是全书全局编号；本章所属段还没生成章纲时，要么先生成该段，要么手写本章细纲。点「生成本章」前如果前面有章没写，会提醒；重新生成会覆盖当前正文并二次确认。
 
-**上下文怎么带过去**：生成不是把一堆字段塞进一条提示词，而是按聊天窗口的顺序重放——总纲提示词 / 总纲、人物提示词 / 人物表、卷纲、章纲，然后是前情，最后才是本章提示词。写第 N 章时，最近 **10 章**已写正文会完整带上，更早的已写章节各用一条自动生成的前情摘要（150–250 字）代替，避免几十万字后撑爆上下文、输入成本平方增长。摘要缺失时先退回本章细纲，不会阻断生成；修改章节正文会让该章摘要失效，下次生成时自动重补。老项目在下次生成章节时自动补齐摘要，单次最多补 24 章，剩余的下次继续。中间断章的章节会跳过并在界面提醒。每章右侧的「本章上下文」可以直接看到这次实际发送的完整消息和估算 token，摘要消息会标成「前情摘要」。导出仍然包含全部正文。
+**上下文怎么带过去**：生成不是把一堆字段塞进一条提示词，而是按聊天窗口的顺序重放。总纲和人物表始终在最前；卷纲只重放目标卷；章纲只重放目标段和本卷前两段；写正文时只带**本章所属卷的卷纲 + 本章所属段的章纲**，更早的卷不会重复塞入。然后是前情：最近 **10 章**已写正文完整带上，更早的已写章节各用一条自动生成的前情摘要（150–250 字）代替，避免几十万字后撑爆上下文、输入成本平方增长。摘要缺失时先退回本章细纲，不会阻断生成；修改章节正文会让该章摘要失效，下次生成时自动重补。老项目在下次生成章节时自动补齐摘要，单次最多补 24 章，剩余的下次继续。中间断章的章节会跳过并在界面提醒。每章右侧的「本章上下文」可以直接看到这次实际发送的完整消息和估算 token，卷纲 / 章纲消息会标出卷号和段范围，摘要消息会标成「前情摘要」。导出仍然包含全部正文。
 
 **提示词**：每个节点都有一份默认模板，变量是 `{{genre}}`、`{{chapter}}` 这类占位符；项目里点「提示词」可以改当前项目的版本，改完只影响这个项目，点「恢复默认」再保存即可还原。模板和变量列表由 `GET /api/novels/:id/prompts` 返回。
 
-**模型与限制**：默认 `deepseek-v4-pro`（1M 上下文），正文走纯文本模式、不走 JSON mode；总纲类温度 0.8，正文 1.1。生成使用 SSE 流式读取，避免长请求在等待首字节时被网关按空闲断开；单次最长等 300 秒，前端会显示已等待秒数。`deepseek-v4-pro` 默认会先思考，思考 token 和正文共用 `max_tokens`，所以设定类默认给 16384、正文 24576，并把 `reasoning_effort` 降到 `low`；如果只想最快出稿，可以把它设成 `none`。前情摘要走独立的短请求：非流式、`reasoning_effort=none`、温度 0.3、默认 800 输出 token，最多 3 个并发，同样受生成路由的超时与保活保护。没配 `DEEPSEEK_API_KEY` 时仍然可以建项目、手写设定和正文，只是生成按钮禁用。所有生成受 200 次/小时的独立限流保护（一部小说正常写 20 章也在这个范围内）。
+**模型与限制**：默认 `deepseek-v4-pro`（1M 上下文），正文走纯文本模式、不走 JSON mode；总纲类温度 0.8，正文 1.1。生成使用 SSE 流式读取，避免长请求在等待首字节时被网关按空闲断开；单次最长等 300 秒，前端会显示已等待秒数。`deepseek-v4-pro` 默认会先思考，思考 token 和正文共用 `max_tokens`，所以设定类默认给 16384、正文 24576，并把 `reasoning_effort` 降到 `low`；如果只想最快出稿，可以把它设成 `none`。前情摘要走独立的短请求：非流式、`reasoning_effort=none`、温度 0.3、默认 800 输出 token，最多 3 个并发，同样受生成路由的超时与保活保护。没配 `DEEPSEEK_API_KEY` 时仍然可以建项目、手写设定和正文，只是生成按钮禁用。所有生成受 200 次/小时的独立限流保护；这是防死循环的兜底，按正常写作速度（每章几分钟）远达不到。修改设置只影响最后一卷和后续卷，已建卷的范围与已写章节不会被重排或删除。
 
-**导出**：工作区右上角「导出 .md」把总纲、人物、卷纲、章纲和全部已写正文拼成一个 Markdown 文件下载。
+**导出**：工作区右上角「导出 .md」按卷输出卷纲和每段章纲（`## 第N卷卷纲`、`## 第N卷 第a–b章章纲`），正文按全书章号排序拼成一个 Markdown 文件下载。
 
-V1 的范围是「一部小说、第一卷、前 20 章、一次写一章」；批量续写、多卷切换、全文一致性检查留给 V1.5。
+V1.5 的范围是「多卷、每卷独立卷纲、每 20 章一段章纲、手动创建下一卷、一次写一章」。批量续写、跨卷全文一致性检查、自动收敛伏笔仍不在范围内。
 
 ## 本地跑（不需要 GPU）
 
@@ -462,16 +462,17 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | GET | `/api/drama/projects/:id/final/download` | 成片下载 |
 | GET | `/api/novels` | 小说摘要列表 + `{model, llmEnabled, ...}` 配置 |
 | POST | `/api/novels` | 新建小说，settings 字段见 `normalizeNovelSettings` |
-| GET | `/api/novels/:id` | 完整项目：settings、四个 artifact、章节、进度、stale 标记 |
-| PATCH | `/api/novels/:id` | 改书名 / settings；改每卷章数会重建章节槽位 |
+| GET | `/api/novels/:id` | 完整项目：settings、`volumes` / `currentVolume` / `currentSegmentFrom`、派生 artifact、章节、进度、stale 标记 |
+| PATCH | `/api/novels/:id` | 改书名 / settings / `currentVolume` / `currentSegmentFrom`；改每卷章数只调整最后一卷，不删有数据的章节 |
 | DELETE | `/api/novels/:id` | 删除项目 |
-| PATCH | `/api/novels/:id/artifacts/:key` | `{raw}` 手改 `outline` / `characters` / `volume` / `chapterPlan`；章纲保存后同步章节标题和细纲 |
+| POST | `/api/novels/:id/volumes` | 创建下一卷并切换；当前卷还没有卷纲、或达到 `settings.volumes` 时返回 409 |
+| PATCH | `/api/novels/:id/artifacts/:key` | `{raw, volume?, from?}` 手改 `outline` / `characters` / `volume` / `chapterPlan`；卷纲按 `volume` 定位，章纲按 `volume + from` 定位并只同步该段章节 |
 | GET | `/api/novels/:id/prompts` | 默认模板、项目覆盖、变量列表 |
 | PATCH | `/api/novels/:id/prompts` | `{node, template}`；template 为空 = 删除覆盖 |
-| PATCH | `/api/novels/:id/chapters/:index` | `{title?, plan?, content?, status?}`，`status` 支持 `draft` / `final` |
-| GET | `/api/novels/:id/context?node=chapter&chapter=N` | 本次实际会发送的完整消息链、字符数和估算 token |
-| POST | `/api/novels/:id/generate` | `{node, chapter?}`；`node` 为 `outline` / `characters` / `volume` / `chapterPlan` / `chapter`，同步返回生成结果 |
-| GET | `/api/novels/:id/export` | 下载拼好的 Markdown |
+| PATCH | `/api/novels/:id/chapters/:index` | `{title?, plan?, content?, status?}`，章号为全书全局编号，`status` 支持 `draft` / `final` |
+| GET | `/api/novels/:id/context?node=chapter&chapter=N&volume=V&from=F` | 本次实际会发送的完整消息链、字符数和估算 token；卷纲 / 章纲消息带 `volume/from/to` |
+| POST | `/api/novels/:id/generate` | `{node, chapter?, volume?, from?}`；`node` 为 `outline` / `characters` / `volume` / `chapterPlan` / `chapter`，同步返回生成结果 |
+| GET | `/api/novels/:id/export` | 下载按卷拼好的 Markdown |
 
 任务阶段：`queued → waking → uploading → submitting → generating → downloading → done`，异常时 `failed`，取消是 `canceled`。短剧项目另有一套状态：`draft → queued → running → assembling → done`，另有 `paused/failed/canceled`；重启后运行中的项目转 `paused`，不会自动烧 GPU。手动工作台的项目保持 `draft`，由 `stage` 推进：`storyboard → assets → prompts → external → videos`；点「合成成片」时项目短暂进入 `assembling`，成功后 `done`，失败则为 `failed` 并保留已回传的镜头。外部生成阶段仍可返回修改提示词；已回传视频的镜头提示词锁定，删除该镜视频后可改。合成成片存在 `/data/drama/final/<项目 id>.mp4`，回传镜头存在 `/data/drama/clips/<项目 id>/<镜头 id>.mp4`。
 
@@ -501,7 +502,8 @@ src/lib/drama.js       短剧项目状态机、持久化、重启对账、校验
 src/lib/drama-runner.js 逐镜生成、取消、失败重试、ffmpeg 合成
 src/lib/drama-schema.js 分镜 JSON 解析、夹取、镜头编辑校验（纯函数）
 src/lib/drama-refs.js  参考图分配、<Picture N> 提示词组装（纯函数）
-src/lib/novel.js       小说项目持久化、五阶段生成、上下文预览、Markdown 导出
+src/lib/novel.js       小说项目持久化、多卷/分段、五阶段生成、上下文预览、Markdown 导出
+src/lib/novel-model.js 小说卷/段的纯函数（范围、分段、章号对齐），避免循环依赖
 src/lib/novel-prompts.js 小说模板与变量、章纲表格解析、聊天式消息链重放（纯函数）
 src/lib/llm.js         DeepSeek 客户端（分镜走 JSON mode，小说正文走纯文本）
 src/lib/ffmpeg.js      ffprobe 探测、concat-copy、归一化重编（spawn、无 shell）

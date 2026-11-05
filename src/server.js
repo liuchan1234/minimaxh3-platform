@@ -365,8 +365,9 @@ const loginLimiter = createLimiter({ limit: 5, windowMs: 15 * 60 * 1000 });
 const uploadLimiter = createLimiter({ limit: 40, windowMs: 10 * 60 * 1000 });
 const jobLimiter = createLimiter({ limit: 60, windowMs: 60 * 60 * 1000 });
 const llmLimiter = createLimiter({ limit: 20, windowMs: 60 * 60 * 1000 });
-// One novel can legitimately call the model 20+ times in a session (outline,
-// cast, volume, 20 chapters), so this is a loop guard, not a budget.
+// One novel can legitimately call the model many times in a session (outline,
+// cast, each volume, each 20-chapter plan segment, every chapter). Writing 400
+// chapters takes hours, so 200/hour is a loop guard, not a realistic budget.
 const novelLimiter = createLimiter({ limit: 200, windowMs: 60 * 60 * 1000 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true, storage: r2Configured ? 'r2' : 'local' }));
@@ -1879,10 +1880,21 @@ app.delete('/api/novels/:id', requireAuth, async (req, res, next) => {
   }
 });
 
+app.post('/api/novels/:id/volumes', requireAuth, async (req, res, next) => {
+  try {
+    res.status(201).json({ project: await novels.createVolume(req.params.id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.patch('/api/novels/:id/artifacts/:key', requireAuth, async (req, res, next) => {
   try {
     res.json({
-      project: await novels.saveArtifact(req.params.id, req.params.key, req.body?.raw ?? '')
+      project: await novels.saveArtifact(req.params.id, req.params.key, req.body?.raw ?? '', {
+        volume: req.body?.volume ?? null,
+        from: req.body?.from ?? null
+      })
     });
   } catch (err) {
     next(err);
@@ -1919,7 +1931,9 @@ app.get('/api/novels/:id/context', requireAuth, (req, res, next) => {
   try {
     res.json(novels.context(req.params.id, {
       node: req.query.node ?? 'chapter',
-      chapter: req.query.chapter ? Number(req.query.chapter) : null
+      chapter: req.query.chapter ? Number(req.query.chapter) : null,
+      volume: req.query.volume ? Number(req.query.volume) : null,
+      from: req.query.from ? Number(req.query.from) : null
     }));
   } catch (err) {
     next(err);
@@ -1958,7 +1972,12 @@ app.post('/api/novels/:id/generate', requireAuth, async (req, res, next) => {
   try {
     const result = await novels.generate(req.params.id, req.body ?? {});
     stopHeartbeat();
-    console.log(`[novel] ${result.project.id.slice(0, 8)} ${req.body?.node ?? '?'} ${result.elapsedMs}ms`);
+    const target = [
+      req.body?.volume ? `vol=${req.body.volume}` : '',
+      req.body?.from ? `from=${req.body.from}` : '',
+      req.body?.chapter ? `ch=${req.body.chapter}` : ''
+    ].filter(Boolean).join(' ');
+    console.log(`[novel] ${result.project.id.slice(0, 8)} ${req.body?.node ?? '?'}${target ? ` ${target}` : ''} ${result.elapsedMs}ms`);
     finish(JSON.stringify(result));
   } catch (err) {
     stopHeartbeat();

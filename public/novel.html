@@ -66,6 +66,13 @@
       <div class="novel-layout">
         <aside class="novel-side card">
           <div class="card-head"><h2>创作进度</h2></div>
+          <div class="novel-volume-bar">
+            <label class="novel-volume-select">
+              <span class="muted tiny">卷</span>
+              <select id="novel-volume-select" aria-label="选择卷"></select>
+            </label>
+            <button id="novel-next-volume" class="btn ghost sm" type="button">下一卷</button>
+          </div>
           <nav id="novel-stepper" class="novel-stepper" aria-label="创作步骤"></nav>
           <div id="novel-chapters" class="novel-chapters"></div>
         </aside>
@@ -114,6 +121,7 @@
         <label class="field"><span>总字数（万）</span><input name="targetWordsWan" type="number" min="1" max="500" value="80"></label>
         <label class="field"><span>卷数</span><input name="volumes" type="number" min="1" max="30" value="8"></label>
         <label class="field"><span>每卷章数</span><input name="chaptersPerVolume" type="number" min="1" max="200" value="50"></label>
+        <label class="field"><span>每段章纲章数</span><input name="planSegmentSize" type="number" min="5" max="100" value="20"></label>
         <label class="field"><span>每章字数</span><input name="wordsPerChapter" type="number" min="500" max="20000" value="3000"></label>
       </div>
       <div class="novel-form-grid">

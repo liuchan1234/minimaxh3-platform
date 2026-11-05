@@ -5,6 +5,17 @@
 // the same assistant messages a chat window would keep, so "按照以上设定"
 // sees exactly the outlines, cast and previous chapters that came before.
 
+import {
+  activeVolume,
+  nextSegment,
+  planSegmentSize,
+  segmentAt,
+  segmentForChapter,
+  volumeForChapter,
+  volumeOf,
+  windowForChapter
+} from './novel-model.js';
+
 export const PROMPT_NODES = ['outline', 'characters', 'volume', 'chapterPlan', 'chapter'];
 
 export const PROMPT_VARIABLES = {
@@ -14,8 +25,14 @@ export const PROMPT_VARIABLES = {
     'pov', 'targetWordsWan', 'volumes', 'chaptersPerVolume', 'wordsPerChapter'
   ],
   characters: ['maxCharacters', 'volumes'],
-  volume: ['volume', 'volumes', 'chaptersPerVolume', 'partsPerVolume', 'chaptersPerPart', 'targetWordsWan'],
-  chapterPlan: ['fromChapter', 'toChapter', 'wordsPerChapter'],
+  volume: [
+    'volume', 'volumes', 'chaptersPerVolume', 'partsPerVolume', 'chaptersPerPart',
+    'targetWordsWan', 'volumeStartChapter', 'volumeEndChapter', 'volumeChapters'
+  ],
+  chapterPlan: [
+    'fromChapter', 'toChapter', 'wordsPerChapter',
+    'volume', 'volumeStartChapter', 'volumeEndChapter'
+  ],
   chapter: ['chapter', 'titleLine', 'words', 'plan', 'openingNote']
 };
 
@@ -53,6 +70,7 @@ export const DEFAULT_PROMPTS = {
 - 与大纲中的主线、爽点、感情线保持一致`,
 
   volume: `按照以上设定，这本小说共 {{volumes}} 卷，每卷 {{chaptersPerVolume}} 章，总字数约 {{targetWordsWan}} 万字。
+本卷为全书第 {{volumeStartChapter}}–{{volumeEndChapter}} 章（共 {{volumeChapters}} 章）。
 请重新生成第 {{volume}} 卷的大纲：
 
 - 本卷分为 {{partsPerVolume}} 个部分，每部分 {{chaptersPerPart}} 章
@@ -62,6 +80,7 @@ export const DEFAULT_PROMPTS = {
 - 与主线和其他卷的卷纲保持一致，不要另起支线`,
 
   chapterPlan: `按照以上设定，输出第 {{fromChapter}} 到第 {{toChapter}} 章的内容设定和爆款标题，以表格形式输出。
+本段属于第 {{volume}} 卷（全书第 {{volumeStartChapter}}–{{volumeEndChapter}} 章）。
 
 表格列：章、爆款标题、核心事件、冲突/爽点、出场人物、必须回收的伏笔、必须埋设的伏笔、结尾钩子、预计字数。
 
@@ -115,7 +134,10 @@ function chapterAt(project, index) {
 }
 
 /** Variables shared by one render pass. */
-export function novelVariables(project, { chapter = 1, chapterData = null } = {}) {
+export function novelVariables(
+  project,
+  { chapter = 1, chapterData = null, volume = null, from = null, to = null } = {}
+) {
   const settings = project.settings ?? {};
   const data = chapterData ?? chapterAt(project, chapter);
   const hooks = Array.isArray(settings.hooks) ? settings.hooks.filter(Boolean) : [];
@@ -127,6 +149,42 @@ export function novelVariables(project, { chapter = 1, chapterData = null } = {}
   const reference = trim(settings.reference);
   const taboos = trim(settings.taboos);
   const title = trim(data?.title);
+  const size = planSegmentSize(settings);
+
+  const targetVolume = volumeOf(project, volume ?? project.currentVolume) ?? activeVolume(project);
+  const volumeNumber = Math.max(1, Number(targetVolume?.number) || Number(volume) || 1);
+  const volumeStartChapter = Math.max(
+    1,
+    Number(targetVolume?.startChapter) || ((volumeNumber - 1) * chaptersPerVolume + 1)
+  );
+  const volumeEndChapter = Math.max(
+    volumeStartChapter,
+    Number(targetVolume?.endChapter) || (volumeNumber * chaptersPerVolume)
+  );
+  const volumeChapters = volumeEndChapter - volumeStartChapter + 1;
+
+  let fromChapter;
+  let toChapter;
+  const explicitFrom = Number(from);
+  if (Number.isFinite(explicitFrom) && explicitFrom > 0) {
+    fromChapter = Math.round(explicitFrom);
+    const explicitTo = Number(to);
+    toChapter = Number.isFinite(explicitTo) && explicitTo >= fromChapter
+      ? Math.round(explicitTo)
+      : Math.min(volumeEndChapter, fromChapter + size - 1);
+  } else if (targetVolume) {
+    const selected = segmentAt(targetVolume, project.currentSegmentFrom);
+    const next = nextSegment(targetVolume, size);
+    const segment = selected
+      ?? (next && next.from === Number(project.currentSegmentFrom) ? next : null)
+      ?? targetVolume.segments?.[0]
+      ?? next;
+    fromChapter = segment?.from ?? volumeStartChapter;
+    toChapter = segment?.to ?? Math.min(volumeEndChapter, fromChapter + size - 1);
+  } else {
+    fromChapter = Math.max(1, Number(project.artifacts?.chapterPlan?.from) || 1);
+    toChapter = Math.max(fromChapter, Number(project.artifacts?.chapterPlan?.to) || 20);
+  }
 
   return {
     genre: trim(settings.genre).replace(/类$/, '') || '职场',
@@ -155,9 +213,12 @@ export function novelVariables(project, { chapter = 1, chapterData = null } = {}
     partsPerVolume,
     chaptersPerPart: Math.ceil(chaptersPerVolume / partsPerVolume),
     wordsPerChapter: Math.max(500, Number(settings.wordsPerChapter) || 3000),
-    volume: Math.max(1, Number(project.artifacts?.volume?.volume) || 1),
-    fromChapter: Math.max(1, Number(project.artifacts?.chapterPlan?.from) || 1),
-    toChapter: Math.max(1, Number(project.artifacts?.chapterPlan?.to) || 20),
+    volume: volumeNumber,
+    volumeStartChapter,
+    volumeEndChapter,
+    volumeChapters,
+    fromChapter,
+    toChapter,
     chapter: Math.max(1, Number(chapter) || 1),
     titleLine: title ? `《${title}》` : '',
     words: Math.max(500, Number(settings.wordsPerChapter) || 3000),
@@ -218,13 +279,14 @@ ${trim(chapter?.content)}`
 export function buildNovelMessages(
   project,
   node,
-  { chapter = null, recentChapters = DEFAULT_RECENT_CHAPTERS } = {}
+  { chapter = null, recentChapters = DEFAULT_RECENT_CHAPTERS, volume = null, from = null, to = null } = {}
 ) {
   if (!PROMPT_NODES.includes(node)) throw new Error(`未知节点：${node}`);
   const messages = [];
   const say = (role, content, meta = {}) => {
     if (trim(content)) messages.push({ role, content: String(content), ...meta });
   };
+  const size = planSegmentSize(project.settings);
 
   const baseVars = novelVariables(project);
   say('user', promptFor(project, 'outline', baseVars), { node: 'outline' });
@@ -235,17 +297,162 @@ export function buildNovelMessages(
   if (node === 'characters') return messages;
 
   say('assistant', project.artifacts?.characters?.raw, { node: 'characters' });
-  say('user', promptFor(project, 'volume', baseVars), { node: 'volume' });
-  if (node === 'volume') return messages;
-
-  say('assistant', project.artifacts?.volume?.raw, { node: 'volume' });
-  say('user', promptFor(project, 'chapterPlan', baseVars), { node: 'chapterPlan' });
-  if (node === 'chapterPlan') return messages;
-
-  say('assistant', project.artifacts?.chapterPlan?.raw, { node: 'chapterPlan' });
-  if (node !== 'chapter') return messages;
 
   const target = Math.max(1, Number(chapter) || 1);
+  let targetVolume = null;
+  if (node === 'chapter') {
+    targetVolume = volumeForChapter(project, target) ?? activeVolume(project);
+  } else if (node === 'volume' || node === 'chapterPlan') {
+    targetVolume = volumeOf(project, volume ?? project.currentVolume) ?? activeVolume(project);
+  }
+
+  if (node === 'volume') {
+    // Volume N>1 hands off from the previous volume: its outline plus the last
+    // segment of its chapter plan. Earlier volumes are not replayed.
+    if (targetVolume && targetVolume.number > 1) {
+      const previous = volumeOf(project, targetVolume.number - 1);
+      const lastSegment = previous?.segments?.at(-1) ?? null;
+      if (previous) {
+        const previousVars = novelVariables(project, {
+          volume: previous.number,
+          from: lastSegment?.from ?? null,
+          to: lastSegment?.to ?? null
+        });
+        say('user', promptFor(project, 'volume', previousVars), {
+          node: 'volume',
+          volume: previous.number
+        });
+        say('assistant', previous.outline?.raw, { node: 'volume', volume: previous.number });
+      }
+      if (lastSegment) {
+        const segmentVars = novelVariables(project, {
+          volume: previous.number,
+          from: lastSegment.from,
+          to: lastSegment.to
+        });
+        say('user', promptFor(project, 'chapterPlan', segmentVars), {
+          node: 'chapterPlan',
+          volume: previous.number,
+          from: lastSegment.from,
+          to: lastSegment.to
+        });
+        say('assistant', lastSegment.raw, {
+          node: 'chapterPlan',
+          volume: previous.number,
+          from: lastSegment.from,
+          to: lastSegment.to
+        });
+      }
+    }
+    const vars = novelVariables(project, { volume: targetVolume?.number ?? null });
+    say('user', promptFor(project, 'volume', vars), { node: 'volume', volume: vars.volume });
+    return messages;
+  }
+
+  if (node === 'chapterPlan') {
+    let segment = null;
+    if (targetVolume) {
+      const wanted = Number(from);
+      if (Number.isFinite(wanted) && wanted > 0) {
+        segment = segmentAt(targetVolume, wanted);
+        if (!segment) {
+          const next = nextSegment(targetVolume, size);
+          if (next && next.from === Math.round(wanted)) segment = next;
+        }
+      }
+      if (!segment) {
+        const next = nextSegment(targetVolume, size);
+        segment = segmentAt(targetVolume, project.currentSegmentFrom)
+          ?? (next && next.from === Number(project.currentSegmentFrom) ? next : null)
+          ?? targetVolume.segments?.[0]
+          ?? next;
+      }
+    }
+
+    const volumeVars = novelVariables(project, { volume: targetVolume?.number ?? null });
+    say('user', promptFor(project, 'volume', volumeVars), {
+      node: 'volume',
+      volume: volumeVars.volume
+    });
+    say('assistant', targetVolume?.outline?.raw, {
+      node: 'volume',
+      volume: volumeVars.volume
+    });
+
+    // At most the two segments immediately before this one; later or much
+    // older segments would add cost without improving continuity much.
+    const startFrom = segment?.from ?? Number.POSITIVE_INFINITY;
+    const previousSegments = (targetVolume?.segments ?? [])
+      .filter((item) => item.from < startFrom && trim(item.raw))
+      .sort((a, b) => a.from - b.from)
+      .slice(-2);
+    for (const item of previousSegments) {
+      const vars = novelVariables(project, {
+        volume: targetVolume.number,
+        from: item.from,
+        to: item.to
+      });
+      say('user', promptFor(project, 'chapterPlan', vars), {
+        node: 'chapterPlan',
+        volume: targetVolume.number,
+        from: item.from,
+        to: item.to
+      });
+      say('assistant', item.raw, {
+        node: 'chapterPlan',
+        volume: targetVolume.number,
+        from: item.from,
+        to: item.to
+      });
+    }
+
+    const vars = novelVariables(project, {
+      volume: targetVolume?.number ?? null,
+      from: segment?.from ?? null,
+      to: segment?.to ?? null
+    });
+    say('user', promptFor(project, 'chapterPlan', vars), {
+      node: 'chapterPlan',
+      volume: vars.volume,
+      from: vars.fromChapter,
+      to: vars.toChapter
+    });
+    return messages;
+  }
+
+  if (node !== 'chapter') return messages;
+
+  const storedSegment = targetVolume ? segmentForChapter(targetVolume, target) : null;
+  const window = storedSegment ?? (targetVolume ? windowForChapter(targetVolume, target, size) : null);
+  const volumeVars = novelVariables(project, { volume: targetVolume?.number ?? null });
+  say('user', promptFor(project, 'volume', volumeVars), {
+    node: 'volume',
+    volume: volumeVars.volume
+  });
+  say('assistant', targetVolume?.outline?.raw, {
+    node: 'volume',
+    volume: volumeVars.volume
+  });
+  const segmentVars = window
+    ? novelVariables(project, {
+        volume: targetVolume?.number ?? null,
+        from: window.from,
+        to: window.to
+      })
+    : volumeVars;
+  say('user', promptFor(project, 'chapterPlan', segmentVars), {
+    node: 'chapterPlan',
+    volume: segmentVars.volume,
+    from: window?.from ?? null,
+    to: window?.to ?? null
+  });
+  say('assistant', storedSegment?.raw, {
+    node: 'chapterPlan',
+    volume: segmentVars.volume,
+    from: storedSegment?.from ?? null,
+    to: storedSegment?.to ?? null
+  });
+
   const previous = (project.chapters ?? [])
     .filter((item) => item.index < target && trim(item.content))
     .sort((a, b) => a.index - b.index);
