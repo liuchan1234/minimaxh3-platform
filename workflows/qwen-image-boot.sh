@@ -38,15 +38,17 @@ if torch.cuda.is_available():
           "vram", round(torch.cuda.get_device_properties(0).total_memory / 2**30, 1), "GiB")
 PY
 
-# The four files the Qwen-Image workflow loads. They live on the shared volume
-# so this pod never downloads them itself; a missing file is logged loudly here
+# The files both Qwen-Image workflows load. They live on the shared volume so
+# this pod never downloads them itself; a missing file is logged loudly here
 # instead of surfacing later as a ComfyUI "value not in list" error.
 MISSING=""
 for f in \
   "$V/models/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors" \
   "$V/models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors" \
   "$V/models/vae/qwen_image_vae.safetensors" \
-  "$V/models/loras/Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors"; do
+  "$V/models/loras/Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors" \
+  "$V/models/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors" \
+  "$V/models/loras/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors"; do
   if [ -s "$f" ]; then
     echo "MODEL OK $(du -h "$f" | cut -f1) $f"
   else

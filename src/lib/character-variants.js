@@ -216,6 +216,14 @@ export function defaultPlanVariant(source = {}) {
     requiredViews: cleanViews(source.requiredViews),
     libraryVariantId: source.libraryVariantId ? String(source.libraryVariantId) : null,
     approvedImageId: source.approvedImageId ?? null,
+    // Reference still for Qwen-Image-Edit. An explicit id pins one picture;
+    // `referenceDisabled` means "never use a reference for this look", which is
+    // different from the default (auto: reuse the default look's approved
+    // still when generating another look).
+    referenceImageId: source.referenceDisabled
+      ? null
+      : (source.referenceImageId ? String(source.referenceImageId) : null),
+    referenceDisabled: Boolean(source.referenceDisabled),
     promptOverride: clean(source.promptOverride, 4000) || undefined,
     usedInShots: [...new Set((Array.isArray(source.usedInShots) ? source.usedInShots : [])
       .map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b)
@@ -235,6 +243,14 @@ export function normalizePlanVariant(source = {}) {
     requiredViews: cleanViews(source.requiredViews),
     libraryVariantId: source.libraryVariantId ? String(source.libraryVariantId) : null,
     approvedImageId: source.approvedImageId ?? null,
+    // Reference still for Qwen-Image-Edit. An explicit id pins one picture;
+    // `referenceDisabled` means "never use a reference for this look", which is
+    // different from the default (auto: reuse the default look's approved
+    // still when generating another look).
+    referenceImageId: source.referenceDisabled
+      ? null
+      : (source.referenceImageId ? String(source.referenceImageId) : null),
+    referenceDisabled: Boolean(source.referenceDisabled),
     promptOverride: clean(source.promptOverride, 4000) || undefined,
     usedInShots: [...new Set((Array.isArray(source.usedInShots) ? source.usedInShots : [])
       .map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b)
@@ -274,6 +290,8 @@ export function normalizePlanVariants(subject = {}) {
         // top-level mirror (which is itself derived from it). Using the mirror
         // here would resurrect a prompt or approval that was just cleared.
         approvedImageId: variant.approvedImageId,
+        referenceImageId: variant.referenceImageId,
+        referenceDisabled: variant.referenceDisabled,
         promptOverride: variant.promptOverride,
         usedInShots: mergeShotNumbers(fallback.usedInShots, variant.usedInShots)
       });
@@ -307,6 +325,8 @@ export function mergePlanVariant(target, source) {
   if (!merged.sheet && source.sheet) merged.sheet = true;
   if (!merged.libraryVariantId && source.libraryVariantId) merged.libraryVariantId = source.libraryVariantId;
   if (!merged.approvedImageId && source.approvedImageId) merged.approvedImageId = source.approvedImageId;
+  if (!merged.referenceImageId && source.referenceImageId) merged.referenceImageId = source.referenceImageId;
+  if (source.referenceDisabled) merged.referenceDisabled = true;
   if (!merged.promptOverride && source.promptOverride) merged.promptOverride = source.promptOverride;
   merged.usedInShots = mergeShotNumbers(merged.usedInShots, source.usedInShots);
   return merged;

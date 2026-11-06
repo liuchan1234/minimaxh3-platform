@@ -1019,6 +1019,98 @@ test('资产库后加的造型自动进入已有项目，未使用不拦截', as
   await cleanup();
 });
 
+test('造型参考图三态：自动/关闭/指定，并同步最终提示词', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏念薇' });
+  const project = await projectWithCast({ drama, characters, character });
+  const defaultImageId = characters.get(character.id).images[0].id;
+  await drama.approveAssetImage(project, 'character:苏念薇', defaultImageId);
+
+  const look = await characters.ensureVariant(character.id, {
+    label: '古装官服',
+    description: '仙界青灰色官服'
+  });
+  const temp = path.join(characters.store.path('characters', '.tmp'), '官服.png');
+  await fsp.writeFile(temp, PNG);
+  const lookImage = await characters.addImageFromPath(character.id, temp, '官服.png', {
+    variantId: look.id
+  });
+  const lookImageId = lookImage.id;
+  assert.equal(characters.get(character.id).images.at(-1).variantId, look.id);
+
+  await drama.refreshAssets(project);
+  const findLook = () => drama.assetPlanView(project).subjects[0].variants
+    .find((row) => row.variantLabel === '古装官服');
+
+  // Default: a named look borrows the default look's approved still.
+  let row = findLook();
+  assert.equal(row.referenceMode, 'auto');
+  assert.equal(row.referenceAutoImageId, defaultImageId);
+  assert.equal(row.referenceEffectiveImageId, defaultImageId);
+  assert.equal(row.imagePromptMode, 'edit');
+  assert.match(row.imagePromptFinal, /同一张脸/);
+  assert.match(row.imagePromptFinal, /古装官服/);
+
+  const defaultRow = drama.assetPlanView(project).subjects[0].variants
+    .find((item) => item.variantLabel === '');
+  assert.equal(defaultRow.referenceMode, 'none');
+  assert.equal(defaultRow.imagePromptMode, 'text');
+
+  // Explicitly off: plain text-to-image, no edit instruction in the prompt.
+  await drama.saveAssetReference(project, 'character:苏念薇', 'none', '古装官服');
+  row = findLook();
+  assert.equal(row.referenceMode, 'disabled');
+  assert.equal(row.referenceEffectiveImageId, null);
+  assert.equal(row.imagePromptMode, 'text');
+  assert.doesNotMatch(row.imagePromptFinal, /同一张脸/);
+
+  // Manual: pin any still of the same character.
+  await drama.saveAssetReference(project, 'character:苏念薇', lookImageId, '古装官服');
+  row = findLook();
+  assert.equal(row.referenceMode, 'manual');
+  assert.equal(row.referenceImageId, lookImageId);
+  assert.equal(row.referenceEffectiveImageId, lookImageId);
+  assert.equal(row.imagePromptMode, 'edit');
+
+  await assert.rejects(
+    () => drama.saveAssetReference(project, 'character:苏念薇', 'not-this-character', '古装官服'),
+    (err) => err.status === 400 && /不属于该角色/.test(err.message)
+  );
+  await assert.rejects(
+    () => drama.saveAssetReference(project, 'character:苏念薇', lookImageId, '不存在的造型'),
+    (err) => err.status === 404
+  );
+
+  // Back to auto.
+  await drama.saveAssetReference(project, 'character:苏念薇', '', '古装官服');
+  row = findLook();
+  assert.equal(row.referenceMode, 'auto');
+  assert.equal(row.referenceEffectiveImageId, defaultImageId);
+
+  // A manually pinned still that is later deleted must not stay dangling.
+  await drama.saveAssetReference(project, 'character:苏念薇', lookImageId, '古装官服');
+  await characters.removeImage(character.id, lookImageId);
+  await drama.refreshAssets(project);
+  const planLook = project.assetPlan.subjects[0].variants.find((item) => item.label === '古装官服');
+  assert.equal(planLook.referenceImageId, null);
+  assert.equal(findLook().referenceMode, 'auto');
+  await cleanup();
+});
+
+test('场景/道具不能设置参考图', async () => {
+  const { drama, cleanup } = await setup();
+  const board = storyboard([shot({ characterIds: [], dialogueLines: [] })]);
+  board.assetPlan = {
+    subjects: [{ key: 'scene:办公室', kind: 'scene', name: '办公室', usedInShots: [1] }]
+  };
+  const project = await drama.create({ story: '故事', storyboard: board });
+  await assert.rejects(
+    () => drama.saveAssetReference(project, 'scene:办公室', 'none'),
+    (err) => err.status === 400 && /只用于角色造型/.test(err.message)
+  );
+  await cleanup();
+});
+
 test('换绑资产或删掉采用图都会清空采用', async () => {
   const { drama, characters, cleanup } = await setup();
   const character = await addCharacterMedia(characters, { name: '苏晚' });

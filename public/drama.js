@@ -21,6 +21,7 @@ import {
 } from './drama-flow.js';
 import {
   DEFAULT_VARIANT_ID,
+  DEFAULT_VARIANT_LABEL,
   activeVariantId,
   collectShotVariants,
   normalizeVariantLabel,
@@ -31,6 +32,14 @@ import {
   subjectInShot,
   variantDisplayLabel
 } from './variant-ui.js';
+import {
+  categoryOptions,
+  defaultReferenceImage,
+  folderSummary,
+  isActiveJob,
+  jobRows,
+  referenceChoices
+} from './look-studio-ui.js';
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
@@ -110,7 +119,24 @@ const state = {
   assetTab: {},
   // Qwen asset-image tasks for the open project (server-side queue mirror).
   imageTasks: [],
-  imageSig: ''
+  imageSig: '',
+  // Library folders: expanded ids survive every innerHTML re-render.
+  openCharFolders: new Set(),
+  // Look studio: one open panel at a time; form values live here so polling
+  // and reloads never wipe what the user is typing.
+  lookCategories: [],
+  lookJobs: [],
+  lookPollTimer: null,
+  look: {
+    characterId: '',
+    categoryId: '',
+    prompt: '',
+    variantLabel: '',
+    description: '',
+    referenceImageId: '',
+    error: '',
+    busy: ''
+  }
 };
 
 const newId = () => (globalThis.crypto?.randomUUID
@@ -360,6 +386,7 @@ function showScreen(screen) {
   $('drama-list-view').classList.toggle('hidden', screen !== 'list');
   $('drama-library-view').classList.toggle('hidden', screen !== 'library');
   $('drama-detail').classList.toggle('hidden', screen !== 'project');
+  if (screen !== 'library') stopLookPolling();
   window.scrollTo(0, 0);
 }
 
@@ -367,6 +394,7 @@ function openLibrary() {
   showScreen('library');
   renderCharacters();
   $('characters-back').focus();
+  if (state.look.characterId) refreshLookPanel();
 }
 
 function closeLibrary() {
@@ -588,6 +616,19 @@ function setCharacters(list) {
   for (const id of [...state.selected]) {
     if (!list.some((character) => character.id === id)) state.selected.delete(id);
   }
+  const open = state.look.characterId
+    ? list.find((character) => character.id === state.look.characterId)
+    : null;
+  if (state.look.characterId && !open) {
+    stopLookPolling();
+    state.look.characterId = '';
+    state.lookJobs = [];
+  } else if (open) {
+    const stillThere = (open.images ?? []).some(
+      (image) => image.id === state.look.referenceImageId
+    );
+    if (!stillThere) state.look.referenceImageId = defaultReferenceImage(open)?.id ?? '';
+  }
   const sig = characterSig(list);
   if (sig !== state.charSig) {
     state.charSig = sig;
@@ -680,27 +721,429 @@ function renderCharacters() {
           <input type="file" accept="${AUDIO_ACCEPT}" hidden data-char-audio-add="${escapeHtml(character.id)}">
         </label>
       </div>` : '';
-    const countLabel = looks
-      ? `${looks.length} 个造型 · ${character.images.length} 张图`
-      : `${character.images.length} / ${max} 张`;
+    const folder = character.folder || character.id;
+    const open = state.openCharFolders.has(character.id);
+    const lookBusy = state.look.characterId === character.id
+      && state.lookJobs.some((job) => isActiveJob(job));
     return `
-      <div class="character-card" data-char-id="${escapeHtml(character.id)}">
-        <div class="character-head">
+      <details class="char-folder" data-char-id="${escapeHtml(character.id)}"${open ? ' open' : ''}>
+        <summary class="char-folder-head">
+          <span class="folder-caret" aria-hidden="true"></span>
           <b>${escapeHtml(character.name)}</b>
           <span class="kind-badge ${escapeHtml(kind)}">${escapeHtml(KIND_LABEL[kind] ?? kind)}</span>
           ${sheet}
-          <span class="muted tiny">${countLabel}</span>
+          <span class="muted tiny">${escapeHtml(folderSummary(character))}</span>
+          ${lookBusy ? '<span class="status-chip busy">换装生成中</span>' : ''}
+          <code class="folder-name" title="磁盘目录">${escapeHtml(folder)}</code>
+        </summary>
+        <div class="char-folder-body">
+          ${kind === 'character' && character.voice ? `<p class="tiny muted">声音：${escapeHtml(character.voice)}</p>` : ''}
+          ${body}
+          ${audioBlock}
+          ${kind === 'character' ? lookStudioHtml(character) : ''}
+          <div class="job-actions">
+            <button class="ghost small" type="button" data-char-edit="${escapeHtml(character.id)}">改资料</button>
+            <button class="ghost small" type="button" data-char-delete="${escapeHtml(character.id)}">删除</button>
+          </div>
         </div>
-        ${kind === 'character' && character.voice ? `<p class="tiny muted">声音：${escapeHtml(character.voice)}</p>` : ''}
-        ${body}
-        ${audioBlock}
-        <div class="job-actions">
-          <button class="ghost small" type="button" data-char-edit="${escapeHtml(character.id)}">改资料</button>
-          <button class="ghost small" type="button" data-char-delete="${escapeHtml(character.id)}">删除</button>
+      </details>
+    `;
+  }).join('');
+}
+
+// ------------------------------------------------------------ look studio
+
+function lookStudioHtml(character) {
+  const id = character.id;
+  if (state.look.characterId !== id) {
+    const enabled = Boolean(
+      state.config?.drama?.lookStudio?.enabled ?? state.config?.drama?.imageEdit
+    );
+    return `
+      <div class="look-studio-launch">
+        <button class="btn ghost sm" type="button" data-look-open="${escapeHtml(id)}"${enabled ? '' : ' disabled'}>✨ 换装生成</button>
+        ${enabled ? '' : '<span class="muted tiny">服务端未配置参考图生图</span>'}
+      </div>
+    `;
+  }
+
+  const look = state.look;
+  const editEnabled = Boolean(
+    state.config?.drama?.lookStudio?.enabled ?? state.config?.drama?.imageEdit
+  );
+  const llmEnabled = Boolean(state.config?.drama?.llm);
+  const categories = categoryOptions(state.lookCategories);
+  const selectedId = look.categoryId || categories[0]?.value || '';
+  const selectedCategory = state.lookCategories.find((item) => item.id === selectedId);
+  const choices = referenceChoices(character, VIEW_LABEL);
+  const referenceId = look.referenceImageId
+    || choices.find((choice) => choice.selected)?.id
+    || '';
+  const busy = Boolean(look.busy);
+  const activeJob = state.lookJobs.some((job) => isActiveJob(job));
+  const canGenerate = editEnabled && choices.length && look.prompt.trim() && !busy && !activeJob;
+  const options = categories.length
+    ? categories.map((option) => `
+        <option value="${escapeHtml(option.value)}"${option.value === selectedId ? ' selected' : ''}>${escapeHtml(option.label)}</option>
+      `).join('')
+    : '<option value="">（分类加载中）</option>';
+
+  return `
+    <div class="look-studio" data-look-for="${escapeHtml(id)}">
+      <div class="look-studio-head">
+        <b>✨ 换装生成</b>
+        <button class="ghost small" type="button" data-look-close>收起</button>
+      </div>
+      <div class="look-category-row">
+        <select data-look-category aria-label="换装分类">${options}</select>
+        <button class="ghost small" type="button" data-look-category-add>＋ 新建分类</button>
+        ${selectedCategory?.custom ? '<button class="ghost small danger" type="button" data-look-category-del>删除分类</button>' : ''}
+        ${llmEnabled
+          ? `<button class="btn ghost sm" type="button" data-look-random${busy ? ' disabled' : ''}>${look.busy === 'prompt' ? '创作中…' : '🎲 随机提示词'}</button>`
+          : '<span class="muted tiny">LLM 未配置，可手写提示词</span>'}
+      </div>
+      <label class="look-field">造型标签
+        <input type="text" maxlength="40" data-look-label value="${escapeHtml(look.variantLabel)}" placeholder="如 月下仙子">
+      </label>
+      <label class="look-field">造型描述
+        <textarea rows="2" maxlength="600" data-look-desc placeholder="这套造型的整体感觉">${escapeHtml(look.description)}</textarea>
+      </label>
+      <label class="look-field">生成提示词
+        <textarea rows="3" maxlength="1000" data-look-prompt placeholder="服装、发型、妆容、配饰、颜色……">${escapeHtml(look.prompt)}</textarea>
+      </label>
+      <div class="look-refs">
+        <span class="muted tiny">参考图（优先角色板）</span>
+        ${choices.length
+          ? `<div class="look-ref-list">${choices.map((choice) => `
+              <label class="look-ref${choice.id === referenceId ? ' active' : ''}">
+                <input type="radio" name="look-ref-${escapeHtml(id)}" value="${escapeHtml(choice.id)}" data-look-ref${choice.id === referenceId ? ' checked' : ''}>
+                <img src="${escapeHtml(choice.url)}" alt="${escapeHtml(choice.label)}" loading="lazy">
+                <span class="tiny">${escapeHtml(choice.label)}</span>
+              </label>
+            `).join('')}</div>`
+          : '<p class="tiny muted">这个角色还没有图片，请先上传一张定妆图。</p>'}
+      </div>
+      <div class="look-actions">
+        <button class="btn sm" type="button" data-look-generate${canGenerate ? '' : ' disabled'}>${look.busy === 'generate' ? '提交中…' : '生成预览'}</button>
+        <span class="muted tiny">六视图角色板 · 1056×1584 · 确认后再保存</span>
+      </div>
+      <p class="error" data-look-error>${escapeHtml(look.error)}</p>
+      <div class="look-job-list" data-look-jobs>${lookJobsHtml()}</div>
+    </div>
+  `;
+}
+
+function lookJobsHtml() {
+  const rows = jobRows(state.lookJobs, 5);
+  if (!rows.length) {
+    return '<p class="muted tiny">还没有生成任务。先随机/手写提示词，再点「生成预览」。</p>';
+  }
+  return rows.map((row) => {
+    const text = escapeHtml(row.text);
+    if (row.canSave) {
+      return `
+        <div class="look-job done">
+          <div class="look-job-head">
+            <span class="status-chip">${text}</span>
+            <button class="ghost small" type="button" data-look-discard="${escapeHtml(row.id)}">丢弃</button>
+          </div>
+          <a class="look-preview" href="${escapeHtml(row.previewUrl)}" target="_blank" rel="noopener">
+            <img src="${escapeHtml(row.previewUrl)}" alt="换装预览" loading="lazy">
+          </a>
+          <div class="job-actions">
+            <button class="btn sm" type="button" data-look-save="${escapeHtml(row.id)}">保存到角色文件夹</button>
+            <button class="ghost small" type="button" data-look-regen>重新生成</button>
+          </div>
         </div>
+      `;
+    }
+    if (row.active) {
+      return `
+        <div class="look-job ${escapeHtml(row.status)}">
+          <div class="look-job-head">
+            <span class="status-chip busy">${text}</span>
+            <button class="ghost small" type="button" data-look-discard="${escapeHtml(row.id)}">取消</button>
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div class="look-job ${escapeHtml(row.status)}">
+        <span class="muted tiny">${text}</span>
+        ${row.status === 'saved' ? '' : `<button class="ghost small" type="button" data-look-discard="${escapeHtml(row.id)}">清除</button>`}
       </div>
     `;
   }).join('');
+}
+
+function lookPanelNode(id = state.look.characterId) {
+  return id
+    ? document.querySelector(`.look-studio[data-look-for="${id}"]`)
+    : null;
+}
+
+/** Update only the job list so polling never steals focus from the editor. */
+function refreshLookJobs(id = state.look.characterId) {
+  const panel = lookPanelNode(id);
+  if (!panel) return;
+  const area = panel.querySelector('[data-look-jobs]');
+  if (area) area.innerHTML = lookJobsHtml();
+  const generate = panel.querySelector('[data-look-generate]');
+  if (generate) {
+    const character = state.characters.find((item) => item.id === id);
+    const choices = referenceChoices(character ?? {}, VIEW_LABEL);
+    const editEnabled = Boolean(
+      state.config?.drama?.lookStudio?.enabled ?? state.config?.drama?.imageEdit
+    );
+    generate.disabled = !editEnabled
+      || !choices.length
+      || !state.look.prompt.trim()
+      || Boolean(state.look.busy)
+      || state.lookJobs.some((job) => isActiveJob(job));
+  }
+}
+
+async function ensureLookCategories() {
+  if (state.lookCategories.length) return state.lookCategories;
+  const data = await api('/api/look-categories');
+  state.lookCategories = Array.isArray(data.categories) ? data.categories : [];
+  return state.lookCategories;
+}
+
+async function reloadLookJobs(id) {
+  const data = await api(`/api/characters/${id}/look-jobs`);
+  if (state.look.characterId !== id) return;
+  state.lookJobs = Array.isArray(data.jobs) ? data.jobs : [];
+}
+
+async function openLookStudio(id) {
+  const character = state.characters.find((item) => item.id === id);
+  if (!character) return;
+  const switching = state.look.characterId !== id;
+  state.look.characterId = id;
+  state.openCharFolders.add(id);
+  if (switching) {
+    Object.assign(state.look, {
+      categoryId: '',
+      prompt: '',
+      variantLabel: '',
+      description: '',
+      referenceImageId: '',
+      error: '',
+      busy: ''
+    });
+    state.lookJobs = [];
+  }
+  renderCharacters();
+  try {
+    await ensureLookCategories();
+    if (state.look.characterId !== id) return;
+    if (!state.look.categoryId) state.look.categoryId = state.lookCategories[0]?.id ?? '';
+    if (!state.look.referenceImageId) {
+      state.look.referenceImageId = defaultReferenceImage(character)?.id ?? '';
+    }
+    await reloadLookJobs(id);
+  } catch (err) {
+    state.look.error = err.message;
+  }
+  if (state.look.characterId !== id) return;
+  renderCharacters();
+  scheduleLookPoll();
+}
+
+async function refreshLookPanel() {
+  const id = state.look.characterId;
+  if (!id) return;
+  try {
+    await reloadLookJobs(id);
+  } catch (err) {
+    state.look.error = err.message;
+  }
+  if (state.look.characterId !== id) return;
+  renderCharacters();
+  scheduleLookPoll();
+}
+
+function closeLookStudio() {
+  stopLookPolling();
+  state.look.characterId = '';
+  state.look.error = '';
+  renderCharacters();
+}
+
+function stopLookPolling() {
+  if (state.lookPollTimer) {
+    clearTimeout(state.lookPollTimer);
+    state.lookPollTimer = null;
+  }
+}
+
+function scheduleLookPoll() {
+  stopLookPolling();
+  if (!state.look.characterId || state.screen !== 'library') return;
+  if (!state.lookJobs.some((job) => isActiveJob(job))) return;
+  state.lookPollTimer = setTimeout(pollLookJobs, 1500);
+}
+
+async function pollLookJobs() {
+  state.lookPollTimer = null;
+  const id = state.look.characterId;
+  if (!id || state.screen !== 'library') return;
+  try {
+    await reloadLookJobs(id);
+    refreshLookJobs(id);
+  } catch {
+    /* keep the previous list; the next tick retries */
+  }
+  if (state.look.characterId === id) scheduleLookPoll();
+}
+
+async function randomLookPrompt() {
+  const look = state.look;
+  const id = look.characterId;
+  if (!id || !look.categoryId || look.busy) return;
+  look.busy = 'prompt';
+  look.error = '';
+  renderCharacters();
+  try {
+    const data = await api(`/api/characters/${id}/look-prompt`, {
+      method: 'POST',
+      body: { categoryId: look.categoryId }
+    });
+    look.variantLabel = data.variantLabel ?? '';
+    look.description = data.description ?? '';
+    look.prompt = data.prompt ?? '';
+  } catch (err) {
+    look.error = err.message;
+  } finally {
+    look.busy = '';
+    if (state.look.characterId === id) renderCharacters();
+  }
+}
+
+async function generateLook() {
+  const look = state.look;
+  const id = look.characterId;
+  if (!id || look.busy) return;
+  if (!look.prompt.trim()) {
+    look.error = '先生成或填写提示词';
+    renderCharacters();
+    return;
+  }
+  look.busy = 'generate';
+  look.error = '';
+  renderCharacters();
+  try {
+    const data = await api(`/api/characters/${id}/look-jobs`, {
+      method: 'POST',
+      body: {
+        categoryId: look.categoryId,
+        prompt: look.prompt,
+        variantLabel: look.variantLabel,
+        description: look.description,
+        referenceImageId: look.referenceImageId
+      }
+    });
+    state.lookJobs = [
+      data.job,
+      ...state.lookJobs.filter((job) => job.id !== data.job.id)
+    ];
+  } catch (err) {
+    look.error = err.message;
+  } finally {
+    if (state.look.characterId === id) {
+      look.busy = '';
+      renderCharacters();
+      scheduleLookPoll();
+    }
+  }
+}
+
+async function saveLookJob(jobId) {
+  const look = state.look;
+  const id = look.characterId;
+  if (!id || look.busy) return;
+  look.busy = 'save';
+  look.error = '';
+  renderCharacters();
+  try {
+    await api(`/api/characters/${id}/look-jobs/${jobId}/save`, {
+      method: 'POST',
+      body: { variantLabel: look.variantLabel, description: look.description }
+    });
+    await reloadCharacters();
+    await reloadLookJobs(id);
+    if (state.look.characterId === id) {
+      look.prompt = '';
+      look.variantLabel = '';
+      look.description = '';
+    }
+    toast('已保存到角色文件夹');
+  } catch (err) {
+    look.error = err.message;
+  } finally {
+    if (state.look.characterId === id) {
+      look.busy = '';
+      renderCharacters();
+      scheduleLookPoll();
+    }
+  }
+}
+
+async function discardLookJob(jobId) {
+  const id = state.look.characterId;
+  if (!id) return;
+  try {
+    const data = await api(`/api/characters/${id}/look-jobs/${jobId}`, { method: 'DELETE' });
+    state.lookJobs = state.lookJobs
+      .map((job) => (job.id === jobId ? data.job : job))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    refreshLookJobs(id);
+    scheduleLookPoll();
+  } catch (err) {
+    state.look.error = err.message;
+    renderCharacters();
+  }
+}
+
+async function addLookCategory() {
+  const label = prompt('新换装分类名称（如 蒸汽朋克）');
+  if (!label || !label.trim()) return;
+  const hint = prompt('分类关键词提示（可选，如 齿轮、黄铜、皮革）') ?? '';
+  try {
+    const data = await api('/api/look-categories', {
+      method: 'POST',
+      body: { label, hint }
+    });
+    state.lookCategories = [...state.lookCategories, data.category];
+    state.look.categoryId = data.category.id;
+    state.look.error = '';
+  } catch (err) {
+    state.look.error = err.message;
+  }
+  renderCharacters();
+}
+
+async function deleteLookCategory() {
+  const category = state.lookCategories.find((item) => item.id === state.look.categoryId);
+  if (!category?.custom) return;
+  if (!confirm(`删除自定义分类「${category.label}」？已生成的造型不受影响。`)) return;
+  try {
+    await api(`/api/look-categories/${encodeURIComponent(category.id)}`, { method: 'DELETE' });
+    state.lookCategories = state.lookCategories.filter((item) => item.id !== category.id);
+    state.look.categoryId = state.lookCategories[0]?.id ?? '';
+    state.look.error = '';
+  } catch (err) {
+    state.look.error = err.message;
+  }
+  renderCharacters();
+}
+
+function onCharFolderToggle(event) {
+  const folder = event.target.closest?.('.char-folder');
+  if (!folder) return;
+  if (folder.open) state.openCharFolders.add(folder.dataset.charId);
+  else state.openCharFolders.delete(folder.dataset.charId);
 }
 
 function renderCharPicker() {
@@ -949,6 +1392,12 @@ async function deleteCharacter(id) {
   try {
     await api(`/api/characters/${id}`, { method: 'DELETE' });
     state.selected.delete(id);
+    state.openCharFolders.delete(id);
+    if (state.look.characterId === id) {
+      stopLookPolling();
+      state.look.characterId = '';
+      state.lookJobs = [];
+    }
     if (state.charEditId === id) resetCharacterForm();
     await reloadCharacters();
     if (state.currentId) await reloadDetailSaved();
@@ -1815,6 +2264,55 @@ function lookStatus(row, approvalRequired) {
   };
 }
 
+/**
+ * Reference-image picker for one look. "自动" borrows the default look's
+ * approved six-view sheet, which is how a second costume keeps the same face.
+ */
+function referencePicker(subject, row, variantId, readOnly) {
+  const enabled = Boolean(state.config?.drama?.imageEdit);
+  if (!enabled) return '';
+  const images = subject.images ?? [];
+  const chosen = row.referenceImageId ?? '';
+  const autoId = row.referenceAutoImageId ?? '';
+  const effectiveId = row.referenceEffectiveImageId ?? '';
+  const mode = row.referenceMode ?? 'none';
+  const selected = chosen || (mode === 'disabled' ? 'none' : '');
+  const isDefaultLook = variantId === DEFAULT_VARIANT_ID;
+  const effective = images.find((image) => image.id === effectiveId);
+  const options = images.map((image) => {
+    const look = image.variantLabel || DEFAULT_VARIANT_LABEL;
+    const view = image.view ? ` · ${VIEW_LABEL[image.view] ?? image.view}` : '';
+    return `<option value="${escapeHtml(image.id)}"${image.id === chosen ? ' selected' : ''}>${escapeHtml(look + view)}</option>`;
+  }).join('');
+  const autoLabel = isDefaultLook
+    ? '自动（默认造型按文生图生成）'
+    : autoId
+      ? '自动（借用默认造型的采用图）'
+      : '自动（暂无可用默认造型图）';
+  const hint = mode === 'manual'
+    ? '固定用这张图的脸'
+    : mode === 'auto'
+      ? '用默认造型的采用图保持同一张脸'
+      : mode === 'disabled'
+        ? '这套造型按文生图生成'
+        : isDefaultLook
+          ? '默认造型按文生图生成'
+          : '没有可借用的默认造型图，本次按文生图生成';
+  return `
+    <div class="asset-reference">
+      <label class="muted tiny">参考图（保持同一张脸）
+        <select class="char-kind" data-asset-reference="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}"${readOnly ? ' disabled' : ''}>
+          <option value=""${selected === '' ? ' selected' : ''}>${autoLabel}</option>
+          <option value="none"${selected === 'none' ? ' selected' : ''}>不使用参考图（文生图）</option>
+          ${options}
+        </select>
+      </label>
+      ${effective ? `<button class="ref-thumb" type="button" data-preview-src="${escapeHtml(effective.url)}" data-preview-name="${escapeHtml(subject.name)} 参考图" title="查看参考图"><img src="${escapeHtml(effective.url)}" alt="参考图" loading="lazy"></button>` : ''}
+      <span class="muted tiny">${escapeHtml(hint)}</span>
+    </div>
+  `;
+}
+
 /** Images, still picker and prompt editor for one look (or a scene/prop). */
 function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true, showLookLabel = false } = {}) {
   const kind = row.kind ?? 'character';
@@ -1906,6 +2404,7 @@ function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true
   return `
     <p class="asset-meta">${escapeHtml(lookPrefix)}${escapeHtml(requirement)}${escapeHtml(viewText)}${usedInShots.length ? ` · 用于第 ${usedInShots.join('、')} 镜` : ' · 未使用'}</p>
     <div class="asset-shots">${images || '<span class="muted tiny">还没有图片</span>'}</div>
+    ${kind === 'character' ? referencePicker(subject, row, variantId, readOnly) : ''}
     ${taskState}
     <div class="asset-card-foot">
       ${tools}
@@ -3058,6 +3557,30 @@ async function savePlanPrompt(key, promptOverride, variantId = DEFAULT_VARIANT_I
   }
 }
 
+/** Pin / auto-select / disable the Qwen-Image-Edit reference for one look. */
+async function savePlanReference(key, referenceImageId, variantId = DEFAULT_VARIANT_ID) {
+  if (!state.current) return;
+  if (state.dirty && !(await saveProject({ silent: true }))) return;
+  try {
+    const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
+      method: 'PATCH',
+      body: {
+        subjectKey: key,
+        referenceImageId,
+        variantId: variantId || DEFAULT_VARIANT_ID
+      }
+    });
+    applyProject(project);
+    flash(referenceImageId === 'none'
+      ? '这套造型改为文生图，不再借用参考图'
+      : referenceImageId
+        ? '参考图已固定；生成时按这张脸换装'
+        : '参考图已改为自动：有默认造型采用图时借用它');
+  } catch (err) {
+    showDetailError(err.message);
+  }
+}
+
 /** Accept one still as the only image this look contributes to shots. */
 async function approvePlanImage(key, imageId, variantId = DEFAULT_VARIANT_ID) {
   if (!state.current || !imageId) return;
@@ -3227,6 +3750,18 @@ function bind() {
     const card = event.target.closest('[data-char-id]');
     if (!card) return;
     const id = card.dataset.charId;
+    const lookOpen = event.target.closest('[data-look-open]');
+    if (lookOpen) return openLookStudio(lookOpen.dataset.lookOpen);
+    if (event.target.closest('[data-look-close]')) return closeLookStudio();
+    if (event.target.closest('[data-look-random]')) return randomLookPrompt();
+    if (event.target.closest('[data-look-category-add]')) return addLookCategory();
+    if (event.target.closest('[data-look-category-del]')) return deleteLookCategory();
+    if (event.target.closest('[data-look-generate]')) return generateLook();
+    if (event.target.closest('[data-look-regen]')) return generateLook();
+    const lookSave = event.target.closest('[data-look-save]');
+    if (lookSave) return saveLookJob(lookSave.dataset.lookSave);
+    const lookDiscard = event.target.closest('[data-look-discard]');
+    if (lookDiscard) return discardLookJob(lookDiscard.dataset.lookDiscard);
     const edit = event.target.closest('[data-char-edit]');
     if (edit) return editCharacter(id);
     const remove = event.target.closest('[data-char-delete]');
@@ -3238,6 +3773,19 @@ function bind() {
   });
 
   $('characters').addEventListener('change', async (event) => {
+    const category = event.target.closest('[data-look-category]');
+    if (category) {
+      state.look.categoryId = category.value;
+      state.look.error = '';
+      renderCharacters();
+      return;
+    }
+    const reference = event.target.closest('[data-look-ref]');
+    if (reference) {
+      state.look.referenceImageId = reference.value;
+      renderCharacters();
+      return;
+    }
     const imageInput = event.target.closest('[data-char-add]');
     const audioInput = event.target.closest('[data-char-audio-add]');
     if (!imageInput && !audioInput) return;
@@ -3259,6 +3807,16 @@ function bind() {
       showError(err.message);
     }
   });
+
+  $('characters').addEventListener('input', (event) => {
+    const field = event.target;
+    if (field.matches('[data-look-label]')) state.look.variantLabel = field.value;
+    else if (field.matches('[data-look-desc]')) state.look.description = field.value;
+    else if (field.matches('[data-look-prompt]')) state.look.prompt = field.value;
+  });
+
+  // `toggle` does not bubble, so listen in the capture phase.
+  $('characters').addEventListener('toggle', onCharFolderToggle, true);
 
   $('drama-char-picker').addEventListener('change', (event) => {
     const input = event.target.closest('[data-char-check]');
@@ -3610,6 +4168,14 @@ function bind() {
   });
 
   $('detail-assets').addEventListener('change', (event) => {
+    const reference = event.target.closest('[data-asset-reference]');
+    if (reference) {
+      return savePlanReference(
+        reference.dataset.assetReference,
+        reference.value,
+        reference.dataset.variantId || DEFAULT_VARIANT_ID
+      );
+    }
     const input = event.target.closest('[data-asset-upload]');
     if (!input) return;
     const files = [...input.files];

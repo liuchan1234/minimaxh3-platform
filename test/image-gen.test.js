@@ -11,10 +11,13 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const template = JSON.parse(
   await fsp.readFile(path.join(here, '..', 'workflows', 'qwen-image-2512-api.json'), 'utf8')
 );
+const editTemplate = JSON.parse(
+  await fsp.readFile(path.join(here, '..', 'workflows', 'qwen-image-edit-2509-api.json'), 'utf8')
+);
 
 const MINUTE = 60_000;
 
-async function setup({ config = {}, runpod = null, comfy = null } = {}) {
+async function setup({ config = {}, runpod = null, comfy = null, edit = null } = {}) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-imagegen-'));
   const store = new Store(dir);
   await store.init();
@@ -42,6 +45,7 @@ async function setup({ config = {}, runpod = null, comfy = null } = {}) {
     runpod: fakeRunpod,
     comfyFactory: () => fakeComfy,
     template,
+    editTemplate: edit,
     store,
     config: {
       stateFile: 'image-pod.json',
@@ -136,6 +140,63 @@ test('外部 ComfyUI 模式下不碰 pod', async () => {
   imageGen.lastUsedAt = Date.now() - 40 * MINUTE;
 
   assert.equal(await imageGen.stopIfIdle(), null);
+  await cleanup();
+});
+
+test('有参考图时先上传再提交编辑工作流', async () => {
+  const uploads = [];
+  const submitted = [];
+  const comfy = {
+    isReady: async () => true,
+    upload: async (filePath, filename) => {
+      uploads.push({ filePath, filename });
+      return { name: 'uploaded-reference.png' };
+    },
+    submit: async (prompt) => {
+      submitted.push(prompt);
+      return 'pid-1';
+    },
+    history: async () => ({
+      'pid-1': {
+        status: { status_str: 'success' },
+        outputs: { 12: { images: [{ filename: 'qwen/edit_00001_.png' }] } }
+      }
+    }),
+    download: async () => ({ arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer })
+  };
+  const { imageGen, cleanup } = await setup({
+    config: { comfyUrlOverride: 'http://fake' },
+    comfy,
+    edit: editTemplate
+  });
+
+  const result = await imageGen.generate({
+    prompt: '换成青灰色官服',
+    width: 1056,
+    height: 1584,
+    references: [{ filePath: '/tmp/ref.png', filename: 'ref.png' }]
+  });
+
+  assert.equal(imageGen.editEnabled, true);
+  assert.deepEqual(uploads, [{ filePath: '/tmp/ref.png', filename: 'ref.png' }]);
+  const graph = submitted[0];
+  const load = Object.values(graph).find((node) => node.class_type === 'LoadImage');
+  assert.equal(load.inputs.image, 'uploaded-reference.png');
+  const positive = Object.values(graph)
+    .find((node) => node.class_type === 'TextEncodeQwenImageEditPlus' && node.inputs.prompt === '换成青灰色官服');
+  assert.ok(positive);
+  assert.equal(result.params.mode, 'edit');
+  assert.equal(result.params.referenceCount, 1);
+  await cleanup();
+});
+
+test('没有编辑工作流时拒绝参考图生图，不退回静默文生图', async () => {
+  const { imageGen, cleanup } = await setup({ config: { comfyUrlOverride: 'http://fake' } });
+  assert.equal(imageGen.editEnabled, false);
+  await assert.rejects(
+    imageGen.generate({ prompt: 'x', references: [{ filePath: '/tmp/ref.png' }] }),
+    /参考图生图未配置/
+  );
   await cleanup();
 });
 

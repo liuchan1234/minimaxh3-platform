@@ -266,3 +266,118 @@ test('自定义提示词原样提交生图，不再套用全片风格', async ()
   assert.doesNotMatch(seen.prompt, /中国3D动画/);
   assert.match(seen.negative, /真人照片/);
 });
+
+const lookProject = (lookPatch = {}) => {
+  const item = subject({
+    key: 'character:苏念薇',
+    name: '苏念薇',
+    variants: [
+      { id: 'default', label: '', approvedImageId: 'img-default', sheet: true },
+      { id: '古装官服', label: '古装官服', sheet: true, ...lookPatch }
+    ]
+  });
+  return {
+    id: 'p1',
+    title: '两世',
+    mode: 'manual',
+    stylePreset: 'donghua3d',
+    assetPlan: { subjects: [item] }
+  };
+};
+
+const lookAsset = {
+  id: 'c1',
+  kind: 'character',
+  variants: [
+    { id: 'default', label: '' },
+    { id: 'var-x', label: '古装官服' }
+  ],
+  images: [
+    { id: 'img-default', storedName: 'default.png', variantId: 'default' },
+    { id: 'img-x', storedName: 'look.png', variantId: 'var-x' }
+  ]
+};
+
+function lookHarness({ project, editEnabled, seen }) {
+  const runner = new AssetImageRunner({
+    drama: {
+      get: () => project,
+      refreshAssets: async () => {},
+      mapAsset: async () => {},
+      approveAssetImage: async () => {}
+    },
+    characters: {
+      filePath: (id, storedName) => `/tmp/${id}-${storedName}`,
+      addImageFromPath: async () => ({ id: 'img-new' })
+    },
+    imageGen: {
+      enabled: true,
+      editEnabled,
+      generate: async (options) => {
+        seen.push(options);
+        return { file: '/tmp/x.png' };
+      }
+    },
+    store: {}
+  });
+  runner.ensureAsset = async () => lookAsset;
+  runner.schedule = () => {};
+  return runner;
+}
+
+const lookTask = () => ({
+  id: 't1',
+  projectId: 'p1',
+  subjectKey: 'character:苏念薇',
+  variantId: '古装官服',
+  kind: 'character',
+  name: '苏念薇',
+  status: 'running',
+  progress: 0,
+  cancelRequested: false
+});
+
+test('非默认造型生成时把默认造型的采用图作为参考上传', async () => {
+  const seen = [];
+  const project = lookProject();
+  const runner = lookHarness({ project, editEnabled: true, seen });
+  const task = lookTask();
+  await runner.runTask(task);
+
+  assert.equal(task.status, 'done');
+  assert.equal(task.referenceUsed, true);
+  assert.equal(task.referenceMode, 'auto');
+  assert.equal(task.referenceEffectiveImageId, 'img-default');
+  assert.equal(seen[0].references.length, 1);
+  assert.equal(seen[0].references[0].filePath, '/tmp/c1-default.png');
+  assert.match(seen[0].references[0].filename, /^ref-img-default\.png$/);
+  assert.match(seen[0].prompt, /同一张脸/);
+  assert.match(seen[0].prompt, /古装官服/);
+});
+
+test('编辑工作流未配置时自动参考退回文生图，手动固定参考则报错', async (t) => {
+  const error = t.mock.method(console, 'error', () => {});
+  const seen = [];
+
+  const autoRunner = lookHarness({ project: lookProject(), editEnabled: false, seen });
+  const autoTask = lookTask();
+  await autoRunner.runTask(autoTask);
+  assert.equal(autoTask.status, 'done');
+  assert.equal(autoTask.referenceUsed, false);
+  assert.equal(autoTask.referenceMode, 'none');
+  assert.match(autoTask.referenceWarning, /文生图/);
+  assert.deepEqual(seen[0].references, []);
+  assert.doesNotMatch(seen[0].prompt, /同一张脸/);
+
+  const manualRunner = lookHarness({
+    project: lookProject({ referenceImageId: 'img-x' }),
+    editEnabled: false,
+    seen
+  });
+  const manualTask = lookTask();
+  await manualRunner.runTask(manualTask);
+  assert.equal(manualTask.status, 'failed');
+  assert.match(manualTask.error, /参考图生图未配置/);
+  assert.equal(seen.length, 1);
+  assert.equal(error.mock.callCount() > 0, true);
+});

@@ -40,9 +40,12 @@ import { ensureStoryboardCharacters } from './lib/drama-cast.js';
 import { DramaArchive } from './lib/drama-archive.js';
 import { PromptDirector } from './lib/prompt-director.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
+import { ImageGate } from './lib/image-gate.js';
 import { ImageGen } from './lib/image-gen.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
+import { LookCategories } from './lib/look-categories.js';
+import { LookStudio } from './lib/look-studio.js';
 import { NovelManager } from './lib/novel.js';
 import { EXTENSIONS, MIME, decodeUploadName, looksLike, safeName } from './lib/media.js';
 import { R2 } from './lib/r2.js';
@@ -60,6 +63,10 @@ function resolveChainMode(source) {
   const mode = String(source.DRAMA_CHAIN_MODE ?? 'auto').trim().toLowerCase();
   return ['auto', 'frame', 'video', 'off'].includes(mode) ? mode : 'auto';
 }
+
+const imageEditWorkflowPath = String(
+  env.IMAGE_EDIT_WORKFLOW_PATH ?? path.join(root, 'workflows', 'qwen-image-edit-2509-api.json')
+).trim();
 
 const config = {
   port: Number(env.PORT ?? 3000),
@@ -156,6 +163,9 @@ const config = {
     podId: env.IMAGE_POD_ID ?? '',
     payloadPath: path.resolve(env.IMAGE_POD_PAYLOAD_PATH ?? path.join(root, 'workflows', 'qwen-image-gpu-pod.json')),
     workflowPath: path.resolve(env.IMAGE_WORKFLOW_PATH ?? path.join(root, 'workflows', 'qwen-image-2512-api.json')),
+    // An explicit empty value turns reference-image generation off without
+    // logging a read error for the default template.
+    editWorkflowPath: imageEditWorkflowPath ? path.resolve(imageEditWorkflowPath) : '',
     comfyUrlOverride: env.IMAGE_COMFY_URL ? env.IMAGE_COMFY_URL.replace(/\/+$/, '') : '',
     stateFile: 'image-pod.json',
     hourlyUsd: Number(env.IMAGE_POD_HOURLY_USD ?? 0.89),
@@ -170,7 +180,12 @@ const config = {
     clipName: env.IMAGE_CLIP ?? '',
     vaeName: env.IMAGE_VAE ?? '',
     loraName: env.IMAGE_LORA === undefined ? undefined : env.IMAGE_LORA,
-    loraStrength: env.IMAGE_LORA_STRENGTH ? Number(env.IMAGE_LORA_STRENGTH) : 1
+    loraStrength: env.IMAGE_LORA_STRENGTH ? Number(env.IMAGE_LORA_STRENGTH) : 1,
+    // Qwen-Image-Edit overrides. Empty means "use the edit workflow's value";
+    // IMAGE_EDIT_LORA= (empty) disables the Lightning node.
+    editUnetName: env.IMAGE_EDIT_UNET ?? '',
+    editLoraName: env.IMAGE_EDIT_LORA === undefined ? undefined : env.IMAGE_EDIT_LORA,
+    editLoraStrength: env.IMAGE_EDIT_LORA_STRENGTH ? Number(env.IMAGE_EDIT_LORA_STRENGTH) : undefined
   },
   ffmpeg: {
     bin: env.FFMPEG_BIN ?? 'ffmpeg',
@@ -219,6 +234,17 @@ try {
   console.error(`[config] 生图工作流读取失败：${config.image.workflowPath}（${err.message}），生图已禁用`);
 }
 
+// The edit graph is optional: without it every look stays text-to-image, and
+// the UI hides the reference picker instead of queuing jobs that would fail.
+let imageEditTemplate = null;
+if (config.image.editWorkflowPath) {
+  try {
+    imageEditTemplate = JSON.parse(await fsp.readFile(config.image.editWorkflowPath, 'utf8'));
+  } catch (err) {
+    console.warn(`[config] 参考图生图工作流读取失败：${config.image.editWorkflowPath}（${err.message}），参考图生图已禁用`);
+  }
+}
+
 const runpod = config.apiKey ? new RunPod({ apiKey: config.apiKey, store, payloadPath: config.payloadPath }) : null;
 const imageRunpod = config.apiKey
   ? new RunPod({ apiKey: config.apiKey, store, payloadPath: config.image.payloadPath, stateFile: config.image.stateFile })
@@ -258,23 +284,40 @@ const imageGen = new ImageGen({
   runpod: imageRunpod,
   comfyFactory: (url) => new Comfy(url),
   template: imageTemplate,
+  editTemplate: imageEditTemplate,
   config: config.image,
   store
 });
 const dramaArchive = new DramaArchive({ assets, characters, drama });
+// Project asset images and library look jobs share one image pod, so they
+// submit through one gate instead of racing each other for the GPU.
+const imageGate = new ImageGate();
+const lookCategories = new LookCategories({ store });
 const assetImages = new AssetImageRunner({
   drama,
   characters,
   imageGen,
   store,
   archive: dramaArchive,
-  config: config.image
+  config: config.image,
+  gate: imageGate
+});
+const lookStudio = new LookStudio({
+  characters,
+  imageGen,
+  llm,
+  categories: lookCategories,
+  store,
+  config: { ...config.image, imagesPerCharacter: config.characterImagesMax },
+  gate: imageGate
 });
 
 // Asset batches arrive in bursts: release the image GPU once the queue has been
 // empty for IMAGE_IDLE_STOP_MINUTES (default 15, 0 disables).
 imageGen.startIdleWatcher({
-  isBusy: () => Boolean(assetImages.active) || assetImages.tasks.some((task) => task.status === 'queued')
+  isBusy: () => Boolean(assetImages.active)
+    || assetImages.tasks.some((task) => task.status === 'queued')
+    || lookStudio.busy
 });
 
 const dramaRunner = new DramaRunner({
@@ -304,6 +347,7 @@ const jobs = new JobManager({
 
 await store.init();
 await characters.init();
+await lookCategories.init();
 await drama.init(); // reconcile projects before jobs.init marks old jobs interrupted
 await assets.init(); // resume may archive a recovered clip, so R2 must be ready first
 await jobs.init();
@@ -550,6 +594,8 @@ app.get('/api/config', requireAuth, (req, res) => {
       characterAudiosMax: config.characterAudiosMax,
       chainMode: config.drama.chainMode,
       imageGen: assetImages.enabled,
+      imageEdit: assetImages.editEnabled,
+      lookStudio: { enabled: lookStudio.enabled },
       styles: styleOptions(),
       stages: STAGES,
       sheetViews: SIX_VIEWS,
@@ -1265,6 +1311,106 @@ app.get('/api/characters/:id/audios/:file', requireAuth, (req, res) => {
   });
 });
 
+// ------------------------------------------------------------ look studio
+
+app.get('/api/look-categories', requireAuth, (req, res) => {
+  res.json({ categories: lookCategories.list() });
+});
+
+app.post('/api/look-categories', requireAuth, async (req, res, next) => {
+  try {
+    const category = await lookCategories.add({
+      label: req.body?.label,
+      hint: req.body?.hint
+    });
+    res.status(201).json({ category });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/look-categories/:id', requireAuth, async (req, res, next) => {
+  try {
+    await lookCategories.remove(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/characters/:id/look-jobs', requireAuth, (req, res) => {
+  if (!characters.get(req.params.id)) return res.status(404).json({ error: '资产不存在' });
+  res.json({ enabled: lookStudio.enabled, jobs: lookStudio.list(req.params.id) });
+});
+
+app.post('/api/characters/:id/look-prompt', requireAuth, async (req, res, next) => {
+  const limit = llmLimiter(req.ip);
+  if (!limit.ok) {
+    return res.status(429)
+      .set('Retry-After', String(limit.retryAfter))
+      .json({ error: '生成提示词过于频繁，请稍后再试' });
+  }
+  try {
+    const result = await lookStudio.prompt(req.params.id, {
+      categoryId: req.body?.categoryId,
+      extra: req.body?.extra
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/characters/:id/look-jobs', requireAuth, (req, res, next) => {
+  try {
+    const job = lookStudio.start(req.params.id, {
+      categoryId: req.body?.categoryId,
+      prompt: req.body?.prompt,
+      variantLabel: req.body?.variantLabel,
+      description: req.body?.description,
+      referenceImageId: req.body?.referenceImageId
+    });
+    res.status(202).json({ job });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/characters/:id/look-jobs/:jobId/preview', requireAuth, (req, res) => {
+  const file = lookStudio.previewPath(req.params.id, req.params.jobId);
+  if (!file) return res.status(404).end();
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(file, (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
+});
+
+app.post('/api/characters/:id/look-jobs/:jobId/save', requireAuth, async (req, res, next) => {
+  try {
+    const job = await lookStudio.save(req.params.id, req.params.jobId, {
+      variantLabel: req.body?.variantLabel,
+      description: req.body?.description
+    });
+    const character = characters.get(req.params.id);
+    const image = character.images.find((item) => item.id === job.savedImageId);
+    // Same R2 archive every uploaded library image gets.
+    if (image) await dramaArchive.assetImage({ asset: character, image });
+    res.json({ job, character: characters.publicView(character) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/characters/:id/look-jobs/:jobId', requireAuth, async (req, res, next) => {
+  try {
+    const job = await lookStudio.cancel(req.params.id, req.params.jobId);
+    res.json({ job });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ---------------------------------------------------------------- drama
 
 /**
@@ -1539,6 +1685,8 @@ app.post('/api/drama/projects/:id/reanalyze', requireAuth, async (req, res, next
             ...look,
             libraryVariantId: match.libraryVariantId ?? look.libraryVariantId,
             approvedImageId: match.approvedImageId ?? null,
+            referenceImageId: match.referenceImageId ?? null,
+            referenceDisabled: Boolean(match.referenceDisabled),
             ...(match.promptOverride ? { promptOverride: match.promptOverride } : {})
           };
         });
@@ -1612,7 +1760,7 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
   try {
     const project = projectOr404(req, res);
     if (!project) return;
-    const { subjectKey, libraryId, approvedImageId, promptOverride, variantId } = req.body ?? {};
+    const { subjectKey, libraryId, approvedImageId, promptOverride, referenceImageId, variantId } = req.body ?? {};
     if (!subjectKey) return res.status(400).json({ error: '缺少 subjectKey' });
     // The default look is the historical behaviour, so an absent variantId
     // keeps old clients working unchanged.
@@ -1623,6 +1771,8 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
       // 采用 one still as the character's look (资产验收).
       if (!approvedImageId) return res.status(400).json({ error: '缺少 approvedImageId' });
       await drama.approveAssetImage(project, subjectKey, String(approvedImageId), { variantId: look });
+    } else if (referenceImageId !== undefined) {
+      await drama.saveAssetReference(project, subjectKey, referenceImageId, look);
     } else {
       await drama.mapAsset(project, subjectKey, libraryId ?? null);
     }

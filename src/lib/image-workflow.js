@@ -42,33 +42,8 @@ function bypassNode(graph, nodeId, replacement) {
 
 const round16 = (value) => Math.round(value / 16) * 16;
 
-/**
- * @returns {{prompt: object, params: object}}
- */
-export function buildImagePrompt(template, {
-  prompt = '',
-  negative = '',
-  width,
-  height,
-  seed,
-  steps,
-  cfg,
-  sampler,
-  scheduler,
-  shift,
-  prefix,
-  unetName,
-  clipName,
-  vaeName,
-  loraName,
-  loraStrength
-} = {}) {
-  if (!template || typeof template !== 'object') throw new Error('生图工作流模板为空');
-  const text = String(prompt ?? '').trim();
-  if (!text) throw new Error('生图提示词为空');
-
-  const graph = clone(template);
-
+/** Apply the model/VAE/LoRA knobs shared by text-to-image and edit graphs. */
+function patchLoaders(graph, { unetName, clipName, vaeName, loraName, loraStrength } = {}) {
   const { id: unetId, node: unetNode } = requireNode(graph, 'UNETLoader');
   if (unetName) unetNode.inputs.unet_name = unetName;
 
@@ -90,17 +65,23 @@ export function buildImagePrompt(template, {
     }
   }
 
+  return { unetId, clipId };
+}
+
+/** Apply size, seed and sampler knobs shared by both graph kinds. */
+function patchSampler(graph, {
+  width,
+  height,
+  seed,
+  steps,
+  cfg,
+  sampler,
+  scheduler,
+  shift,
+  prefix
+} = {}) {
   const { node: samplingNode } = requireNode(graph, 'ModelSamplingAuraFlow');
   samplingNode.inputs.shift = clamp(shift, 0.1, 20, Number(samplingNode.inputs.shift) || 3.1);
-
-  const encoders = Object.entries(graph)
-    .filter(([, node]) => node?.class_type === 'CLIPTextEncode')
-    .map(([id]) => id);
-  if (encoders.length < 2) throw new Error('生图工作流需要正负两个 CLIPTextEncode 节点');
-  const positiveId = encoders.find((id) => String(graph[id].inputs.text) === POSITIVE_HINT) ?? encoders[0];
-  const negativeId = encoders.find((id) => id !== positiveId) ?? encoders[1];
-  graph[positiveId].inputs.text = text;
-  graph[negativeId].inputs.text = String(negative ?? '').slice(0, 2000);
 
   const { node: latentNode } = requireNode(graph, 'EmptySD3LatentImage');
   const finalWidth = round16(clamp(width, 256, 2048, Number(latentNode.inputs.width) || 1056));
@@ -125,15 +106,131 @@ export function buildImagePrompt(template, {
   if (prefix) saveNode.inputs.filename_prefix = String(prefix);
 
   return {
+    width: finalWidth,
+    height: finalHeight,
+    steps: finalSteps,
+    cfg: finalCfg,
+    seed: finalSeed,
+    shift: samplingNode.inputs.shift
+  };
+}
+
+/**
+ * @returns {{prompt: object, params: object}}
+ */
+export function buildImagePrompt(template, {
+  prompt = '',
+  negative = '',
+  ...rest
+} = {}) {
+  if (!template || typeof template !== 'object') throw new Error('生图工作流模板为空');
+  const text = String(prompt ?? '').trim();
+  if (!text) throw new Error('生图提示词为空');
+
+  const graph = clone(template);
+  const { clipId } = patchLoaders(graph, rest);
+
+  const encoders = Object.entries(graph)
+    .filter(([, node]) => node?.class_type === 'CLIPTextEncode')
+    .map(([id]) => id);
+  if (encoders.length < 2) throw new Error('生图工作流需要正负两个 CLIPTextEncode 节点');
+  const positiveId = encoders.find((id) => String(graph[id].inputs.text) === POSITIVE_HINT) ?? encoders[0];
+  const negativeId = encoders.find((id) => id !== positiveId) ?? encoders[1];
+  graph[positiveId].inputs.text = text;
+  graph[negativeId].inputs.text = String(negative ?? '').slice(0, 2000);
+
+  const params = patchSampler(graph, { ...rest, shift: rest.shift });
+  return {
     prompt: graph,
     params: {
-      width: finalWidth,
-      height: finalHeight,
-      steps: finalSteps,
-      cfg: finalCfg,
-      seed: finalSeed,
-      shift: samplingNode.inputs.shift,
+      width: params.width,
+      height: params.height,
+      steps: params.steps,
+      cfg: params.cfg,
+      seed: params.seed,
+      shift: params.shift,
       clipId
+    }
+  };
+}
+
+// Qwen-Image-Edit takes the reference image through the text encoder (which
+// packs its latents into the conditioning), not through an img2img latent. The
+// empty latent only fixes the output size, so the six-view sheet keeps the same
+// dimensions as a text-generated one.
+function attachReferences(graph, names, positiveId, negativeId) {
+  const base = Object.entries(graph).find(([, node]) => node?.class_type === 'LoadImage');
+  if (!base) throw new Error('生图编辑工作流缺少 LoadImage 节点，请重新导出 workflows 里的 JSON');
+  const [baseId, baseNode] = base;
+
+  names.forEach((name, index) => {
+    const id = index === 0 ? baseId : `${baseId}-ref${index + 1}`;
+    if (index > 0) graph[id] = clone(baseNode);
+    graph[id].inputs.image = name;
+    for (const encoderId of [positiveId, negativeId]) {
+      graph[encoderId].inputs[`image${index + 1}`] = [id, 0];
+    }
+  });
+
+  // Drop image2/image3 wiring the template may carry beyond the references we
+  // actually uploaded; ComfyUI treats a link to a missing node as invalid.
+  for (const encoderId of [positiveId, negativeId]) {
+    for (let slot = names.length + 1; slot <= 3; slot += 1) {
+      delete graph[encoderId].inputs[`image${slot}`];
+    }
+  }
+}
+
+/**
+ * Patch the reference-image (Qwen-Image-Edit) graph. `referenceNames` are the
+ * filenames ComfyUI returned from /upload/image, in reference order.
+ *
+ * @returns {{prompt: object, params: object}}
+ */
+export function buildEditPrompt(template, {
+  prompt = '',
+  negative = '',
+  referenceNames = [],
+  ...rest
+} = {}) {
+  if (!template || typeof template !== 'object') throw new Error('生图编辑工作流模板为空');
+  const text = String(prompt ?? '').trim();
+  if (!text) throw new Error('生图提示词为空');
+  const references = [...new Set((Array.isArray(referenceNames) ? referenceNames : [])
+    .map((name) => String(name ?? '').trim())
+    .filter(Boolean))];
+  if (!references.length) throw new Error('参考图生图缺少参考图');
+  if (references.length > 3) throw new Error('参考图最多 3 张');
+
+  const graph = clone(template);
+  patchLoaders(graph, rest);
+
+  const encoders = Object.entries(graph)
+    .filter(([, node]) => node?.class_type === 'TextEncodeQwenImageEditPlus')
+    .map(([id]) => id);
+  if (encoders.length < 2) {
+    throw new Error('生图编辑工作流需要正负两个 TextEncodeQwenImageEditPlus 节点');
+  }
+  const positiveId = encoders.find((id) => String(graph[id].inputs.prompt) === POSITIVE_HINT)
+    ?? encoders[0];
+  const negativeId = encoders.find((id) => id !== positiveId) ?? encoders[1];
+  graph[positiveId].inputs.prompt = text;
+  graph[negativeId].inputs.prompt = String(negative ?? '').slice(0, 2000);
+
+  attachReferences(graph, references, positiveId, negativeId);
+
+  const params = patchSampler(graph, rest);
+  return {
+    prompt: graph,
+    params: {
+      width: params.width,
+      height: params.height,
+      steps: params.steps,
+      cfg: params.cfg,
+      seed: params.seed,
+      shift: params.shift,
+      mode: 'edit',
+      referenceCount: references.length
     }
   };
 }

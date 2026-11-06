@@ -220,6 +220,38 @@ if (lookImage) {
   check('采用图只落在指定造型',
     adopted.status === 200 && adoptedLook?.approved === true && defaultLook?.approved !== true,
     `status=${adopted.status} look=${adoptedLook?.approved} default=${defaultLook?.approved}`);
+
+  const refPinned = await json(`/api/drama/projects/${lookProject.id}/asset-plan`, {
+    method: 'PATCH',
+    headers: jsonHeaders,
+    body: JSON.stringify({
+      subjectKey: identityKey,
+      referenceImageId: lookImage.id,
+      variantId: lookLabel
+    })
+  });
+  const refLook = (refPinned.data.assetPlan?.subjects ?? [])
+    .find((subject) => subject.key === identityKey)
+    ?.variants?.find((look) => look.variantLabel === lookLabel);
+  check('造型参考图可固定为该角色的一张图',
+    refPinned.status === 200
+    && refLook?.referenceMode === 'manual'
+    && refLook?.referenceEffectiveImageId === lookImage.id,
+    `status=${refPinned.status} mode=${refLook?.referenceMode} ref=${refLook?.referenceEffectiveImageId}`);
+
+  const refOff = await json(`/api/drama/projects/${lookProject.id}/asset-plan`, {
+    method: 'PATCH',
+    headers: jsonHeaders,
+    body: JSON.stringify({ subjectKey: identityKey, referenceImageId: 'none', variantId: lookLabel })
+  });
+  const refOffLook = (refOff.data.assetPlan?.subjects ?? [])
+    .find((subject) => subject.key === identityKey)
+    ?.variants?.find((look) => look.variantLabel === lookLabel);
+  check('参考图可以关闭，回退文生图',
+    refOff.status === 200
+    && refOffLook?.referenceMode === 'disabled'
+    && refOffLook?.imagePromptMode === 'text',
+    `status=${refOff.status} mode=${refOffLook?.referenceMode} prompt=${refOffLook?.imagePromptMode}`);
 } else {
   console.log('SKIP  造型图没有进入项目计划，跳过造型采用检查');
 }
@@ -251,13 +283,14 @@ const reanalyzed = await json(`/api/drama/projects/${lookProject.id}/reanalyze`,
 const reSubject = (reanalyzed.data.assetPlan?.subjects ?? []).find((subject) => subject.key === identityKey);
 const reLook = reSubject?.variants?.find((look) => look.variantLabel === lookLabel);
 const reDefault = reSubject?.variants?.find((look) => look.variantId === 'default');
-check('重新分析保留造型级提示词与镜头选择',
+check('重新分析保留造型级提示词、参考图与镜头选择',
   reanalyzed.status === 200
   && reLook?.imagePromptCustom === true
   && reLook?.imagePromptFinal?.includes(overrideText)
+  && reLook?.referenceMode === 'disabled'
   && reDefault?.imagePromptCustom !== true
   && reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] === lookLabel,
-  `status=${reanalyzed.status} prompt=${reLook?.imagePromptCustom} shot=${reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] ?? '默认'}`);
+  `status=${reanalyzed.status} prompt=${reLook?.imagePromptCustom} ref=${reLook?.referenceMode} shot=${reanalyzed.data.shots?.[0]?.characterVariants?.[identityKey] ?? '默认'}`);
 
 // A costume added to the library after the storyboard was confirmed must show
 // up in the running project without re-analysis (which is already blocked).

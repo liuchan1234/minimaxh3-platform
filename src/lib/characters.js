@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { safeSegment } from './drama-archive.js';
 import { EXTENSIONS, extensionOf, looksLike } from './media.js';
 import {
   DEFAULT_VARIANT_ID,
@@ -33,6 +34,37 @@ async function readHead(file) {
   } finally {
     await handle.close();
   }
+}
+
+const WINDOWS_RESERVED = new Set([
+  'con', 'prn', 'aux', 'nul',
+  ...Array.from({ length: 9 }, (_, index) => `com${index + 1}`),
+  ...Array.from({ length: 9 }, (_, index) => `lpt${index + 1}`)
+]);
+
+/**
+ * A folder field is honoured only when it is one safe path segment. Records may
+ * be hand-edited or restored from an older backup, so never trust it.
+ */
+export function safeFolderName(value) {
+  const text = String(value ?? '').trim();
+  if (!text || text === '.' || text === '..' || text === '.tmp') return '';
+  if (text !== path.basename(text)) return '';
+  if (/[\u0000-\u001f\u007f]/.test(text)) return '';
+  return text;
+}
+
+/** Readable, collision-resistant directory name: 角色名-短id. */
+export function folderNameFor(name, id, used = new Set()) {
+  let base = safeSegment(String(name ?? ''), '角色', 24).replace(/[. ]+$/g, '').trim();
+  if (!base) base = '角色';
+  if (WINDOWS_RESERVED.has(base.toLowerCase())) base = `角色-${base}`;
+  const short = String(id ?? '').replace(/[^a-z0-9]/gi, '').slice(0, 8) || '00000000';
+  let candidate = `${base}-${short}`;
+  let suffix = 2;
+  while (used.has(candidate)) candidate = `${base}-${short}-${suffix++}`;
+  used.add(candidate);
+  return candidate;
 }
 
 function sheetDefaults(kind, { sheetLayout, sheetViews } = {}) {
@@ -80,9 +112,77 @@ export class CharacterLibrary {
     for (const character of this.characters) {
       if (this.migrateRecord(character)) migrated = true;
     }
+    if (await this.migrateFolders()) migrated = true;
     // Only rewrite when the on-disk shape actually changed, so a restart does
     // not touch timestamps or version on an already-migrated file.
     if (migrated || data?.version !== 2) await this.persist();
+  }
+
+  async pathExists(target) {
+    try {
+      await fsp.access(target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Move files into an existing directory, never overwriting a same-named one. */
+  async mergeDir(from, to) {
+    await fsp.mkdir(to, { recursive: true });
+    for (const entry of await fsp.readdir(from)) {
+      const source = path.join(from, entry);
+      const target = path.join(to, entry);
+      try {
+        await fsp.rename(source, target);
+      } catch (err) {
+        if (err.code !== 'EEXIST' && err.code !== 'ENOTEMPTY') throw err;
+        // The same UUID name is the same file; keep the copy already in place.
+        await fsp.rm(source, { recursive: true, force: true });
+      }
+    }
+    await fsp.rm(from, { recursive: true, force: true });
+  }
+
+  /**
+   * Give every character a readable folder once, then reconcile a crash between
+   * the directory move and the metadata write. Best-effort: a failure logs and
+   * leaves the record on its legacy id directory instead of blocking boot.
+   */
+  async migrateFolders() {
+    const used = new Set();
+    for (const character of this.characters) {
+      const folder = safeFolderName(character.folder);
+      if (folder) used.add(folder);
+    }
+    let changed = false;
+    for (const character of this.characters) {
+      if ((character.kind ?? 'character') !== 'character') continue;
+      const current = safeFolderName(character.folder);
+      const legacy = path.join(this.root, character.id);
+      try {
+        if (current) {
+          const dir = path.join(this.root, current);
+          if (await this.pathExists(dir)) continue;
+          // Metadata was written but the move failed or the process died.
+          if (await this.pathExists(legacy)) {
+            await fsp.rename(legacy, dir);
+          }
+          continue;
+        }
+        const desired = folderNameFor(character.name, character.id, used);
+        const target = path.join(this.root, desired);
+        const hasLegacy = await this.pathExists(legacy);
+        const hasTarget = await this.pathExists(target);
+        if (hasLegacy && hasTarget) await this.mergeDir(legacy, target);
+        else if (hasLegacy) await fsp.rename(legacy, target);
+        character.folder = desired;
+        changed = true;
+      } catch (err) {
+        console.error(`[characters] 目录迁移失败 ${character.id}：${err.message}`);
+      }
+    }
+    return changed;
   }
 
   /**
@@ -128,6 +228,7 @@ export class CharacterLibrary {
       id: character.id,
       name: character.name,
       kind: character.kind ?? 'character',
+      folder: safeFolderName(character.folder) || character.id,
       description: character.description ?? '',
       voice: character.voice ?? '',
       imagePrompt: character.imagePrompt ?? '',
@@ -241,6 +342,10 @@ export class CharacterLibrary {
       updatedAt: now
     };
     if (normalizedKind === 'character') {
+      const used = new Set(
+        this.characters.map((item) => safeFolderName(item.folder)).filter(Boolean)
+      );
+      character.folder = folderNameFor(character.name, character.id, used);
       character.variants = this.variantInput(character, Array.isArray(variants) ? variants : []);
       mirrorDefaultLibraryVariant(character);
     }
@@ -306,10 +411,52 @@ export class CharacterLibrary {
       mirrorDefaultLibraryVariant(character);
     }
 
+    // A rename keeps the directory readable. Move first, then persist, and undo
+    // the move if the metadata write fails. A failed move is never fatal: the
+    // old folder stays authoritative and the images remain reachable.
+    let folderRename = null;
+    if (character.kind === 'character') {
+      const used = new Set(
+        this.characters
+          .filter((item) => item.id !== id)
+          .map((item) => safeFolderName(item.folder))
+          .filter(Boolean)
+      );
+      const wanted = folderNameFor(character.name, character.id, used);
+      const current = safeFolderName(character.folder);
+      if (wanted !== current) {
+        const from = path.join(this.root, current || character.id);
+        const to = path.join(this.root, wanted);
+        try {
+          const hasFrom = await this.pathExists(from);
+          const hasTo = await this.pathExists(to);
+          if (hasFrom && !hasTo) {
+            await fsp.rename(from, to);
+            folderRename = { from, to };
+            character.folder = wanted;
+          } else if (hasFrom && hasTo) {
+            // Both directories exist (a crash mid-migration). Keep the folder
+            // the record already points at; boot migration reconciles later.
+            console.error(`[characters] 目标目录已存在，保留旧目录 ${character.id}：${to}`);
+          } else {
+            // Nothing on disk yet: adopt the readable name; uploads create it.
+            character.folder = wanted;
+          }
+        } catch (err) {
+          console.error(`[characters] 目录改名失败 ${character.id}：${err.message}`);
+        }
+      } else {
+        character.folder = current;
+      }
+    }
+
     character.updatedAt = Date.now();
     try {
       await this.persist();
     } catch (err) {
+      if (folderRename) {
+        await fsp.rename(folderRename.to, folderRename.from).catch(() => {});
+      }
       for (const key of Object.keys(character)) delete character[key];
       Object.assign(character, before);
       throw err;
@@ -360,13 +507,22 @@ export class CharacterLibrary {
     const character = this.get(id);
     if (!character) throw bad(404, '资产不存在');
     if (isReferenced(id)) throw bad(409, `资产「${character.name}」仍被短剧项目引用，不能删除`);
+    // Resolve the directory before the record leaves the registry.
+    const dir = this.dirFor(character);
     this.characters = this.characters.filter((item) => item.id !== id);
     await this.persist();
-    await fsp.rm(this.dirFor(id), { recursive: true, force: true });
+    await fsp.rm(dir, { recursive: true, force: true });
   }
 
-  dirFor(id) {
-    return path.join(this.root, id);
+  /**
+   * Directory for a record or id. `folder` wins whenever it is a safe segment;
+   * kind is irrelevant once a folder exists, so switching kinds never moves a
+   * record's files out from under its images.
+   */
+  dirFor(recordOrId) {
+    const character = typeof recordOrId === 'string' ? this.get(recordOrId) : recordOrId;
+    const id = character?.id ?? (typeof recordOrId === 'string' ? recordOrId : '');
+    return path.join(this.root, safeFolderName(character?.folder) || id);
   }
 
   filePath(id, storedName) {

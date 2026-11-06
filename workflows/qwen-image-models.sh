@@ -1,8 +1,9 @@
 #!/bin/bash
 # Boot script for the Qwen-Image model download pod.
-# Downloads the four files the Qwen-Image-2512 workflow loads into the shared
-# network volume, then serves this directory over HTTP so the download can be
-# followed from outside (RunPod has no exec API).
+# Downloads the files the Qwen-Image-2512 (text-to-image) and Qwen-Image-Edit
+# 2509 (reference-image) workflows load into the shared network volume, then
+# serves this directory over HTTP so the download can be followed from outside
+# (RunPod has no exec API).
 #
 # Partial files are kept under $S/dl-cache, so a reaped pod can simply be
 # recreated and the download resumes.
@@ -64,6 +65,18 @@ JOBS = [
         "lightx2v/Qwen-Image-2512-Lightning",
         "Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors",
         f"{M}/loras/Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors",
+    ),
+    (
+        "edit_diffusion",
+        "Comfy-Org/Qwen-Image-Edit_ComfyUI",
+        "split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors",
+        f"{M}/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors",
+    ),
+    (
+        "edit_lora",
+        "lightx2v/Qwen-Image-Lightning",
+        "Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
+        f"{M}/loras/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
     ),
 ]
 

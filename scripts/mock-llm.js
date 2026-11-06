@@ -225,6 +225,39 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    const isLookDesigner = messages.some((message) => (
+      message.role === 'system' && String(message.content).includes('服装设计师')
+    ));
+    if (isLookDesigner) {
+      const userText = messages
+        .filter((message) => message.role === 'user')
+        .map((message) => String(message.content ?? ''))
+        .join('\n');
+      const name = userText.match(/角色名：(.+)/)?.[1]?.trim() || '角色';
+      const category = userText.match(/换装分类：(.+)/)?.[1]?.trim() || '新造型';
+      const label = /默认|default/i.test(category) ? '换装造型' : category;
+      const content = JSON.stringify({
+        variantLabel: label,
+        description: `${name}的${label}造型，整体气质干净利落，配色克制。`,
+        prompt: `同一张脸，保持原有五官、年龄和体型，换成${label}风格的服装：`
+          + '合身剪裁，层次清楚，面料有细微纹理，发型与妆容同步调整，纯白背景，'
+          + '2x3 六视图角色板（头正/头侧/头背 + 全身正/全身侧/全身背），不要文字和水印。'
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'mock-look',
+        object: 'chat.completion',
+        model: parsed.model ?? 'mock',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content },
+          finish_reason: 'stop'
+        }],
+        usage: { prompt_tokens: 200, completion_tokens: 200 }
+      }));
+      return;
+    }
+
     const isDirector = messages.some((message) => (
       message.role === 'system' && String(message.content).includes('drama director and H3 prompt writer')
     ));

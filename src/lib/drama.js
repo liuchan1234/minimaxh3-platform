@@ -21,7 +21,7 @@ import {
   variantDisplayLabel
 } from './character-variants.js';
 import { projectStyle, resolveStyle } from './styles.js';
-import { buildSubjectPrompt } from './asset-images.js';
+import { buildEditPromptText, buildSubjectPrompt } from './asset-images.js';
 import { archiveFolderFor } from './drama-archive.js';
 
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
@@ -374,6 +374,11 @@ export class DramaManager {
           variant.libraryVariantId = nextId;
           planChanged = true;
         }
+        if (variant.referenceImageId
+          && !(asset?.images ?? []).some((image) => image.id === variant.referenceImageId)) {
+          variant.referenceImageId = null;
+          planChanged = true;
+        }
         if (!variant.approvedImageId) continue;
         const images = libVariant ? imagesForVariant(asset.images, libVariant.id) : [];
         if (!images.some((image) => image.id === variant.approvedImageId)) {
@@ -480,17 +485,54 @@ export class DramaManager {
     const assetOf = (subject) => (subject.libraryId && byId.get(subject.libraryId))
       || byName.get(`${subject.kind}:${subject.name.toLowerCase()}`)
       || null;
-    const imageView = (asset, image) => ({
-      id: image.id,
-      view: image.view ?? '',
-      originalName: image.originalName ?? '',
-      url: `/api/characters/${asset.id}/images/${encodeURIComponent(image.storedName)}`
-    });
+    const imageView = (asset, image) => {
+      const libraryVariant = (asset.kind ?? 'character') === 'character'
+        ? findLibraryVariant(asset, { variantId: image.variantId ?? DEFAULT_VARIANT_ID })
+        : null;
+      return {
+        id: image.id,
+        view: image.view ?? '',
+        originalName: image.originalName ?? '',
+        ...(libraryVariant ? {
+          variantId: libraryVariant.id,
+          variantLabel: variantDisplayLabel(libraryVariant.label)
+        } : {}),
+        url: `/api/characters/${asset.id}/images/${encodeURIComponent(image.storedName)}`
+      };
+    };
     const audioView = (asset) => (asset?.audios ?? []).map((audio) => ({
       id: audio.id,
       originalName: audio.originalName ?? '',
       url: `/api/characters/${asset.id}/audios/${encodeURIComponent(audio.storedName)}`
     }));
+
+    /**
+     * Which still Qwen-Image-Edit would use for this look. Mirrors
+     * resolveLookReference in asset-images.js so the card can show the exact
+     * reference (and the exact prompt) the runner will submit.
+     */
+    const referenceFor = (subject, variant, asset) => {
+      if (!asset || subject.kind !== 'character' || !variant) {
+        return { explicit: null, auto: null, effective: null, mode: 'none' };
+      }
+      const images = asset.images ?? [];
+      const explicit = variant.referenceImageId
+        ? images.find((image) => image.id === variant.referenceImageId) ?? null
+        : null;
+      if (explicit) return { explicit, auto: null, effective: explicit, mode: 'manual' };
+      if (variant.referenceDisabled) return { explicit: null, auto: null, effective: null, mode: 'disabled' };
+      // The default look is the identity anchor; a named look borrows it.
+      if (variant.id === DEFAULT_VARIANT_ID) {
+        return { explicit: null, auto: null, effective: null, mode: 'none' };
+      }
+      const def = normalizePlanVariants(subject)[0];
+      const defLib = findLibraryVariant(asset, { variantId: def?.libraryVariantId, label: '' });
+      const defImages = imagesForVariant(images, defLib?.id ?? DEFAULT_VARIANT_ID);
+      const auto = defImages.find((image) => image.id === def?.approvedImageId)
+        ?? defImages[defImages.length - 1]
+        ?? null;
+      return { explicit: null, auto, effective: auto, mode: auto ? 'auto' : 'none' };
+    };
 
     /**
      * One card row. For a character this is one look, so images, approved
@@ -517,6 +559,7 @@ export class DramaManager {
       const used = isCharacter
         ? variantUsed(project, subject, variant)
         : subjectUsed(project, subject, asset);
+      const reference = isCharacter ? referenceFor(subject, variant, asset) : null;
       const item = {
         key: subject.key,
         identityKey: subject.key,
@@ -547,15 +590,29 @@ export class DramaManager {
         approvedImageId: approved ? approvedImageId : null,
         approved,
         images,
-        audios
+        audios,
+        referenceImageId: reference?.explicit?.id ?? null,
+        referenceAutoImageId: reference?.auto?.id ?? null,
+        referenceEffectiveImageId: reference?.effective?.id ?? null,
+        referenceMode: reference?.mode ?? 'none',
+        referenceUrl: reference?.effective
+          ? imageView(asset, reference.effective).url
+          : '',
+        referenceLabel: reference?.effective
+          ? (imageView(asset, reference.effective).variantLabel ?? '')
+          : ''
       };
       // A per-project override wins verbatim; otherwise show the exact text
       // the image runner will submit, style line and layout boilerplate
       // included. The raw storyboard `imagePrompt` is only the per-subject
       // description, so it is not what the UI should present as "the prompt".
       const override = String((isCharacter ? variant?.promptOverride : subject.promptOverride) ?? '').trim();
-      item.imagePromptFinal = override || buildSubjectPrompt(item, { style: style.text });
+      const basePrompt = override || buildSubjectPrompt(item, { style: style.text });
+      item.imagePromptFinal = reference?.effective
+        ? buildEditPromptText(item, { style: style.text, base: override })
+        : basePrompt;
       item.imagePromptCustom = Boolean(override);
+      item.imagePromptMode = reference?.effective ? 'edit' : 'text';
       item.imageNegative = style.negative;
       return item;
     };
@@ -1048,6 +1105,7 @@ export class DramaManager {
         for (const variant of variants) {
           variant.libraryVariantId = null;
           variant.approvedImageId = null;
+          variant.referenceImageId = null;
         }
         subject.variants = variants;
         mirrorPlanDefault(subject);
@@ -1077,7 +1135,10 @@ export class DramaManager {
             label: variant.label
           });
           variant.libraryVariantId = libVariant?.id ?? null;
-          if (changed) variant.approvedImageId = null;
+          if (changed) {
+            variant.approvedImageId = null;
+            variant.referenceImageId = null;
+          }
           if (variant.approvedImageId && (!variant.libraryVariantId
             || !imagesForVariant(asset.images ?? [], variant.libraryVariantId)
               .some((image) => image.id === variant.approvedImageId))) {
@@ -1122,6 +1183,46 @@ export class DramaManager {
       subject.variants = variants;
       mirrorPlanDefault(subject);
     }
+    project.updatedAt = Date.now();
+    await this.persist();
+    return project;
+  }
+
+  /**
+   * Choose the reference still for one look. `referenceImageId` accepts a
+   * library image id (pin that picture), '' (auto: borrow the default look's
+   * approved still), or 'none' (always text-to-image for this look).
+   */
+  async saveAssetReference(project, subjectKey, referenceImageId, variantId = DEFAULT_VARIANT_ID) {
+    this.assertEditable(project);
+    const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
+    if (!subject) throw bad(404, '资产清单里没有这一项');
+    if ((subject.kind ?? 'character') !== 'character') {
+      throw bad(400, '参考图只用于角色造型');
+    }
+    const variants = normalizePlanVariants(subject);
+    const wanted = planVariantId(variantId);
+    const variant = variants.find((item) => item.id === wanted);
+    if (!variant) throw bad(404, '这个造型不存在，请刷新资产清单');
+
+    const raw = String(referenceImageId ?? '').trim();
+    if (raw === 'none') {
+      variant.referenceDisabled = true;
+      delete variant.referenceImageId;
+    } else if (!raw) {
+      variant.referenceDisabled = false;
+      delete variant.referenceImageId;
+    } else {
+      const asset = assetForSubject(this.characters, subject);
+      if (!asset) throw bad(400, '这个角色还没有绑定素材库记录，先上传或生成一张图');
+      const image = (asset.images ?? []).find((item) => item.id === raw);
+      if (!image) throw bad(400, '这张参考图不属于该角色，请刷新后重试');
+      variant.referenceImageId = image.id;
+      variant.referenceDisabled = false;
+    }
+
+    subject.variants = variants;
+    mirrorPlanDefault(subject);
     project.updatedAt = Date.now();
     await this.persist();
     return project;
@@ -1728,11 +1829,11 @@ export class DramaManager {
   }
 
   characterImagePath(characterId, storedName) {
-    return path.join(this.store.path('characters'), characterId, path.basename(storedName));
+    return path.join(this.characters.dirFor(characterId), path.basename(storedName));
   }
 
   characterAudioPath(characterId, storedName) {
-    return path.join(this.store.path('characters'), characterId, path.basename(storedName));
+    return path.join(this.characters.dirFor(characterId), path.basename(storedName));
   }
 
   async remove(project) {

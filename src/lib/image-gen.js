@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { buildImagePrompt, extractImageOutputs } from './image-workflow.js';
+import { buildEditPrompt, buildImagePrompt, extractImageOutputs } from './image-workflow.js';
 import { RunPod } from './runpod.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -15,10 +15,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * pod can be stopped without stopping the other.
  */
 export class ImageGen {
-  constructor({ runpod, comfyFactory, template, config, store }) {
+  constructor({ runpod, comfyFactory, template, editTemplate = null, config, store }) {
     this.runpod = runpod;
     this.comfyFactory = comfyFactory;
     this.template = template;
+    // Qwen-Image-Edit graph used when a reference image is available. Optional:
+    // deployments without it keep text-to-image only.
+    this.editTemplate = editTemplate;
     this.config = config;
     this.store = store;
     // Idle bookkeeping for the auto-stop watcher. Not persisted: the pod's own
@@ -35,6 +38,11 @@ export class ImageGen {
 
   get enabled() {
     return Boolean(this.template && (this.runpod || this.config.comfyUrlOverride));
+  }
+
+  /** Reference-image generation needs the edit graph and a working ComfyUI. */
+  get editEnabled() {
+    return Boolean(this.editTemplate && (this.runpod || this.config.comfyUrlOverride));
   }
 
   async currentPodId() {
@@ -80,11 +88,31 @@ export class ImageGen {
     steps,
     cfg,
     prefix = 'qwen/asset',
+    references = [],
     shouldCancel = () => false
   } = {}) {
     this.touch();
     try {
-      const built = buildImagePrompt(this.template, {
+      const refs = (Array.isArray(references) ? references : [])
+        .filter((ref) => ref?.filePath)
+        .slice(0, 3);
+      if (refs.length && !this.editTemplate) {
+        throw new Error('参考图生图未配置：缺少 IMAGE_EDIT_WORKFLOW_PATH 或编辑工作流读取失败');
+      }
+
+      const { comfy, podId } = await this.resolvedComfy();
+      await this.waitReady(comfy, { shouldCancel });
+
+      // ComfyUI's LoadImage reads from its input directory, so every reference
+      // has to be uploaded before the graph is submitted.
+      const uploaded = [];
+      for (const [index, ref] of refs.entries()) {
+        const name = ref.filename || `reference-${index + 1}.png`;
+        const result = await comfy.upload(ref.filePath, name);
+        uploaded.push(result.name);
+      }
+
+      const common = {
         prompt,
         negative,
         width,
@@ -93,15 +121,25 @@ export class ImageGen {
         steps,
         cfg,
         prefix,
-        unetName: this.config.unetName || undefined,
         clipName: this.config.clipName || undefined,
-        vaeName: this.config.vaeName || undefined,
-        loraName: this.config.loraName === undefined ? undefined : this.config.loraName,
-        loraStrength: this.config.loraStrength
-      });
-
-      const { comfy, podId } = await this.resolvedComfy();
-      await this.waitReady(comfy, { shouldCancel });
+        vaeName: this.config.vaeName || undefined
+      };
+      const built = uploaded.length
+        ? buildEditPrompt(this.editTemplate, {
+          ...common,
+          referenceNames: uploaded,
+          unetName: this.config.editUnetName || undefined,
+          loraName: this.config.editLoraName === undefined
+            ? undefined
+            : this.config.editLoraName,
+          loraStrength: this.config.editLoraStrength ?? this.config.loraStrength
+        })
+        : buildImagePrompt(this.template, {
+          ...common,
+          unetName: this.config.unetName || undefined,
+          loraName: this.config.loraName === undefined ? undefined : this.config.loraName,
+          loraStrength: this.config.loraStrength
+        });
 
       const promptId = await comfy.submit(built.prompt, 'h3-platform-image');
       const deadline = Date.now() + this.config.runtimeMs;

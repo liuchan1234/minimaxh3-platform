@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { CharacterLibrary } from '../src/lib/characters.js';
+import { CharacterLibrary, folderNameFor, safeFolderName } from '../src/lib/characters.js';
 import { Store } from '../src/lib/store.js';
 
 const PNG = Buffer.concat([
@@ -345,6 +345,107 @@ test('ensureVariant 幂等创建并复用造型', async () => {
   const b = await library.ensureVariant(character.id, { label: ' 古装 ' });
   assert.equal(a.id, b.id);
   assert.equal(library.get(character.id).variants.length, 2);
+  await cleanup();
+});
+
+test('folderNameFor 清洗可读目录名并保持唯一', () => {
+  const used = new Set();
+  const first = folderNameFor('苏念薇', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', used);
+  assert.equal(first, '苏念薇-aaaaaaaa');
+  assert.equal(folderNameFor('苏念薇', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', used), '苏念薇-aaaaaaaa-2');
+  assert.match(folderNameFor('a/b:c*?', 'ffffffff-0000-0000-0000-000000000000'), /^a b c-/);
+  assert.match(folderNameFor('CON', '12345678-0000-0000-0000-000000000000'), /^角色-CON-/);
+  assert.equal(folderNameFor('   ', '12345678-0000-0000-0000-000000000000'), '角色-12345678');
+});
+
+test('safeFolderName 拒绝路径穿越和保留目录', () => {
+  assert.equal(safeFolderName('../evil'), '');
+  assert.equal(safeFolderName('..'), '');
+  assert.equal(safeFolderName('.tmp'), '');
+  assert.equal(safeFolderName('a/b'), '');
+  assert.equal(safeFolderName(''), '');
+  assert.equal(safeFolderName('苏念薇-12345678'), '苏念薇-12345678');
+});
+
+test('创建角色时生成可读目录，公开视图带 folder', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇' });
+  assert.match(character.folder, /^苏念薇-[a-z0-9]{8}$/);
+  const view = library.publicView(library.get(character.id));
+  assert.equal(view.folder, character.folder);
+  assert.equal((await fsp.stat(library.dirFor(character.id))).isDirectory(), true);
+  await cleanup();
+});
+
+test('旧 id 目录启动时迁移成可读目录且图片可读', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-char-folder-'));
+  const store = new Store(dir);
+  await store.init();
+  const id = '11111111-2222-3333-4444-555555555555';
+  const legacy = path.join(dir, 'characters', id);
+  await fsp.mkdir(legacy, { recursive: true });
+  await fsp.writeFile(path.join(legacy, 'a.png'), PNG);
+  await store.writeJson('characters.json', {
+    version: 2,
+    characters: [{
+      id,
+      name: '苏念薇',
+      kind: 'character',
+      images: [{ id: 'img-1', storedName: 'a.png', ext: '.png', view: 'sheet' }],
+      audios: [],
+      createdAt: 1,
+      updatedAt: 1
+    }]
+  });
+
+  const library = new CharacterLibrary({ store });
+  await library.init();
+  const record = library.get(id);
+  assert.match(record.folder, /^苏念薇-11111111$/);
+  assert.equal((await fsp.stat(library.dirFor(id))).isDirectory(), true);
+  assert.equal((await fsp.stat(library.filePath(id, 'a.png'))).size, PNG.length);
+  await assert.rejects(fsp.access(legacy));
+  assert.equal(record.updatedAt, 1);
+
+  // A second boot must not migrate again or touch the record.
+  const disk = await store.readJson('characters.json');
+  const again = new CharacterLibrary({ store });
+  await again.init();
+  assert.deepEqual((await store.readJson('characters.json')).characters, disk.characters);
+  await fsp.rm(dir, { recursive: true, force: true });
+});
+
+test('角色改名时目录跟着改，图片仍可读', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇' });
+  const image = await addImage(library, character.id);
+  const before = library.dirFor(character.id);
+  await library.update(character.id, { name: '林霜晚' });
+  const record = library.get(character.id);
+  assert.match(record.folder, /^林霜晚-[a-z0-9]{8}$/);
+  assert.notEqual(library.dirFor(character.id), before);
+  assert.equal((await fsp.stat(library.filePath(character.id, image.storedName))).size, PNG.length);
+  await assert.rejects(fsp.access(before));
+  await cleanup();
+});
+
+test('角色改成场景后目录不变，图片仍可读', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '牢房' });
+  const image = await addImage(library, character.id);
+  const before = library.dirFor(character.id);
+  await library.update(character.id, { kind: 'scene' });
+  assert.equal(library.dirFor(character.id), before);
+  assert.equal((await fsp.stat(library.filePath(character.id, image.storedName))).size, PNG.length);
+  await cleanup();
+});
+
+test('删除角色删除的是可读目录', async () => {
+  const { library, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇' });
+  const dir = library.dirFor(character.id);
+  await library.remove(character.id);
+  await assert.rejects(fsp.access(dir));
   await cleanup();
 });
 

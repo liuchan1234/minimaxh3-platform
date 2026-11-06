@@ -38,7 +38,7 @@
 
 默认新建的是**手动工作台**：每一步都要人点确认，平台不会自动开始烧 GPU。
 
-1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`；角色按**造型**分别计数，见下面的「角色造型」）。**角色**还可以带 1 条参考音频（MP3 / WAV 最稳，5–15 秒单人干声，不要背景音乐和混响）：这是 H3 的**音色参考**，只属于这个角色，重新上传会替换旧文件；情绪、语速、语气仍由分镜的「表演情绪」和台词控制，不需要录多条。参考音频和图片一起存在资产库，做短剧时不用再单独上传。
+1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`，每个资产一个独立文件夹，角色目录名可读（如 `苏念薇-3f2a9c1e/`）；角色按**造型**分别计数，见下面的「角色造型」和「角色文件夹与换装生成」）。**角色**还可以带 1 条参考音频（MP3 / WAV 最稳，5–15 秒单人干声，不要背景音乐和混响）：这是 H3 的**音色参考**，只属于这个角色，重新上传会替换旧文件；情绪、语速、语气仍由分镜的「表演情绪」和台词控制，不需要录多条。参考音频和图片一起存在资产库，做短剧时不用再单独上传。
 2. 粘贴故事原文、勾选本集资产、选**本集节奏**、画幅和**画面风格** →「生成分镜」。不再手填总时长：DeepSeek 先按故事信息量和节奏估算本集时长（`estimatedSeconds`），再按这个时长拆镜。节奏分三档——**舒缓**（约 60–100 秒，6–10 镜，留白多）、**标准**（约 35–65 秒，4–8 镜）、**紧凑**（约 20–40 秒，3–6 镜，对白密）；参考区间只用于提示模型，硬上限仍是 `DRAMA_MAX_PROJECT_SECONDS`（默认 120 秒）。故事太长时会返回常驻提示，建议拆成多集。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。生成后直接进入项目工作区。
 
    **画面风格**是全片锁定的：选「真人电影感 / 3D 国漫仙侠 / 厚涂国漫 / 日系动画」之一，风格描述会同时写进拆镜提示词、每张资产图提示词和每个镜头提示词，并配一组负向提示词（选真人就压动漫/CG，选 3D 就压真实皮肤）。「智能」表示让拆镜模型自己决定。风格可以在工作区头部随时改，但**已生成的资产图不会自动重画**，需要重新生图；直接改风格文本等于自定义风格，预设会被清掉。资产卡片里展开「最终生图提示词（含画面风格）」，可以看到实际提交给 Qwen 的完整提示词和对应的负向提示词。场景名统一用「地点-时段」（如「客厅-夜」），全片同名即复用同一张场景图。
@@ -72,6 +72,23 @@
 - **旧项目**：升级后自动变成「只有默认造型」，不用重新拆镜、也不用重生成提示词；镜头没有 `characterVariants` 时一律按默认造型处理，行为和以前一致。
 
 数据上，素材库角色记录升级到 v2：`variants: [{id, label, description, imagePrompt, sheetLayout, sheetViews}]`（`id` 为 `default` 或 `var-<uuid>`，改标签不改 id），图片带 `variantId`；项目资产清单的每个角色 subject 也带 `variants`，镜头用 `characterVariants: {角色key: 造型id}` 记录本镜造型。迁移只补默认造型和 `variantId`，不删图、不改时间戳、不强制重新拆镜。
+
+### 角色文件夹与换装生成
+
+**每个资产一个可读文件夹。** 素材库里每个角色 / 场景 / 道具现在是一张可折叠的文件夹卡片，头部显示名称、种类、造型/图片/音频数量和磁盘目录名（如 `苏念薇-3f2a9c1e`），展开后才是造型分组、缩略图、上传、【✨ 换装生成】和改资料/删除。生成中的任务会在收起状态下也在文件夹头部显示进度。
+
+磁盘上，角色记录写入 `DATA_DIR/characters/<角色名>-<短id>/`（角色名截断、清洗 Windows 非法字符和保留名）；场景 / 道具没有 `folder`，仍以记录 id 为目录。旧版本留下的角色目录 `characters/<uuid>/` 会在启动时按记录的 `folder` **幂等迁移**过去：目标不存在就 rename，新旧目录同时存在就把文件合并进新目录，单个资产失败只记日志、不影响启动，也不修改 `updatedAt`。改名角色时会尝试把目录一起 rename；目标已存在或文件被占用（Windows）则保留旧目录，记录里的 `folder`（场景/道具为 id）始终是唯一路径来源。**外部备份 / 同步工具请按记录的 `folder` 字段或可读目录名走，不要写死角色的 `<id>/`。**
+
+**换装生成。** 展开角色文件夹 →「✨ 换装生成」：
+
+- 内置分类：仙子、古风、现代都市、民国、校园、职场、武侠、赛博朋克、礼服、奇幻；也可以「＋ 新建分类」添加自己的分类（名称 + 关键词提示，最多 50 个，可删除）。自定义分类只影响之后的新任务。
+- 点「随机创作提示词」会用 `DEEPSEEK_API_KEY` 让模型结合角色名 / 描述 / 已有造型和分类关键词写一套新的服装、发型、妆容、配饰，回填可编辑的「造型标签 / 造型描述 / 生成提示词」；每次结果都不同，可以反复重掷。没有配 LLM 时按钮禁用，但仍可手写提示词生成。
+- 参考图默认取默认造型里最新的六视图角色板，其次默认造型最新图，也可以从该角色现有图片里另选一张。角色还没有图片时不能生成，先上传定妆图。
+- 生成走 **Qwen-Image-Edit 2509**（同一张脸、只换装），输出 **1056×1584 的 2×3 六视图角色板**；和项目资产生图共用同一个 GPU 串行门，不会同时跑两张图。生图空闲检查也把换装任务算作忙碌，不会中途停 pod。
+- 结果先落在 `characters/.tmp/` **只做预览**：满意后点「保存到角色文件夹」，才会创建/复用造型并把图片写进该角色的可读目录；「重新生成」或「丢弃」不会留下记录。预览默认保留 24 小时，重启后清空。
+- 保存时造型标签不能为空或「默认」，否则回退到分类名——换装图永远不会写进默认造型；每个造型最多 `CHARACTER_IMAGES_MAX`（默认 6）张图，保存前就会检查，超限提示换标签或删旧图。任务状态为 `queued / running / done / failed / cancelled / saved`，失败信息显示在面板里。
+
+对应接口见下面的 [接口](#接口)。`GET /api/config` 的 `drama` 下多一个 `lookStudio.enabled`（参考图生图工作流是否可用），分类列表由素材库页按需请求 `/api/look-categories`。
 
 ## 小说工作台
 
@@ -194,8 +211,10 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `models/text_encoders/` | `qwen_2.5_vl_7b_fp8_scaled.safetensors` |
 | `models/vae/` | `qwen_image_vae.safetensors` |
 | `models/loras/` | `Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors` |
+| `models/diffusion_models/` | `qwen_image_edit_2509_fp8_e4m3fn.safetensors`（参考图生图，可选） |
+| `models/loras/` | `Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors`（参考图生图，可选） |
 
-RunPod 的 pod 没有 exec 接口，所以下载本身就是一个小 CPU pod 的启动脚本：它把四个文件写进 `/runpod-volume/models/…`，把进度写进 `ui-comfy-image/dl.log`，再把那个目录用 HTTP 暴露出来让人在外面读。本地脚本负责租 pod、跟日志、下完把 pod 删掉：
+RunPod 的 pod 没有 exec 接口，所以下载本身就是一个小 CPU pod 的启动脚本：它把文件写进 `/runpod-volume/models/…`，把进度写进 `ui-comfy-image/dl.log`，再把那个目录用 HTTP 暴露出来让人在外面读。本地脚本负责租 pod、跟日志、下完把 pod 删掉：
 
 ```bash
 node scripts/download-qwen-models.mjs          # 先建 pod，再等下载，完成即删除
@@ -203,7 +222,7 @@ node scripts/download-qwen-models.mjs --keep   # 留着 pod 自己看日志
 node scripts/download-qwen-models.mjs --pod <id>  # 接已经存在的下载 pod
 ```
 
-合计约 31 GB，EU-RO-1 上一般 10–40 分钟，CPU pod 费用几美分。这个账号上的 pod 会被别的自动化删掉，所以脚本会重新建 pod 接着下——半截文件留在 `ui-comfy-image/dl-cache/`，`hf_hub_download` 断点续传，不会从头再来。
+只做文生图时合计约 31 GB，加上参考图生图的两个文件约 52 GB；EU-RO-1 上一般 10–40 分钟，CPU pod 费用几美分。这个账号上的 pod 会被别的自动化删掉，所以脚本会重新建 pod 接着下——半截文件留在 `ui-comfy-image/dl-cache/`，`hf_hub_download` 断点续传，不会从头再来。
 
 对应请求体是 `workflows/qwen-image-download-pod.json`，可读版启动脚本是 `workflows/qwen-image-models.sh`（改了脚本要重新生成 JSON 的 `dockerStartCmd[2]`）。已经有 shell 的机器上也可以手动 `hf download`，把文件按上表放进 `$V/models/` 对应目录即可。
 
@@ -220,7 +239,7 @@ fp8 的 20B 主模型约 20 GB。2026-10-29 在 4090（23.5 GiB 可用）上实�
 启动脚本额外做两件事：
 
 - 先用 **8189** 端口把 `boot.log` 暴露出来。8188 要等 ComfyUI 监听才通，没有这个端口时整个启动过程是黑的；2026-10-29 实测就是靠它才看到 10 分钟里时间花在哪。
-- 检查四个模型文件，逐条打印 `MODEL OK <大小> <路径>` 或 `MODEL MISSING`，不用等到生图时才看到 ComfyUI 的 “value not in list”。
+- 检查全部模型文件（含参考图生图的两个），逐条打印 `MODEL OK <大小> <路径>` 或 `MODEL MISSING`，不用等到生图时才看到 ComfyUI 的 “value not in list”。
 
 冷启动实测 **~11 分钟**（两次：639 s、657 s），时间几乎全在 ComfyUI 导入核心节点上——代码和 venv 都在网络卷上，几千个 `.py` 从网络文件系统读进来就是这个速度，关掉自定义节点也没变快。所以 `IMAGE_POD_WAKE_TIMEOUT_MS` 默认给了 20 分钟，**画一批图时别中途停 pod**；第一张图还要额外等 20 GB 权重读进显存（124 s），之后每张才 16–20 s。
 
@@ -236,6 +255,30 @@ IMAGE_POD_ID=<pod-id>
 生图 GPU 会自己省钱：队列空满、且连续 `IMAGE_IDLE_STOP_MINUTES`（默认 15 分钟）没有任何生图任务时，服务端直接删 pod 释放 GPU，状态写回 `image-pod.json`（`autoStoppedAt`）。有排队或正在跑的任务时绝不提前停；想手动控制就把它设成 `0`。注意停机后下一次生图要重新经历那 ~11 分钟冷启动。
 
 启停入口在右上角的 **GPU 状态浮层**里（视频 GPU 下面一块「生图 GPU」），短剧的资产阶段只保留「AI 补齐缺图」按钮。第一次生图本来就会自动租 pod，浮层里的启动只是提前热身。
+
+### 参考图生图：同一张脸换造型
+
+同一角色有两套造型（现代职场装、仙界官服）时，纯文生图会把两张脸画成两个人。开启参考图生图后，非默认造型会以同一角色已有的一张定妆图为依据，用 **Qwen-Image-Edit 2509** 只换服装、发型和妆容，脸保持同一个人：
+
+- **默认造型**永远走文生图——它本身就是全片的身份锚点，从自己生成自己没有意义。
+- **非默认造型**默认「自动」：借用默认造型**已采用**的那张定妆图；默认造型还没采用图时退到最新一张。没有可用图就按文生图生成。
+- 资产卡上每个造型多一个「参考图（保持同一张脸）」下拉：自动 / 不使用参考图（文生图）/ 指定该角色的任意一张图。指定图在状态里是显式 id，自动是空串，关闭是 `none`。
+- 自动模式在编辑工作流不可用时**静默回退文生图**并在任务里留一条 warning；手动指定的图不会被悄悄降级，会直接报错「参考图生图未配置」。
+- 自定义提示词仍然原样提交；参考图生图的提示词会先加一段「只把参考图当身份依据、保持同一张脸、按文字换装」的指令，再接上造型提示词。负向提示词照常来自画面风格。
+
+实现上参考图走 `TextEncodeQwenImageEditPlus` 的 `image1`（ComfyUI 会把参考图缩放到约 1024×1024 后把 latent 打包进 conditioning），空 latent 只负责输出尺寸，所以六视图板的尺寸和文生图完全一致，提示词里的 `<Picture N>`、裁切逻辑都不受影响。工作流在 `workflows/qwen-image-edit-2509-api.json`。
+
+- `IMAGE_EDIT_WORKFLOW_PATH` 指向编辑工作流；**留空或删掉文件即关闭**，资产卡不显示参考图下拉，行为回到纯文生图。
+- `IMAGE_EDIT_UNET` / `IMAGE_EDIT_LORA` / `IMAGE_EDIT_LORA_STRENGTH` 可覆盖模型文件名和强度；`IMAGE_EDIT_LORA=` 留空则移除编辑用的 Lightning 节点。默认 4 步 / cfg 1。
+- 编辑模型是另一个 20 GB 的 UNet，和文生图模型不会同时常驻；第一次生成编辑图会重新从卷里读权重，`IMAGE_MAX_RUNTIME_MS` 默认 10 分钟对 1056×1584 够用。显存吃紧时把造型尺寸调小，或关掉参考图生图。
+
+对应接口是 `PATCH /api/drama/projects/:id/asset-plan` 的 `referenceImageId`（配合 `subjectKey` 和 `variantId`）：
+
+```json
+{ "subjectKey": "character:苏念薇", "variantId": "古装官服", "referenceImageId": "" }
+```
+
+`""` = 自动借用默认造型、`"none"` = 关闭参考图、其他值 = 把该角色的某张图固定为参考。参考图必须属于该角色，否则返回 400。
 
 ### 换成别的工作流
 
@@ -266,6 +309,9 @@ IMAGE_POD_ID=<pod-id>
 | `IMAGE_WORKFLOW_PATH` | 否 | `./workflows/qwen-image-2512-api.json` | 生图 API 工作流 |
 | `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` | 否 | 工作流里的值 | 模型文件名覆盖；`IMAGE_LORA=` 留空 = 不用 Lightning |
 | `IMAGE_STEPS` / `IMAGE_CFG` | 否 | `4` / `1` | 采样步数与 CFG（不用 Lightning 时约 40 / 4） |
+| `IMAGE_EDIT_WORKFLOW_PATH` | 否 | `./workflows/qwen-image-edit-2509-api.json` | 参考图生图 API 工作流；留空 = 关闭参考图生图 |
+| `IMAGE_EDIT_UNET` / `IMAGE_EDIT_LORA` | 否 | 编辑工作流里的值 | 编辑模型文件名覆盖；`IMAGE_EDIT_LORA=` 留空 = 不用编辑用 Lightning |
+| `IMAGE_EDIT_LORA_STRENGTH` | 否 | `1` | 编辑用 Lightning LoRA 强度 |
 | `IMAGE_POD_HOURLY_USD` | 否 | `0.89` | 生图 pod 费用估算 |
 | `IMAGE_POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等生图 GPU 就绪超时（冷启动实测约 11 分钟） |
 | `IMAGE_MAX_RUNTIME_MS` | 否 | `600000` | 单张图生成超时 |
@@ -276,7 +322,7 @@ IMAGE_POD_ID=<pod-id>
 | `R2_BUCKET` | 否 | — | 存储桶名称 |
 | `R2_ENDPOINT` | 否 | 自动 | 欧盟/自定义 endpoint，一般不用填 |
 | `R2_PREFIX` | 否 | 空 | 共用别的桶时的 key 前缀，例如 `xh_test`；空 = 直接写桶根 |
-| `DEEPSEEK_API_KEY` | 短剧拆镜必填 | — | 只存服务端；没有它「生成分镜」返回 503 |
+| `DEEPSEEK_API_KEY` | 短剧拆镜必填 | — | 只存服务端；没有它「生成分镜」和「随机换装提示词」返回 503 |
 | `DEEPSEEK_BASE_URL` | 否 | `https://api.deepseek.com` | 兼容网关或本地 mock |
 | `DEEPSEEK_MODEL` | 否 | `deepseek-chat` | 需要支持 JSON mode |
 | `DEEPSEEK_MAX_TOKENS` | 否 | `8192` | 分镜 JSON 的输出上限；8–10 镜的详细分镜可能超过 4096 |
@@ -439,6 +485,9 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | POST | `/api/jobs/:id/cancel` | 取消排队中或生成中的任务 |
 | GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
 | GET | `/api/jobs/:id/result` | 成片（附件下载） |
+| GET | `/api/look-categories` | 换装分类：内置 10 个 + 自定义（自定义项带 `custom: true`） |
+| POST | `/api/look-categories` | `{label, hint?}` → 201 `{category}`；与内置/自定义同名 409，自定义最多 50 个 |
+| DELETE | `/api/look-categories/:id` | 删除自定义分类；内置分类返回 400 |
 | GET | `/api/characters` | 资产库列表（角色 / 场景 / 道具） |
 | POST | `/api/characters` | `{name, description, voice, kind, sheetLayout, sheetViews, imagePrompt, variants?}`；`variants` 仅角色，全量造型数组，重复标签 409 |
 | PATCH | `/api/characters/:id` | 改资料 / 种类 / 角色板形式；带 `variants` 时全量替换造型（默认 / 唯一 / 有图的造型不能删） |
@@ -449,11 +498,17 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | POST | `/api/characters/:id/audios` | multipart `files`（MP3/WAV/FLAC/M4A/OGG/AAC，仅角色；重新上传替换旧音频）或 `{uploadId}` / `{assetId}` |
 | DELETE | `/api/characters/:id/audios/:audioId` | 删参考音频与文件 |
 | GET | `/api/characters/:id/audios/:file` | 参考音频试听（需登录，按扩展名设 `Content-Type`） |
+| GET | `/api/characters/:id/look-jobs` | `{enabled, jobs}`：该角色的换装任务（内存态，含 `status` / `previewUrl` / 保存结果） |
+| POST | `/api/characters/:id/look-prompt` | `{categoryId, extra?}` → LLM 生成的 `{variantLabel, description, prompt}`；未配置 LLM 503，每 IP 20 次/小时 |
+| POST | `/api/characters/:id/look-jobs` | `{categoryId, prompt, variantLabel?, description?, referenceImageId?}` → 202 `{job}`；参考图缺省自动选角色板，编辑工作流未配置 503 |
+| GET | `/api/characters/:id/look-jobs/:jobId/preview` | 预览 PNG（`Cache-Control: no-store`），只对 `done` 任务有效 |
+| POST | `/api/characters/:id/look-jobs/:jobId/save` | 保存到角色造型 → `{job, character}`；空/默认标签回退分类名，每造型满 6 张 409 |
+| DELETE | `/api/characters/:id/look-jobs/:jobId` | 取消或丢弃任务并删预览；已保存任务 409 |
 | GET | `/api/drama/projects` | 项目摘要列表（含 `mode` / `stage` / `pacing` / `estimatedSeconds`）；摘要不含镜头数组，镜头数看 `progress.total` |
 | POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, pacing?, storyboard?}`；`pacing` 为 `舒缓` / `标准` / `紧凑`（默认标准）。`targetSeconds` 仅为旧版兼容硬上限，不再作为提示词目标 |
 | GET | `/api/drama/projects/:id` | 完整项目、镜头（含 `characterVariants`）、资产清单（角色含 `variants`）、提示词记录、进度 |
 | PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled） |
-| PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId, variantId?}` 映射资产库记录；`{subjectKey, promptOverride, variantId?}` 保存该资产（或该造型）的自定义生图提示词（空串恢复自动）；`variantId` 缺省为默认造型 |
+| PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId, variantId?}` 映射资产库记录；`{subjectKey, promptOverride, variantId?}` 保存该资产（或该造型）的自定义生图提示词（空串恢复自动）；`{subjectKey, variantId?, referenceImageId}` 设置造型参考图（空串 = 自动、`none` = 关闭、图片 id = 固定）；`variantId` 缺省为默认造型 |
 | POST | `/api/drama/projects/:id/prompts` | `{shotId?}` 按 `<Subject N>` / `<Picture N>` 生成并保存每镜最终提示词；已有视频的镜头锁定（单镜请求返回 409，批量请求跳过） |
 | GET | `/api/drama/projects/:id/asset-images` | `{enabled, tasks}`：本项目的生图队列（内存态） |
 | POST | `/api/drama/projects/:id/asset-images` | `{subjectKeys?, force?}` 排队生成资产图；`subjectKeys` 支持 `character:名字::造型标签`（普通 key = 默认造型）；不给 `subjectKeys` 就是补齐缺图，返回 202 |
@@ -513,7 +568,7 @@ src/lib/assets.js    素材库元数据 + 文件夹/移动 + 提交后校验 + �
 src/lib/media.js     扩展名/文件头白名单（上传和素材库共用）
 src/lib/runpod.js    RunPod REST（查询/启停/重建/每小时 2 次上限）
 src/lib/store.js     原子 JSON 写、目录初始化
-src/lib/characters.js  角色库 + 定妆图 / 参考音频（卷内存储、文件头校验）
+src/lib/characters.js  角色库 + 可读文件夹/旧目录迁移 + 定妆图 / 参考音频（文件头校验）
 src/lib/character-variants.js 角色造型的纯函数：标签归一、id、qualified key、镜头 map 校验
 src/lib/drama.js       短剧项目状态机、持久化、重启对账、校验、估算
 src/lib/drama-runner.js 逐镜生成、取消、失败重试、ffmpeg 合成
@@ -526,12 +581,17 @@ src/lib/llm.js         DeepSeek 客户端（分镜走 JSON mode，小说正文�
 src/lib/ffmpeg.js      ffprobe 探测、concat-copy、归一化重编（spawn、无 shell）
 src/lib/image-workflow.js  按 class_type 改写 Qwen 生图 API 图（纯函数）
 src/lib/image-gen.js   生图 pod 的 Comfy 客户端：唤醒、提交、轮询、取图
+src/lib/image-gate.js  单 GPU 串行门（项目资产图与换装生成共用一个 ComfyUI）
 src/lib/asset-images.js 资产图队列 + 提示词模板（六视图 / 场景 / 道具）
+src/lib/look-categories.js 换装分类：内置 10 类 + 自定义分类持久化
+src/lib/look-studio.js 换装生成：LLM 提示词、参考图编辑任务、预览/保存/丢弃
 public/              单页前端（lib.js 共用工具，drama.js 短剧页签，
                      variant-ui.js 造型分组/镜头下拉纯函数，
+                     look-studio-ui.js 角色文件夹/换装面板纯函数，
                      novel.html / novel.js / novel.css 小说工作台）
 workflows/           api-base.json（已验证的 26 节点 API 图）、三个 pod 创建 payload、
-                     qwen-image-2512-api.json（生图 API 图）、
+                     qwen-image-2512-api.json（文生图 API 图）、
+                     qwen-image-edit-2509-api.json（参考图生图 API 图）、
                      qwen-image-{boot,models}.sh（两个 pod 启动脚本的可读版）
 scripts/             mock-comfy.js、mock-llm.js、smoke.mjs、drama-smoke.mjs、
                      download-qwen-models.mjs（把生图模型下到网络卷）

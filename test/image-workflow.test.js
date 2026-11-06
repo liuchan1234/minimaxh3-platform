@@ -4,12 +4,20 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildSubjectPrompt, DEFAULT_SIZES } from '../src/lib/asset-images.js';
-import { buildImagePrompt, extractImageOutputs } from '../src/lib/image-workflow.js';
+import {
+  buildEditPromptText,
+  buildSubjectPrompt,
+  DEFAULT_SIZES,
+  resolveLookReference
+} from '../src/lib/asset-images.js';
+import { buildEditPrompt, buildImagePrompt, extractImageOutputs } from '../src/lib/image-workflow.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const template = JSON.parse(
   await fsp.readFile(path.join(here, '..', 'workflows', 'qwen-image-2512-api.json'), 'utf8')
+);
+const editTemplate = JSON.parse(
+  await fsp.readFile(path.join(here, '..', 'workflows', 'qwen-image-edit-2509-api.json'), 'utf8')
 );
 
 const byClass = (graph, name) => Object.values(graph).filter((node) => node.class_type === name);
@@ -69,6 +77,81 @@ test('buildImagePrompt rejects a graph without two text encoders', () => {
   assert.throws(() => buildImagePrompt(broken, { prompt: 'x' }), /CLIPTextEncode/);
 });
 
+test('buildEditPrompt uploads the reference name into LoadImage and both encoders', () => {
+  const { prompt, params } = buildEditPrompt(editTemplate, {
+    prompt: '换成青灰色官服',
+    negative: '文字',
+    referenceNames: ['uploaded-ref.png'],
+    width: 1024,
+    height: 1536,
+    seed: 7,
+    steps: 8,
+    cfg: 2
+  });
+
+  const load = byClass(prompt, 'LoadImage')[0];
+  assert.equal(load.inputs.image, 'uploaded-ref.png');
+
+  const encoders = byClass(prompt, 'TextEncodeQwenImageEditPlus');
+  assert.equal(encoders.length, 2);
+  assert.ok(encoders.some((node) => node.inputs.prompt === '换成青灰色官服'));
+  assert.ok(encoders.some((node) => node.inputs.prompt === '文字'));
+  for (const node of encoders) assert.deepEqual(node.inputs.image1, [Object.keys(prompt).find((id) => prompt[id] === load), 0]);
+
+  const latent = byClass(prompt, 'EmptySD3LatentImage')[0];
+  assert.equal(latent.inputs.width, 1024);
+  assert.equal(latent.inputs.height, 1536);
+  assert.equal(params.mode, 'edit');
+  assert.equal(params.referenceCount, 1);
+});
+
+test('buildEditPrompt wires a second reference into image2', () => {
+  const { prompt } = buildEditPrompt(editTemplate, {
+    prompt: 'x',
+    referenceNames: ['a.png', 'b.png']
+  });
+  const loads = byClass(prompt, 'LoadImage');
+  assert.equal(loads.length, 2);
+  assert.deepEqual(loads.map((node) => node.inputs.image).sort(), ['a.png', 'b.png']);
+
+  const encoders = byClass(prompt, 'TextEncodeQwenImageEditPlus');
+  for (const node of encoders) {
+    assert.ok(node.inputs.image1);
+    assert.ok(node.inputs.image2);
+  }
+});
+
+test('edit graph keeps ModelSampling in the chain and bypasses LoRA cleanly', () => {
+  const normal = buildEditPrompt(editTemplate, { prompt: 'x', referenceNames: ['a.png'] }).prompt;
+  const loraId = Object.keys(normal).find((id) => normal[id].class_type === 'LoraLoaderModelOnly');
+  const samplingId = Object.keys(normal).find((id) => normal[id].class_type === 'ModelSamplingAuraFlow');
+  assert.deepEqual(normal[samplingId].inputs.model, [loraId, 0]);
+  assert.deepEqual(normal['10'].inputs.model, [samplingId, 0]);
+
+  const bypassed = buildEditPrompt(editTemplate, {
+    prompt: 'x',
+    referenceNames: ['a.png'],
+    loraName: ''
+  }).prompt;
+  assert.equal(byClass(bypassed, 'LoraLoaderModelOnly').length, 0);
+  const unetId = Object.keys(bypassed).find((id) => bypassed[id].class_type === 'UNETLoader');
+  assert.deepEqual(bypassed[samplingId].inputs.model, [unetId, 0]);
+  assert.deepEqual(bypassed['10'].inputs.model, [samplingId, 0]);
+});
+
+test('buildEditPrompt requires a reference and the edit encoder nodes', () => {
+  assert.throws(() => buildEditPrompt(editTemplate, { prompt: 'x' }), /参考图/);
+
+  const broken = JSON.parse(JSON.stringify(editTemplate));
+  for (const [id, node] of Object.entries(broken)) {
+    if (node.class_type === 'TextEncodeQwenImageEditPlus') delete broken[id];
+  }
+  assert.throws(
+    () => buildEditPrompt(broken, { prompt: 'x', referenceNames: ['a.png'] }),
+    /TextEncodeQwenImageEditPlus/
+  );
+});
+
 test('extractImageOutputs finds the saved image', () => {
   const images = extractImageOutputs({
     outputs: { 11: { images: [{ filename: 'a.png', subfolder: 'qwen', type: 'output' }] } }
@@ -76,6 +159,88 @@ test('extractImageOutputs finds the saved image', () => {
   assert.equal(images.length, 1);
   assert.equal(images[0].filename, 'a.png');
   assert.deepEqual(extractImageOutputs({ outputs: {} }), []);
+});
+
+const referenceSubject = {
+  kind: 'character',
+  name: '苏念薇',
+  description: '二十五岁，女，眉眼清冷',
+  sheet: true,
+  variants: [
+    { id: 'default', label: '', approvedImageId: 'img-default', sheet: true },
+    { id: '古装官服', label: '古装官服', sheet: true }
+  ]
+};
+
+const referenceAsset = {
+  id: 'c1',
+  kind: 'character',
+  variants: [
+    { id: 'default', label: '' },
+    { id: 'var-x', label: '古装官服' }
+  ],
+  images: [
+    { id: 'img-default', variantId: 'default' },
+    { id: 'img-x', variantId: 'var-x' }
+  ]
+};
+
+const lookVariant = (id) => referenceSubject.variants.find((item) => item.id === id);
+
+test('非默认造型自动借用默认造型的采用图作为参考', () => {
+  const ref = resolveLookReference(referenceSubject, lookVariant('古装官服'), referenceAsset);
+  assert.equal(ref.mode, 'auto');
+  assert.equal(ref.image.id, 'img-default');
+});
+
+test('默认造型自身不做参考图生图', () => {
+  const ref = resolveLookReference(referenceSubject, lookVariant('default'), referenceAsset);
+  assert.deepEqual(ref, { image: null, mode: 'none' });
+});
+
+test('referenceDisabled 关闭自动参考，显式 id 优先', () => {
+  const disabled = { ...lookVariant('古装官服'), referenceDisabled: true };
+  assert.equal(resolveLookReference(referenceSubject, disabled, referenceAsset).mode, 'none');
+
+  const manual = { ...lookVariant('古装官服'), referenceImageId: 'img-x' };
+  const ref = resolveLookReference(referenceSubject, manual, referenceAsset);
+  assert.equal(ref.mode, 'manual');
+  assert.equal(ref.image.id, 'img-x');
+
+  const forced = resolveLookReference(referenceSubject, disabled, referenceAsset, {
+    referenceImageId: 'img-x'
+  });
+  assert.equal(forced.mode, 'manual');
+});
+
+test('非角色素材永远不走参考图生图', () => {
+  const scene = { kind: 'scene', name: '办公室', variants: [] };
+  assert.deepEqual(resolveLookReference(scene, { id: 'default' }, referenceAsset), {
+    image: null,
+    mode: 'none'
+  });
+});
+
+test('buildEditPromptText keeps the face and asks for the new costume', () => {
+  const text = buildEditPromptText(
+    { ...referenceSubject, variantLabel: '古装官服', description: '青灰色官服' },
+    { style: '古装职场轻喜剧', base: '换成青灰色官服，木构街署背景。' }
+  );
+  assert.match(text, /同一张脸/);
+  assert.match(text, /不要换人/);
+  assert.match(text, /不要沿用参考图里的旧服装/);
+  assert.match(text, /2×3/);
+  assert.match(text, /纯白背景/);
+  assert.match(text, /换成青灰色官服/);
+  // A custom prompt is used verbatim instead of re-appending the style.
+  assert.doesNotMatch(text, /古装职场轻喜剧/);
+});
+
+test('buildEditPromptText falls back to the framed prompt without an override', () => {
+  const text = buildEditPromptText({ ...referenceSubject, variantLabel: '古装官服' }, { style: '电影感' });
+  assert.match(text, /角色：苏念薇/);
+  assert.match(text, /造型：古装官服/);
+  assert.match(text, /电影感/);
 });
 
 test('character sheet prompt asks for six consistent views on white', () => {

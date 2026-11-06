@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import {
   DEFAULT_VARIANT_ID,
   findLibraryVariant,
+  imagesForVariant,
   mirrorPlanDefault,
   normalizePlanVariants,
   parseQualifiedSubjectKey,
@@ -54,6 +56,33 @@ export function pendingCharacterSubjects(plan) {
     }
   }
   return pending;
+}
+
+/**
+ * Which still an edit job should use as its reference. An explicit per-look id
+ * wins; otherwise a named look borrows the default look's approved six-view
+ * sheet (the face anchor), and the default look itself stays text-to-image.
+ */
+export function resolveLookReference(subject, variant, asset, { referenceImageId = '' } = {}) {
+  if (!asset || !variant || (subject.kind ?? 'character') !== 'character') {
+    return { image: null, mode: 'none' };
+  }
+  const images = Array.isArray(asset.images) ? asset.images : [];
+  const explicitId = String(referenceImageId || variant.referenceImageId || '').trim();
+  const explicit = explicitId ? images.find((image) => image.id === explicitId) ?? null : null;
+  if (explicit) return { image: explicit, mode: 'manual' };
+  if (variant.referenceDisabled) return { image: null, mode: 'none' };
+  // The unnamed look is the identity's own anchor; editing it from itself adds
+  // nothing and would just copy the picture it is about to generate.
+  if (planVariantId(variant.id) === DEFAULT_VARIANT_ID) return { image: null, mode: 'none' };
+
+  const def = normalizePlanVariants(subject)[0];
+  const defLib = findLibraryVariant(asset, { variantId: def?.libraryVariantId, label: '' });
+  const defImages = imagesForVariant(images, defLib?.id ?? DEFAULT_VARIANT_ID);
+  const image = defImages.find((item) => item.id === def?.approvedImageId)
+    ?? defImages[defImages.length - 1]
+    ?? null;
+  return image ? { image, mode: 'auto' } : { image: null, mode: 'none' };
 }
 
 function characterGateError(pending) {
@@ -122,6 +151,34 @@ export function buildSubjectPrompt(subject, { style = '' } = {}) {
 }
 
 /**
+ * Prompt for Qwen-Image-Edit: the reference carries the identity, the text only
+ * asks for the new costume/scene. Keeping the two instructions separate matters
+ * — Qwen-Image-Edit tends to copy the reference's clothes when the prompt reads
+ * like a fresh description of the whole person.
+ */
+export function buildEditPromptText(subject, { style = '', base = '' } = {}) {
+  const kind = subject.kind ?? 'character';
+  const looksLikeSheet = kind === 'character' && Boolean(subject.sheet);
+  const instruction = kind === 'character'
+    ? [
+      '参考图是同一角色的既有定妆资料，只作为人物身份依据。',
+      '保持同一张脸：脸型、五官比例、年龄感、肤色、发际线都不变，不要换人。',
+      '按下面的文字更换服装、发型和妆容；不要沿用参考图里的旧服装。',
+      looksLikeSheet
+        ? '输出同样是一张 2×3 六视图角色板，视角顺序、站姿和纯白背景与参考图一致。'
+        : '输出一张完整、清晰的定妆照，纯色背景，单人入画。',
+      '没有文字，没有水印，没有其他人物。'
+    ]
+    : [
+      '参考图是同一场景/道具的既有画面，只作为外观和风格依据。',
+      '保持相同的结构、材质、颜色和光线方向，按下面的文字做改动。',
+      '没有文字，没有水印。'
+    ];
+  const body = clean(base) || buildSubjectPrompt(subject, { style });
+  return [...instruction, body].filter(Boolean).join('\n\n');
+}
+
+/**
  * Wait for a best-effort archive at most `timeoutMs`, then move on. The promise
  * itself keeps running (with its own catch), so a slow bucket costs latency, not
  * correctness: the object still lands and the image record still gets its key.
@@ -152,7 +209,7 @@ const toInt = (value, fallback) => {
  * refresh (or a server restart between tasks) never loses a finished image.
  */
 export class AssetImageRunner {
-  constructor({ drama, characters, imageGen, store, archive = null, config = {} }) {
+  constructor({ drama, characters, imageGen, store, archive = null, config = {}, gate = null }) {
     this.drama = drama;
     this.characters = characters;
     this.imageGen = imageGen;
@@ -160,6 +217,8 @@ export class AssetImageRunner {
     // Optional R2 archiver; when present every finished image is copied there.
     this.archive = archive;
     this.config = config;
+    // Shared with the look studio: the image pod is one GPU for both queues.
+    this.gate = gate;
     this.tasks = [];
     this.active = null;
     this.drainScheduled = false;
@@ -167,6 +226,11 @@ export class AssetImageRunner {
 
   get enabled() {
     return Boolean(this.imageGen?.enabled);
+  }
+
+  /** Whether looks may generate from a reference image. */
+  get editEnabled() {
+    return Boolean(this.imageGen?.editEnabled);
   }
 
   list(projectId = null) {
@@ -404,6 +468,22 @@ export class AssetImageRunner {
       const asset = await this.ensureAsset(project, subject, task);
       task.libraryId = asset.id;
 
+      let reference = resolveLookReference(subject, variant, asset);
+      task.referenceMode = reference.mode;
+      task.referenceEffectiveImageId = reference.image?.id ?? null;
+      if (reference.image && !this.editEnabled) {
+        // An explicit choice must not silently degrade: the user asked for
+        // this face. Auto mode falls back to text-to-image so old deployments
+        // keep generating.
+        if (reference.mode === 'manual') {
+          throw new Error('参考图生图未配置：服务端缺少可用的编辑工作流');
+        }
+        task.referenceWarning = '编辑工作流未配置，本次按文生图生成';
+        reference = { image: null, mode: 'none' };
+        task.referenceMode = 'none';
+        task.referenceEffectiveImageId = null;
+      }
+
       const style = projectStyle(project);
       const override = String((isCharacter ? variant.promptOverride : subject.promptOverride) ?? '').trim();
       // The prompt keeps the identity name and layout but takes the look's
@@ -413,18 +493,30 @@ export class AssetImageRunner {
           ...subject,
           description: variant.description || subject.description,
           imagePrompt: variant.imagePrompt || subject.imagePrompt,
+          sheet: Boolean(variant.sheet || subject.sheet),
           sheetLayout: variant.sheetLayout || subject.sheetLayout,
           sheetViews: variant.sheetViews?.length ? variant.sheetViews : subject.sheetViews,
           variantLabel: lookLabel
         }
         : subject;
-      const prompt = override || buildSubjectPrompt(promptSubject, { style: style.text });
+      const basePrompt = override || buildSubjectPrompt(promptSubject, { style: style.text });
+      const prompt = reference.image
+        ? buildEditPromptText(promptSubject, { style: style.text, base: override })
+        : basePrompt;
       task.prompt = prompt;
       task.negative = style.negative;
       const size = DEFAULT_SIZES[isCharacter ? 'sheet' : subject.kind] ?? DEFAULT_SIZES.scene;
       task.progress = 25;
 
-      const result = await this.imageGen.generate({
+      const references = reference.image
+        ? [{
+          filePath: this.characters.filePath(asset.id, reference.image.storedName),
+          filename: `ref-${reference.image.id}${path.extname(reference.image.storedName) || '.png'}`
+        }]
+        : [];
+      task.referenceUsed = references.length > 0;
+
+      const generate = () => this.imageGen.generate({
         prompt,
         negative: style.negative,
         width: toInt(subject.width, size.width),
@@ -433,8 +525,10 @@ export class AssetImageRunner {
         steps: toInt(this.config.steps, undefined) || undefined,
         cfg: this.config.cfg ?? undefined,
         prefix: `qwen/drama_${String(project.id).slice(0, 8)}`,
+        references,
         shouldCancel: () => task.cancelRequested
       });
+      const result = this.gate ? await this.gate.run(generate) : await generate();
 
       task.progress = 85;
       const image = await this.characters.addImageFromPath(asset.id, result.file, `${subject.name}.png`, {

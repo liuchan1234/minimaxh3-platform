@@ -173,6 +173,37 @@ test('mergePlanVariants 追加新造型并补齐空字段', () => {
   assert.equal(filled[1].description, '青灰官服');
 });
 
+test('参考图字段随造型归一化与合并，disabled 优先清空', () => {
+  const [variant] = normalizePlanVariants({
+    kind: 'character',
+    variants: [{ label: '古装官服', referenceImageId: 'img-9' }]
+  }).slice(1);
+  assert.equal(variant.referenceImageId, 'img-9');
+  assert.equal(variant.referenceDisabled, false);
+
+  const [disabled] = normalizePlanVariants({
+    kind: 'character',
+    variants: [{ label: '古装官服', referenceImageId: 'img-9', referenceDisabled: true }]
+  }).slice(1);
+  assert.equal(disabled.referenceImageId, null);
+  assert.equal(disabled.referenceDisabled, true);
+
+  const merged = mergePlanVariants(
+    normalizePlanVariants({ kind: 'character', variants: [{ label: '古装官服' }] }),
+    [{ label: '古装官服', referenceImageId: 'img-9' }]
+  );
+  assert.equal(merged[1].referenceImageId, 'img-9');
+  assert.equal(merged[1].referenceDisabled, false);
+
+  // Disabled means "no reference": the dangling id must not survive the round trip.
+  const off = mergePlanVariants(
+    normalizePlanVariants({ kind: 'character', variants: [{ label: '古装官服' }] }),
+    [{ label: '古装官服', referenceImageId: 'img-9', referenceDisabled: true }]
+  );
+  assert.equal(off[1].referenceImageId, null);
+  assert.equal(off[1].referenceDisabled, true);
+});
+
 test('mirrorPlanDefault 写回顶层并合并使用镜头', () => {
   const subject = {
     kind: 'character',
