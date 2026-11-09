@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildSubjectPrompt } from '../src/lib/asset-images.js';
-import { getStylePreset, projectStyle, resolveStyle, styleOptions } from '../src/lib/styles.js';
+import {
+  getStylePreset,
+  projectStyle,
+  resolveStyle,
+  STYLE_PRESETS,
+  styleOptions
+} from '../src/lib/styles.js';
 
 test('预设风格拼上补充文字，并带上负向提示词', () => {
   const style = resolveStyle('donghua3d', '冷色调');
   assert.equal(style.presetId, 'donghua3d');
   assert.match(style.text, /中国3D动画/);
+  assert.match(style.text, /非真人照片/);
   assert.match(style.text, /冷色调$/);
   assert.match(style.negative, /真人照片/);
   assert.match(style.label, /3D/);
@@ -45,10 +52,26 @@ test('前端拿到的预设列表包含智能选项和全部预设', () => {
   }
 });
 
+test('每个画风预设都声明渲染媒介，并带针对性负向词', () => {
+  for (const preset of STYLE_PRESETS.filter((item) => item.id)) {
+    assert.ok(preset.prompt.length > 0, `${preset.id} 缺正向词`);
+    assert.ok(preset.negative.length > 0, `${preset.id} 缺负向词`);
+    assert.match(preset.prompt, /非真人照片|非CG/, `${preset.id} 没有排除实拍域`);
+    // Every style except the photoreal one must actively push away from photos.
+    if (preset.id !== 'real') assert.match(preset.negative, /真人照片/, `${preset.id} 负向词没有压真人照片`);
+  }
+  assert.match(resolveStyle('real', '').text, /非CG非插画非3D动画/);
+  assert.match(resolveStyle('guoman', '').text, /二维手绘厚涂/);
+  assert.match(resolveStyle('anime', '').text, /二维动画成片质感/);
+});
+
 test('风格会写进资产提示词，角色/场景/道具同一句', () => {
   const style = resolveStyle('real', '').text;
   for (const kind of ['character', 'scene', 'prop']) {
     const prompt = buildSubjectPrompt({ kind, name: '苏晚', description: '医生' }, { style });
     assert.match(prompt, /整体风格：真人实拍电影感/);
+    // Leading the prompt keeps the rendering domain from being diluted by the
+    // long description that follows.
+    assert.ok(prompt.startsWith('整体风格：真人实拍电影感'), `${kind} 的风格句不在开头`);
   }
 });

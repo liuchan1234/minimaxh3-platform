@@ -232,8 +232,10 @@ test('buildEditPromptText keeps the face and asks for the new costume', () => {
   assert.match(text, /2×3/);
   assert.match(text, /纯白背景/);
   assert.match(text, /换成青灰色官服/);
-  // A custom prompt is used verbatim instead of re-appending the style.
-  assert.doesNotMatch(text, /古装职场轻喜剧/);
+  // A custom prompt replaces the description but keeps the project style, and
+  // the style leads the body so the edit does not inherit the reference's look.
+  assert.match(text, /整体风格：古装职场轻喜剧/);
+  assert.ok(text.indexOf('整体风格：古装职场轻喜剧') < text.indexOf('换成青灰色官服'));
 });
 
 test('buildEditPromptText falls back to the framed prompt without an override', () => {

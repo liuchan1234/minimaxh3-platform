@@ -206,6 +206,9 @@ test('生成完成先预览，确认后保存为六视图造型', async () => {
   assert.equal(call.references.length, 1);
   assert.equal(call.references[0].filePath, library.filePath(character.id, reference.storedName));
   assert.equal(call.prompt.includes('月白纱裙，银发簪，冷冽仙气'), true);
+  // Library looks must send a negative prompt too (effective only when cfg > 1).
+  assert.match(call.negative, /水印/);
+  assert.match(call.negative, /畸形手指/);
 
   const saved = await studio.save(character.id, job.id);
   assert.equal(saved.status, 'saved');

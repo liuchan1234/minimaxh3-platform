@@ -57,6 +57,16 @@ import { ASPECT_FALLBACK, LIMITS } from './lib/workflow.js';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const env = process.env;
 
+/**
+ * Optional numeric env: a typo must fall back to the intended default instead
+ * of NaN (which the workflow builder would silently replace with the template's
+ * 4 steps / cfg 1, making the negative prompt inert again).
+ */
+const envNumber = (value, fallback) => {
+  const n = Number(value);
+  return value !== undefined && value !== '' && Number.isFinite(n) ? n : fallback;
+};
+
 /** DRAMA_CHAIN_MODE wins; the older DRAMA_CHAIN_SHOT_REFS=0 still means off. */
 function resolveChainMode(source) {
   if ((source.DRAMA_CHAIN_SHOT_REFS ?? '1') === '0') return 'off';
@@ -174,17 +184,36 @@ const config = {
     runtimeMs: Number(env.IMAGE_MAX_RUNTIME_MS ?? 10 * 60 * 1000),
     // Free the image GPU when nothing has used it for a while; 0 disables.
     idleStopMs: Math.max(0, Number(env.IMAGE_IDLE_STOP_MINUTES ?? 15)) * 60 * 1000,
-    steps: env.IMAGE_STEPS ? Number(env.IMAGE_STEPS) : undefined,
-    cfg: env.IMAGE_CFG ? Number(env.IMAGE_CFG) : undefined,
+    // cfg <= 1 makes ComfyUI skip the unconditional branch, so a negative
+    // prompt is silently ignored. The defaults therefore run the undistilled
+    // model (no Lightning LoRA) at 30 steps / cfg 3.5: slower, but the style
+    // presets' negative prompts actually take part in sampling. Setting
+    // IMAGE_LORA opts into the ~10x faster Lightning draft, and then the step
+    // and cfg defaults follow it to 4 / 1 (negatives inert again) so a lone
+    // IMAGE_LORA cannot accidentally run the distilled model at cfg 3.5.
+    steps: envNumber(env.IMAGE_STEPS, env.IMAGE_LORA ? 4 : 30),
+    cfg: envNumber(env.IMAGE_CFG, env.IMAGE_LORA ? 1 : 3.5),
     unetName: env.IMAGE_UNET ?? '',
     clipName: env.IMAGE_CLIP ?? '',
     vaeName: env.IMAGE_VAE ?? '',
-    loraName: env.IMAGE_LORA === undefined ? undefined : env.IMAGE_LORA,
+    // An unset IMAGE_LORA means "not distilled": the Lightning node is
+    // bypassed. Set it to the safetensors name for the fast cfg-1 mode.
+    loraName: env.IMAGE_LORA === undefined ? '' : env.IMAGE_LORA,
     loraStrength: env.IMAGE_LORA_STRENGTH ? Number(env.IMAGE_LORA_STRENGTH) : 1,
-    // Qwen-Image-Edit overrides. Empty means "use the edit workflow's value";
-    // IMAGE_EDIT_LORA= (empty) disables the Lightning node.
+    // Qwen-Image-Edit overrides. Unset IMAGE_EDIT_LORA also bypasses its
+    // Lightning node for the same cfg > 1 reason. The edit graph gets its own
+    // step/cfg defaults so a distilled edit LoRA can stay at 4 / 1 without
+    // dragging the undistilled text-to-image graph down with it.
     editUnetName: env.IMAGE_EDIT_UNET ?? '',
-    editLoraName: env.IMAGE_EDIT_LORA === undefined ? undefined : env.IMAGE_EDIT_LORA,
+    editLoraName: env.IMAGE_EDIT_LORA === undefined ? '' : env.IMAGE_EDIT_LORA,
+    editSteps: envNumber(
+      env.IMAGE_EDIT_STEPS,
+      env.IMAGE_EDIT_LORA ? 4 : envNumber(env.IMAGE_STEPS, 30)
+    ),
+    editCfg: envNumber(
+      env.IMAGE_EDIT_CFG,
+      env.IMAGE_EDIT_LORA ? 1 : envNumber(env.IMAGE_CFG, 3.5)
+    ),
     editLoraStrength: env.IMAGE_EDIT_LORA_STRENGTH ? Number(env.IMAGE_EDIT_LORA_STRENGTH) : undefined
   },
   ffmpeg: {

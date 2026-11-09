@@ -890,7 +890,7 @@ test('资产视图给出最终生图提示词，包含所选风格与负向提�
 
   const subject = drama.assetPlanView(project).subjects[0];
   assert.match(subject.imagePromptFinal, /角色设定图/);
-  assert.match(subject.imagePromptFinal, /整体风格：中国3D动画电影风格/);
+  assert.match(subject.imagePromptFinal, /整体风格：中国3D动画电影CG渲染/);
   assert.match(subject.imagePromptFinal, /侧逆光/);
   assert.equal(subject.imagePromptCustom, false);
   assert.match(subject.imageNegative, /真人照片/);

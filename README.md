@@ -41,7 +41,7 @@
 1. 「短剧」页签 → 资产库添加角色 / 场景 / 道具。角色建议上传**一张 2×3 六视图角色板**（头正 / 头侧 / 头背 + 全身正 / 全身侧 / 全身背），场景可按视角分张上传；每个资产最多 6 张图（存 `/data/characters/`，每个资产一个独立文件夹，角色目录名可读（如 `苏念薇-3f2a9c1e/`）；角色按**造型**分别计数，见下面的「角色造型」和「角色文件夹与换装生成」）。**角色**还可以带 1 条参考音频（MP3 / WAV 最稳，5–15 秒单人干声，不要背景音乐和混响）：这是 H3 的**音色参考**，只属于这个角色，重新上传会替换旧文件；情绪、语速、语气仍由分镜的「表演情绪」和台词控制，不需要录多条。参考音频和图片一起存在资产库，做短剧时不用再单独上传。
 2. 粘贴故事原文、勾选本集资产、选**本集节奏**、画幅和**画面风格** →「生成分镜」。不再手填总时长：DeepSeek 先按故事信息量和节奏估算本集时长（`estimatedSeconds`），再按这个时长拆镜。节奏分三档——**舒缓**（约 60–100 秒，6–10 镜，留白多）、**标准**（约 35–65 秒，4–8 镜）、**紧凑**（约 20–40 秒，3–6 镜，对白密）；参考区间只用于提示模型，硬上限仍是 `DRAMA_MAX_PROJECT_SECONDS`（默认 120 秒）。故事太长时会返回常驻提示，建议拆成多集。DeepSeek 同步返回镜头表和资产清单，清单会区分角色、场景、道具并标出缺图项。生成后直接进入项目工作区。
 
-   **画面风格**是全片锁定的：选「真人电影感 / 3D 国漫仙侠 / 厚涂国漫 / 日系动画」之一，风格描述会同时写进拆镜提示词、每张资产图提示词和每个镜头提示词，并配一组负向提示词（选真人就压动漫/CG，选 3D 就压真实皮肤）。「智能」表示让拆镜模型自己决定。风格可以在工作区头部随时改，但**已生成的资产图不会自动重画**，需要重新生图；直接改风格文本等于自定义风格，预设会被清掉。资产卡片里展开「最终生图提示词（含画面风格）」，可以看到实际提交给 Qwen 的完整提示词和对应的负向提示词。场景名统一用「地点-时段」（如「客厅-夜」），全片同名即复用同一张场景图。
+   **画面风格**是全片锁定的：选「真人电影感 / 3D 国漫仙侠 / 厚涂国漫 / 日系动画」之一，风格描述会同时写进拆镜提示词、每张资产图提示词和每个镜头提示词，并配一组负向提示词（选真人就压动漫/CG，选 3D 就压真实皮肤）。负向提示词只在 `IMAGE_CFG > 1` 时参与采样（cfg=1 时 ComfyUI 会整条跳过无条件分支），所以默认配置是不挂 Lightning LoRA、30 步 / cfg 3.5，负向词真正生效，代价是单张图比 4 步快速稿慢一个数量级；想换回快速稿就把 `IMAGE_LORA` 设成 Lightning 文件名并配 `IMAGE_STEPS=4` / `IMAGE_CFG=1`，此时负向词会重新变成摆设。「智能」表示让拆镜模型自己决定。风格可以在工作区头部随时改，但**已生成的资产图不会自动重画**，需要重新生图；直接改风格文本等于自定义风格，预设会被清掉。资产卡片里展开「最终生图提示词（含画面风格）」，可以看到实际提交给 Qwen 的完整提示词和对应的负向提示词。场景名统一用「地点-时段」（如「客厅-夜」），全片同名即复用同一张场景图。
 
    拆镜模型返回的 `style` **只允许写画风 / 媒介 / 质感 / 色调 / 镜头语言**，不会把服装、场景、时代、时段或景别写进去——「青灰官服、木构街署、晨光斜洒」这类内容属于造型或镜头描述，写进 `style` 会被拼到每一张资产图上（现代办公室也会被画成古装）。衣装变化请用角色的[造型](#角色造型同一角色多套服装)，场景和时间请写进镜头自己的画面描述。
 3. **① 分镜**：逐镜改画面描述 / 时长 / 景别 / 机位 / 运镜 / 接上一镜 / 表演情绪 / 台词 / 说话人 / 环境声 / 种子，可增删排序；总时长超上限标红。镜头默认收起，点「展开」编辑，避免一屏堆满输入框。景别、机位、运镜、接法是**受控词表**（下拉选择）；模型返回的同义词会归一（`medium close-up`→中近景、`dolly in`→推近），认不出的原文保留并标「非标准」，不会静默丢失。运镜和情绪会写进最终提示词的 `detailed_description`；接法决定下一镜是末帧开画还是用参考视频承接。生成分镜时模型会先按场景节拍重组剧情，并要求每镜写清起幅/落幅、保持人物轴线和视线方向、对话优先正反打。解析阶段还会检查衔接：换场景却标成「连续」会自动改为「切」，相邻硬切景别和机位完全相同会在项目顶部提示剪辑点可能生硬。
@@ -210,9 +210,9 @@ COMFY_URL=https://<pod-id>-8188.proxy.runpod.net
 | `models/diffusion_models/` | `qwen_image_2512_fp8_e4m3fn.safetensors` |
 | `models/text_encoders/` | `qwen_2.5_vl_7b_fp8_scaled.safetensors` |
 | `models/vae/` | `qwen_image_vae.safetensors` |
-| `models/loras/` | `Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors` |
+| `models/loras/` | `Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors`（快速稿可选；默认不用它） |
 | `models/diffusion_models/` | `qwen_image_edit_2509_fp8_e4m3fn.safetensors`（参考图生图，可选） |
-| `models/loras/` | `Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors`（参考图生图，可选） |
+| `models/loras/` | `Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors`（参考图生图快速稿可选） |
 
 RunPod 的 pod 没有 exec 接口，所以下载本身就是一个小 CPU pod 的启动脚本：它把文件写进 `/runpod-volume/models/…`，把进度写进 `ui-comfy-image/dl.log`，再把那个目录用 HTTP 暴露出来让人在外面读。本地脚本负责租 pod、跟日志、下完把 pod 删掉：
 
@@ -228,7 +228,7 @@ node scripts/download-qwen-models.mjs --pod <id>  # 接已经存在的下载 pod
 
 生图 pod 启动时会逐个打印 `MODEL OK <大小> <路径>`，缺文件则打印 `MODEL MISSING`，不会等到生图时才看到一个 ComfyUI 的 “value not in list”。
 
-fp8 的 20B 主模型约 20 GB。2026-10-29 在 4090（23.5 GiB 可用）上实测：1056×1584 六视图板 124 s（含首次从卷里把 20 GB 权重读进显存），之后 1536×1024 场景 19.5 s、1024×1024 道具 16.2 s，显存占用 21.1 / 23.5 GiB，还剩约 2.4 GiB 余量——**不要再往上加分辨率**，`asset-images.js` 的 2048 上限是给别的模型留的。不加 Lightning LoRA 就是 40 步 / cfg 4，慢十倍左右。文件名字不一致时不用改代码，用 `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` 覆盖。
+fp8 的 20B 主模型约 20 GB。2026-10-29 在 4090（23.5 GiB 可用）上实测：1056×1584 六视图板 124 s（含首次从卷里把 20 GB 权重读进显存），之后 1536×1024 场景 19.5 s、1024×1024 道具 16.2 s，显存占用 21.1 / 23.5 GiB，还剩约 2.4 GiB 余量——**不要再往上加分辨率**，`asset-images.js` 的 2048 上限是给别的模型留的。上面的秒数是挂 Lightning（4 步 / cfg 1）的快速稿。默认配置走非蒸馏模型 30 步 / cfg 3.5，采样计算量大约是快速稿的 15 倍，单张要几分钟——这是让负向提示词生效必须付的成本。文件名字不一致时不用改代码，用 `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` 覆盖。
 
 > **许可**：Qwen-Image / Qwen-Image-2512 是 Apache-2.0。更新的 Qwen-Image 2.1（7B、原生透明、10 图编辑，ComfyUI 0.37 起原生支持）质量更好、更快，但用 **Qwen Research License（仅限非商业）**。要做收费产品就留在 2512，或者另外拿商业授权再换。
 
@@ -264,12 +264,12 @@ IMAGE_POD_ID=<pod-id>
 - **非默认造型**默认「自动」：借用默认造型**已采用**的那张定妆图；默认造型还没采用图时退到最新一张。没有可用图就按文生图生成。
 - 资产卡上每个造型多一个「参考图（保持同一张脸）」下拉：自动 / 不使用参考图（文生图）/ 指定该角色的任意一张图。指定图在状态里是显式 id，自动是空串，关闭是 `none`。
 - 自动模式在编辑工作流不可用时**静默回退文生图**并在任务里留一条 warning；手动指定的图不会被悄悄降级，会直接报错「参考图生图未配置」。
-- 自定义提示词仍然原样提交；参考图生图的提示词会先加一段「只把参考图当身份依据、保持同一张脸、按文字换装」的指令，再接上造型提示词。负向提示词照常来自画面风格。
+- 自定义提示词会替换默认的造型描述，但项目画面风格不会丢：提示词会先加一段「只把参考图当身份依据、保持同一张脸、按文字换装」的指令，再把 `整体风格：…` 放在最前面、接上自定义描述，避免编辑图退回参考图自己的写实画风。负向提示词照常来自画面风格；默认 cfg 3.5 时会参与采样，只有切回 Lightning 快速稿（cfg 1）时才失效。
 
 实现上参考图走 `TextEncodeQwenImageEditPlus` 的 `image1`（ComfyUI 会把参考图缩放到约 1024×1024 后把 latent 打包进 conditioning），空 latent 只负责输出尺寸，所以六视图板的尺寸和文生图完全一致，提示词里的 `<Picture N>`、裁切逻辑都不受影响。工作流在 `workflows/qwen-image-edit-2509-api.json`。
 
 - `IMAGE_EDIT_WORKFLOW_PATH` 指向编辑工作流；**留空或删掉文件即关闭**，资产卡不显示参考图下拉，行为回到纯文生图。
-- `IMAGE_EDIT_UNET` / `IMAGE_EDIT_LORA` / `IMAGE_EDIT_LORA_STRENGTH` 可覆盖模型文件名和强度；`IMAGE_EDIT_LORA=` 留空则移除编辑用的 Lightning 节点。默认 4 步 / cfg 1。
+- `IMAGE_EDIT_UNET` / `IMAGE_EDIT_LORA` / `IMAGE_EDIT_LORA_STRENGTH` 可覆盖模型文件名和强度；`IMAGE_EDIT_LORA` 默认留空，编辑用的 Lightning 节点会被移除。编辑图默认跟随 `IMAGE_STEPS` / `IMAGE_CFG`（30 步 / cfg 3.5），也可用 `IMAGE_EDIT_STEPS` / `IMAGE_EDIT_CFG` 单独覆盖；设置 `IMAGE_EDIT_LORA` 时编辑默认自动变成 4 步 / cfg 1。cfg > 1 时负向提示词才生效。
 - 编辑模型是另一个 20 GB 的 UNet，和文生图模型不会同时常驻；第一次生成编辑图会重新从卷里读权重，`IMAGE_MAX_RUNTIME_MS` 默认 10 分钟对 1056×1584 够用。显存吃紧时把造型尺寸调小，或关掉参考图生图。
 
 对应接口是 `PATCH /api/drama/projects/:id/asset-plan` 的 `referenceImageId`（配合 `subjectKey` 和 `variantId`）：
@@ -307,11 +307,12 @@ IMAGE_POD_ID=<pod-id>
 | `IMAGE_COMFY_URL` | 否 | — | 外部生图 ComfyUI；设置后禁用生图 pod 管理 |
 | `IMAGE_POD_PAYLOAD_PATH` | 否 | `./workflows/qwen-image-gpu-pod.json` | 创建生图 pod 的请求体 |
 | `IMAGE_WORKFLOW_PATH` | 否 | `./workflows/qwen-image-2512-api.json` | 生图 API 工作流 |
-| `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` | 否 | 工作流里的值 | 模型文件名覆盖；`IMAGE_LORA=` 留空 = 不用 Lightning |
-| `IMAGE_STEPS` / `IMAGE_CFG` | 否 | `4` / `1` | 采样步数与 CFG（不用 Lightning 时约 40 / 4） |
+| `IMAGE_UNET` / `IMAGE_CLIP` / `IMAGE_VAE` / `IMAGE_LORA` | 否 | 工作流里的值 / 空 | 模型文件名覆盖；`IMAGE_LORA` 默认留空 = 不用 Lightning（负向词才生效） |
+| `IMAGE_STEPS` / `IMAGE_CFG` | 否 | `30` / `3.5` | 采样步数与 CFG；cfg 必须 > 1 负向提示词才参与采样。切 Lightning 快速稿时设 `4` / `1` |
 | `IMAGE_EDIT_WORKFLOW_PATH` | 否 | `./workflows/qwen-image-edit-2509-api.json` | 参考图生图 API 工作流；留空 = 关闭参考图生图 |
-| `IMAGE_EDIT_UNET` / `IMAGE_EDIT_LORA` | 否 | 编辑工作流里的值 | 编辑模型文件名覆盖；`IMAGE_EDIT_LORA=` 留空 = 不用编辑用 Lightning |
+| `IMAGE_EDIT_UNET` / `IMAGE_EDIT_LORA` | 否 | 工作流里的值 / 空 | 编辑模型文件名覆盖；`IMAGE_EDIT_LORA` 默认留空 = 不用编辑用 Lightning |
 | `IMAGE_EDIT_LORA_STRENGTH` | 否 | `1` | 编辑用 Lightning LoRA 强度 |
+| `IMAGE_EDIT_STEPS` / `IMAGE_EDIT_CFG` | 否 | 跟随 `IMAGE_STEPS` / `IMAGE_CFG` | 编辑图独立的步数与 CFG；设置 `IMAGE_EDIT_LORA` 时默认 `4` / `1` |
 | `IMAGE_POD_HOURLY_USD` | 否 | `0.89` | 生图 pod 费用估算 |
 | `IMAGE_POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等生图 GPU 就绪超时（冷启动实测约 11 分钟） |
 | `IMAGE_MAX_RUNTIME_MS` | 否 | `600000` | 单张图生成超时 |

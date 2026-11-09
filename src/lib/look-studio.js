@@ -25,6 +25,15 @@ const PREVIEW_TTL_MS = 24 * 60 * 60 * 1000;
 const SHEET_SIZE = { width: 1056, height: 1584 };
 
 /**
+ * Library look jobs have no project style to inherit, so they only rule out
+ * sheet defects. The server defaults to the undistilled model at cfg 3.5, which
+ * makes this string effective; it goes inert only if a deployment opts into the
+ * 4-step Lightning draft (cfg 1 skips ComfyUI's unconditional branch).
+ */
+export const LOOK_NEGATIVE =
+  '文字，水印，签名，边框，多余肢体，畸形手指，低质量，模糊，换脸，不同角色';
+
+/**
  * The LLM only writes costume/hair/makeup; identity and rendering style come
  * from the reference image and are restated by buildEditPromptText.
  */
@@ -315,7 +324,7 @@ export class LookStudio {
 
     const generate = () => this.imageGen.generate({
       prompt: job.promptFinal,
-      negative: '',
+      negative: LOOK_NEGATIVE,
       width: SHEET_SIZE.width,
       height: SHEET_SIZE.height,
       seed: undefined,

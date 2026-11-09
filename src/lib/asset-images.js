@@ -112,22 +112,25 @@ export function buildSubjectPrompt(subject, { style = '' } = {}) {
   const look = kind === 'character' ? clean(subject.variantLabel) : '';
   const styleLine = clean(style) ? `整体风格：${clean(style)}。` : '';
 
+  // The style line leads every prompt. Text encoders weight the opening tokens
+  // on the whole image's rendering domain (3D CG vs photography vs painting),
+  // while a trailing style sentence is easily diluted by the long description.
   if (kind === 'scene') {
     return [
+      styleLine,
       '电影级场景设定图，广角建立镜头，画面里没有人物，没有文字，没有水印。',
       `场景：${name}。${description}`,
       '交代空间结构、家具与陈设、材质、墙面颜色和主光方向；光线氛围与短剧整体一致。',
-      styleLine,
       extra
     ].filter(Boolean).join('\n');
   }
 
   if (kind === 'prop') {
     return [
+      styleLine,
       '道具设定图，单个物体居中，浅灰纯色背景，没有人物，没有文字，没有水印，产品级布光。',
       `道具：${name}。${description}`,
       '完整展示轮廓、材质、颜色、磨损与标记细节，正面略侧的角度。',
-      styleLine,
       extra
     ].filter(Boolean).join('\n');
   }
@@ -139,13 +142,13 @@ export function buildSubjectPrompt(subject, { style = '' } = {}) {
   const bottom = views.slice(3, 6).map((view) => VIEW_TEXT[view] ?? view);
 
   return [
+    styleLine,
     '角色设定图，一张 2×3 六视图角色板，纯白背景，没有文字，没有水印，没有其他人物。',
     `第一行：${top.join(' / ')} 特写。第二行：${bottom.join(' / ')} 站姿，全身完整入画。`,
     '六个视图是同一个人：脸型、五官、发型、发色、身材比例、服装、配饰完全一致。',
-    '摄影棚均匀柔光，中性表情，双手自然下垂。',
+    '均匀柔光，中性表情，双手自然下垂。',
     `角色：${name}。${description}`,
     look ? `造型：${look}。` : '',
-    styleLine,
     extra
   ].filter(Boolean).join('\n');
 }
@@ -174,7 +177,13 @@ export function buildEditPromptText(subject, { style = '', base = '' } = {}) {
       '保持相同的结构、材质、颜色和光线方向，按下面的文字做改动。',
       '没有文字，没有水印。'
     ];
-  const body = clean(base) || buildSubjectPrompt(subject, { style });
+  // A hand-written prompt replaces the framed description, but must not drop
+  // the project's style preset: without it the edit falls back to the reference
+  // image's rendering style (often photoreal) instead of the chosen look.
+  const custom = clean(base);
+  const body = custom
+    ? [clean(style) ? `整体风格：${clean(style)}。` : '', custom].filter(Boolean).join('\n')
+    : buildSubjectPrompt(subject, { style });
   return [...instruction, body].filter(Boolean).join('\n\n');
 }
 
@@ -522,8 +531,8 @@ export class AssetImageRunner {
         width: toInt(subject.width, size.width),
         height: toInt(subject.height, size.height),
         seed: subject.seed ?? undefined,
-        steps: toInt(this.config.steps, undefined) || undefined,
-        cfg: this.config.cfg ?? undefined,
+        // ImageGen picks the text-to-image or edit step/cfg defaults itself,
+        // so reference-based jobs do not inherit the text graph's values.
         prefix: `qwen/drama_${String(project.id).slice(0, 8)}`,
         references,
         shouldCancel: () => task.cancelRequested

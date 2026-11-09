@@ -112,14 +112,21 @@ export class ImageGen {
         uploaded.push(result.name);
       }
 
+      // Callers may override per job; otherwise the deployment's sampling
+      // knobs apply. Without this fallback a caller that only sends a prompt
+      // would silently inherit the template's 4 steps / cfg 1, where ComfyUI
+      // skips the unconditional branch and the negative prompt does nothing.
+      // Edit jobs have their own knobs because their Lightning LoRA may be
+      // enabled independently of the text-to-image one.
+      const isEdit = refs.length > 0;
       const common = {
         prompt,
         negative,
         width,
         height,
         seed,
-        steps,
-        cfg,
+        steps: steps ?? (isEdit ? this.config.editSteps : undefined) ?? this.config.steps,
+        cfg: cfg ?? (isEdit ? this.config.editCfg : undefined) ?? this.config.cfg,
         prefix,
         clipName: this.config.clipName || undefined,
         vaeName: this.config.vaeName || undefined

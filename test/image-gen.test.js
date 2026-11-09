@@ -190,6 +190,126 @@ test('有参考图时先上传再提交编辑工作流', async () => {
   await cleanup();
 });
 
+test('部署默认采样参数生效：cfg>1、负向词进入编码器、LoRA 被旁路', async () => {
+  const submitted = [];
+  const comfy = {
+    isReady: async () => true,
+    submit: async (prompt) => {
+      submitted.push(prompt);
+      return 'pid-1';
+    },
+    history: async () => ({
+      'pid-1': {
+        status: { status_str: 'success' },
+        outputs: { 9: { images: [{ filename: 'qwen/asset_00001_.png' }] } }
+      }
+    }),
+    download: async () => ({ arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer })
+  };
+  const { imageGen, cleanup } = await setup({
+    config: { comfyUrlOverride: 'http://fake', steps: 30, cfg: 3.5, loraName: '' },
+    comfy
+  });
+
+  const result = await imageGen.generate({ prompt: '角色设定图', negative: '真人照片' });
+
+  const nodes = Object.values(submitted[0]);
+  const sampler = nodes.find((node) => node.class_type === 'KSampler');
+  assert.equal(sampler.inputs.steps, 30);
+  assert.equal(sampler.inputs.cfg, 3.5);
+  assert.equal(nodes.some((node) => node.class_type === 'LoraLoaderModelOnly'), false);
+  assert.ok(
+    nodes.some((node) => node.class_type === 'CLIPTextEncode' && node.inputs.text === '真人照片'),
+    '负向提示词没有进入负向编码器'
+  );
+  assert.equal(result.params.cfg, 3.5);
+  await cleanup();
+});
+
+test('调用方显式步数/CFG 覆盖部署默认，Lightning 快速稿仍可用', async () => {
+  const submitted = [];
+  const comfy = {
+    isReady: async () => true,
+    submit: async (prompt) => {
+      submitted.push(prompt);
+      return 'pid-1';
+    },
+    history: async () => ({
+      'pid-1': {
+        status: { status_str: 'success' },
+        outputs: { 9: { images: [{ filename: 'qwen/asset_00001_.png' }] } }
+      }
+    }),
+    download: async () => ({ arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer })
+  };
+  const { imageGen, cleanup } = await setup({
+    config: {
+      comfyUrlOverride: 'http://fake',
+      steps: 30,
+      cfg: 3.5,
+      loraName: 'Qwen-Image-2512-Lightning-4steps-V1.0-fp32.safetensors'
+    },
+    comfy
+  });
+
+  await imageGen.generate({ prompt: 'x', steps: 4, cfg: 1 });
+
+  const nodes = Object.values(submitted[0]);
+  const sampler = nodes.find((node) => node.class_type === 'KSampler');
+  assert.equal(sampler.inputs.steps, 4);
+  assert.equal(sampler.inputs.cfg, 1);
+  assert.equal(nodes.some((node) => node.class_type === 'LoraLoaderModelOnly'), true);
+  await cleanup();
+});
+
+test('编辑链路用独立的步数/CFG（cfg>1）并旁路编辑 LoRA', async () => {
+  const submitted = [];
+  const comfy = {
+    isReady: async () => true,
+    upload: async () => ({ name: 'uploaded-reference.png' }),
+    submit: async (prompt) => {
+      submitted.push(prompt);
+      return 'pid-1';
+    },
+    history: async () => ({
+      'pid-1': {
+        status: { status_str: 'success' },
+        outputs: { 12: { images: [{ filename: 'qwen/edit_00001_.png' }] } }
+      }
+    }),
+    download: async () => ({ arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer })
+  };
+  const { imageGen, cleanup } = await setup({
+    config: {
+      comfyUrlOverride: 'http://fake',
+      steps: 30,
+      cfg: 3.5,
+      editSteps: 20,
+      editCfg: 2.5,
+      editLoraName: ''
+    },
+    comfy,
+    edit: editTemplate
+  });
+
+  const result = await imageGen.generate({
+    prompt: '换成青灰色官服',
+    negative: '真人照片',
+    references: [{ filePath: '/tmp/ref.png', filename: 'ref.png' }]
+  });
+
+  const nodes = Object.values(submitted[0]);
+  const sampler = nodes.find((node) => node.class_type === 'KSampler');
+  assert.equal(sampler.inputs.steps, 20);
+  assert.equal(sampler.inputs.cfg, 2.5);
+  assert.equal(nodes.some((node) => node.class_type === 'LoraLoaderModelOnly'), false);
+  assert.ok(nodes.some(
+    (node) => node.class_type === 'TextEncodeQwenImageEditPlus' && node.inputs.prompt === '真人照片'
+  ));
+  assert.equal(result.params.cfg, 2.5);
+  await cleanup();
+});
+
 test('没有编辑工作流时拒绝参考图生图，不退回静默文生图', async () => {
   const { imageGen, cleanup } = await setup({ config: { comfyUrlOverride: 'http://fake' } });
   assert.equal(imageGen.editEnabled, false);
