@@ -483,6 +483,7 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | GET | `/api/jobs` | 最近 50 条 + 队列深度 |
 | GET | `/api/jobs/:id` | 单条状态 |
 | POST | `/api/jobs/:id/cancel` | 取消排队中或生成中的任务 |
+| DELETE | `/api/jobs/:id` | 删除已完成 / 失败 / 已取消的任务记录及本机成片（R2 素材库副本保留）；运行中返回 409 |
 | GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
 | GET | `/api/jobs/:id/result` | 成片（附件下载） |
 | GET | `/api/look-categories` | 换装分类：内置 10 个 + 自定义（自定义项带 `custom: true`） |

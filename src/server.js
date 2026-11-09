@@ -1065,6 +1065,15 @@ app.post('/api/jobs/:id/cancel', requireAuth, async (req, res) => {
   }
 });
 
+app.delete('/api/jobs/:id', requireAuth, async (req, res) => {
+  try {
+    await jobs.remove(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(err.status ?? 500).json({ error: err.message });
+  }
+});
+
 app.get('/api/jobs/:id/result', requireAuth, async (req, res, next) => {
   const job = jobs.get(req.params.id);
   if (!job?.result?.storedName) return res.status(404).json({ error: '还没有成片' });

@@ -225,6 +225,25 @@ export class JobManager {
     return job;
   }
 
+  /** Drop a finished task record and its local result file. R2 copies stay. */
+  async remove(id) {
+    const index = this.jobs.findIndex((job) => job.id === id);
+    if (index < 0) throw Object.assign(new Error('任务不存在'), { status: 404 });
+    const job = this.jobs[index];
+    if (!TERMINAL.has(job.status) || this.active === job) {
+      throw Object.assign(new Error('任务还在运行，请先取消'), { status: 409 });
+    }
+    this.jobs.splice(index, 1);
+    await this.persist();
+    if (job.result?.storedName) {
+      const file = this.store.path('results', path.basename(job.result.storedName));
+      await fsp.rm(file, { force: true }).catch((err) => {
+        console.error(`[jobs] 删除本机成片失败 ${job.id}: ${err.message}`);
+      });
+    }
+    return job;
+  }
+
   async cancel(id) {
     const job = this.get(id);
     if (!job) throw Object.assign(new Error('任务不存在'), { status: 404 });

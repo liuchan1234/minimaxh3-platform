@@ -1,4 +1,5 @@
 import { closeDramaCreateDialog, closeDramaModal, initDrama, refreshDrama, setDramaVisible } from './drama.js';
+import { activeJob, jobRowsForDisplay } from './job-list.js';
 import { api, closeModal, escapeHtml, fmtTime, openModal, toast, topModal, trapFocus } from './lib.js';
 
 const $ = (id) => document.getElementById(id);
@@ -49,6 +50,8 @@ const state = {
   uploading: 0,
   busy: false,
   jobSig: null,
+  jobList: [],
+  showAllJobs: false,
   podSig: '',
   timer: null,
   config: { r2: false, resultFolder: '', maxUploadMb: 100 },
@@ -153,6 +156,15 @@ function showView(view) {
 $('tab-single').addEventListener('click', () => showView('single'));
 $('tab-drama').addEventListener('click', () => showView('drama'));
 
+// The brand means "生成台", not "wherever I was last": reset to quick generate
+// without a reload (a plain href="/" would restore h3-view and land on 短剧).
+document.querySelector('.brand')?.addEventListener('click', (event) => {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  showView('single');
+  try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
+});
+
 function closeMenu() {
   $('app').classList.remove('menu-open');
   $('menu-toggle').setAttribute('aria-expanded', 'false');
@@ -195,9 +207,18 @@ async function showApp() {
   await refresh();
   if (state.config.r2) await loadLibrary();
   await initDrama();
+  let requested = '';
+  try { requested = new URLSearchParams(location.search).get('view') ?? ''; } catch { /* odd URL */ }
   let saved = 'single';
-  try { saved = localStorage.getItem('h3-view') === 'drama' ? 'drama' : 'single'; } catch { /* private mode */ }
+  if (requested === 'single' || requested === 'drama') {
+    saved = requested;
+  } else {
+    try { saved = localStorage.getItem('h3-view') === 'drama' ? 'drama' : 'single'; } catch { /* private mode */ }
+  }
   showView(saved);
+  if (requested === 'single' || requested === 'drama') {
+    try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }
+  }
   clearInterval(state.timer);
   state.timer = setInterval(refresh, 5000);
 }
@@ -1234,7 +1255,8 @@ async function refresh() {
     if (!$('gpu-card').classList.contains('hidden')) refreshImagePod();
     const list = jobsData.jobs ?? [];
     // Drama jobs get their own progress UI; keep them out of the single-shot list.
-    renderJobs(list.filter((job) => job.kind !== 'drama'));
+    state.jobList = list.filter((job) => job.kind !== 'drama');
+    renderJobs(state.jobList);
     $('queue').textContent = jobsData.depth ? `队列 ${jobsData.depth}` : '';
 
     const fresh = list.find((job) => job.result?.assetId && !state.library.some((a) => a.id === job.result.assetId));
@@ -1247,7 +1269,6 @@ async function refresh() {
   }
 }
 
-const ACTIVE_STATUSES = ['queued', 'waking', 'uploading', 'submitting', 'generating', 'downloading'];
 const JOB_PHASES = ['queued', 'waking', 'uploading', 'submitting', 'generating', 'downloading'];
 
 function jobPhase(status) {
@@ -1258,6 +1279,7 @@ function jobPhase(status) {
 
 function renderJobs(jobs) {
   const meta = readJobMeta();
+  const rows = jobRowsForDisplay(jobs, { showAll: state.showAllJobs });
   const sig = jobs
     .map((job) => [
       job.id,
@@ -1267,7 +1289,7 @@ function renderJobs(jobs) {
       job.progress?.total ?? '',
       meta[job.id]?.title ?? ''
     ].join(':'))
-    .join('|');
+    .join('|') + `|${state.showAllJobs}`;
   if (sig === state.jobSig) return;
   state.jobSig = sig;
 
@@ -1283,7 +1305,7 @@ function renderJobs(jobs) {
     return;
   }
 
-  container.innerHTML = jobs.map((job) => {
+  container.innerHTML = rows.visible.map((job) => {
     const label = STATUS_LABEL[job.status] ?? job.status;
     const info = meta[job.id];
     const title = info?.title || `任务 #${job.id.slice(0, 8)}`;
@@ -1300,8 +1322,11 @@ function renderJobs(jobs) {
     if (job.status === 'done') {
       actions.push(`<a href="/api/jobs/${job.id}/stream" target="_blank" rel="noopener">预览</a>`);
       actions.push(`<a href="/api/jobs/${job.id}/result">下载</a>`);
-    } else if (ACTIVE_STATUSES.includes(job.status)) {
+    } else if (activeJob(job)) {
       actions.push(`<button class="ghost small" type="button" data-cancel="${job.id}">取消</button>`);
+    }
+    if (!activeJob(job)) {
+      actions.push(`<button class="ghost small danger" type="button" data-delete-job="${job.id}">删除</button>`);
     }
 
     const phase = jobPhase(job.status);
@@ -1314,7 +1339,7 @@ function renderJobs(jobs) {
         </div>
         ${info?.excerpt ? `<p class="job-excerpt">${escapeHtml(info.excerpt)}</p>` : ''}
         <div class="job-meta muted tiny">#${job.id.slice(0, 8)}${bits.length ? ` · ${bits.map(escapeHtml).join(' · ')}` : ''}</div>
-        ${ACTIVE_STATUSES.includes(job.status) && phase
+        ${activeJob(job) && phase
           ? `<progress max="6" value="${phase}" aria-label="进度"></progress>`
           : ''}
         ${job.error ? `<p class="error">${escapeHtml(job.error)}</p>` : ''}
@@ -1322,12 +1347,39 @@ function renderJobs(jobs) {
         ${job.status === 'done' ? `<video controls preload="none" src="/api/jobs/${job.id}/stream"></video>` : ''}
       </div>
     `;
-  }).join('');
+  }).join('') + (rows.olderCount
+    ? `<button class="btn ghost sm jobs-more" type="button" data-jobs-more>${state.showAllJobs
+      ? '收起较早任务'
+      : `显示更早的 ${rows.olderCount} 条任务`}</button>`
+    : '');
 }
 
 $('jobs').addEventListener('click', async (event) => {
   if (event.target.closest('[data-focus-prompt]')) {
     $('prompt').focus();
+    return;
+  }
+  if (event.target.closest('[data-jobs-more]')) {
+    state.showAllJobs = !state.showAllJobs;
+    renderJobs(state.jobList);
+    return;
+  }
+  const deleteButton = event.target.closest('[data-delete-job]');
+  if (deleteButton) {
+    const message = state.config.r2
+      ? '删除这条任务记录？本机成片文件会一起删除，R2 素材库里的副本不受影响。'
+      : '删除这条任务记录？本机成片文件也会删除，不能恢复。';
+    if (!confirm(message)) return;
+    deleteButton.disabled = true;
+    try {
+      await api(`/api/jobs/${deleteButton.dataset.deleteJob}`, { method: 'DELETE' });
+      toast('已删除任务记录', { type: 'success' });
+      state.jobSig = '';
+      await refresh();
+    } catch (err) {
+      toast(err.message, { type: 'error' });
+      deleteButton.disabled = false;
+    }
     return;
   }
   const button = event.target.closest('[data-cancel]');
