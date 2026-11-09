@@ -333,9 +333,20 @@ export async function initDrama() {
 
 export function setDramaVisible(visible) {
   state.visible = Boolean(visible);
-  if (!state.visible) return;
-  if (!state.config) initDrama().catch(() => {});
-  else refreshDrama().catch(() => {});
+  if (!state.visible) {
+    // Leaving the drama tab hides the library without changing state.screen,
+    // so stop the look-job poll instead of calling it every 1.5s unseen.
+    stopLookPolling();
+    return;
+  }
+  if (!state.config) {
+    initDrama().catch(() => {});
+    return;
+  }
+  refreshDrama().catch(() => {});
+  // Pick the look poll back up where it was left; renderCharacters() there also
+  // clears a "换装生成中" chip whose job finished while the tab was hidden.
+  if (state.screen === 'library' && state.look.characterId) refreshLookPanel().catch(() => {});
 }
 
 export async function refreshDrama() {
@@ -394,7 +405,7 @@ function openLibrary() {
   showScreen('library');
   renderCharacters();
   $('characters-back').focus();
-  if (state.look.characterId) refreshLookPanel();
+  if (state.look.characterId) refreshLookPanel().catch(() => {});
 }
 
 function closeLibrary() {
@@ -733,7 +744,7 @@ function renderCharacters() {
           <span class="kind-badge ${escapeHtml(kind)}">${escapeHtml(KIND_LABEL[kind] ?? kind)}</span>
           ${sheet}
           <span class="muted tiny">${escapeHtml(folderSummary(character))}</span>
-          ${lookBusy ? '<span class="status-chip busy">换装生成中</span>' : ''}
+          ${kind === 'character' ? `<span class="status-chip busy${lookBusy ? '' : ' hidden'}" data-look-busy>换装生成中</span>` : ''}
           <code class="folder-name" title="磁盘目录">${escapeHtml(folder)}</code>
         </summary>
         <div class="char-folder-body">
@@ -773,15 +784,25 @@ function lookStudioHtml(character) {
   );
   const llmEnabled = Boolean(state.config?.drama?.llm);
   const categories = categoryOptions(state.lookCategories);
-  const selectedId = look.categoryId || categories[0]?.value || '';
+  // A custom category can vanish (deleted in another tab, or a stale saved
+  // state). Fall back to the first option so the select and the POST body
+  // never disagree about which category is selected.
+  const known = categories.some((option) => option.value === look.categoryId);
+  const selectedId = known ? look.categoryId : (categories[0]?.value ?? '');
+  if (selectedId !== look.categoryId) look.categoryId = selectedId;
   const selectedCategory = state.lookCategories.find((item) => item.id === selectedId);
   const choices = referenceChoices(character, VIEW_LABEL);
-  const referenceId = look.referenceImageId
-    || choices.find((choice) => choice.selected)?.id
-    || '';
+  // Same rule for the reference still: if the selected image disappeared (or
+  // was never chosen), fall back to the best default instead of posting a
+  // stale id the server will reject.
+  const chosenReference = choices.some((choice) => choice.id === look.referenceImageId)
+    ? look.referenceImageId
+    : (choices.find((choice) => choice.selected)?.id ?? '');
+  if (chosenReference !== look.referenceImageId) look.referenceImageId = chosenReference;
+  const referenceId = chosenReference;
   const busy = Boolean(look.busy);
   const activeJob = state.lookJobs.some((job) => isActiveJob(job));
-  const canGenerate = editEnabled && choices.length && look.prompt.trim() && !busy && !activeJob;
+  const canGenerate = editEnabled && choices.length && selectedId && look.prompt.trim() && !busy && !activeJob;
   const options = categories.length
     ? categories.map((option) => `
         <option value="${escapeHtml(option.value)}"${option.value === selectedId ? ' selected' : ''}>${escapeHtml(option.label)}</option>
@@ -852,7 +873,7 @@ function lookJobsHtml() {
           </a>
           <div class="job-actions">
             <button class="btn sm" type="button" data-look-save="${escapeHtml(row.id)}">保存到角色文件夹</button>
-            <button class="ghost small" type="button" data-look-regen>重新生成</button>
+            <button class="ghost small" type="button" data-look-regen="${escapeHtml(row.id)}">重新生成</button>
           </div>
         </div>
       `;
@@ -888,19 +909,36 @@ function refreshLookJobs(id = state.look.characterId) {
   if (!panel) return;
   const area = panel.querySelector('[data-look-jobs]');
   if (area) area.innerHTML = lookJobsHtml();
-  const generate = panel.querySelector('[data-look-generate]');
-  if (generate) {
-    const character = state.characters.find((item) => item.id === id);
-    const choices = referenceChoices(character ?? {}, VIEW_LABEL);
-    const editEnabled = Boolean(
-      state.config?.drama?.lookStudio?.enabled ?? state.config?.drama?.imageEdit
-    );
-    generate.disabled = !editEnabled
-      || !choices.length
-      || !state.look.prompt.trim()
-      || Boolean(state.look.busy)
-      || state.lookJobs.some((job) => isActiveJob(job));
+  // The folder header stays visible while the panel is collapsed, so its
+  // "generating" chip has to follow the poll too instead of waiting for a
+  // full render that may never come once the queue goes idle.
+  const busyChip = panel.closest('.char-folder')?.querySelector('[data-look-busy]');
+  if (busyChip) {
+    busyChip.classList.toggle('hidden', !state.lookJobs.some((job) => isActiveJob(job)));
   }
+  updateLookGenerateButton(panel);
+}
+
+/**
+ * Recompute just the submit button. Typing a prompt must re-enable it without
+ * re-rendering the folder (which would drop the caret), and polling must keep
+ * it in sync without waiting for a full render that may never come.
+ */
+function updateLookGenerateButton(panel) {
+  const generate = panel?.querySelector('[data-look-generate]');
+  if (!generate) return;
+  const id = state.look.characterId;
+  const character = state.characters.find((item) => item.id === id);
+  const choices = referenceChoices(character ?? {}, VIEW_LABEL);
+  const editEnabled = Boolean(
+    state.config?.drama?.lookStudio?.enabled ?? state.config?.drama?.imageEdit
+  );
+  generate.disabled = !editEnabled
+    || !choices.length
+    || !state.look.categoryId
+    || !state.look.prompt.trim()
+    || Boolean(state.look.busy)
+    || state.lookJobs.some((job) => isActiveJob(job));
 }
 
 async function ensureLookCategories() {
@@ -1010,14 +1048,21 @@ async function randomLookPrompt() {
       method: 'POST',
       body: { categoryId: look.categoryId }
     });
+    // The LLM call can take seconds; never paste another character's prompt
+    // into the panel the user has switched to in the meantime.
+    if (state.look.characterId !== id) return;
     look.variantLabel = data.variantLabel ?? '';
     look.description = data.description ?? '';
     look.prompt = data.prompt ?? '';
   } catch (err) {
-    look.error = err.message;
+    if (state.look.characterId === id) look.error = err.message;
   } finally {
-    look.busy = '';
-    if (state.look.characterId === id) renderCharacters();
+    // Clear our own flag even if the panel was closed meanwhile, but leave a
+    // different character's in-flight request alone.
+    if (state.look.characterId === id || !state.look.characterId) {
+      look.busy = '';
+      if (state.look.characterId === id) renderCharacters();
+    }
   }
 }
 
@@ -1044,19 +1089,51 @@ async function generateLook() {
         referenceImageId: look.referenceImageId
       }
     });
-    state.lookJobs = [
-      data.job,
-      ...state.lookJobs.filter((job) => job.id !== data.job.id)
-    ];
-  } catch (err) {
-    look.error = err.message;
-  } finally {
     if (state.look.characterId === id) {
+      state.lookJobs = [
+        data.job,
+        ...state.lookJobs.filter((job) => job.id !== data.job.id)
+      ];
+    }
+  } catch (err) {
+    if (state.look.characterId === id) look.error = err.message;
+  } finally {
+    if (state.look.characterId === id || !state.look.characterId) {
       look.busy = '';
-      renderCharacters();
-      scheduleLookPoll();
+      if (state.look.characterId === id) {
+        renderCharacters();
+        scheduleLookPoll();
+      }
     }
   }
+}
+
+/**
+ * Re-run one preview with that job's own inputs. The editor may have moved on,
+ * and jobs live in server memory, so after a reload the fields are empty; the
+ * row button must restore the saved prompt/category/reference instead of
+ * submitting whatever is typed now (or failing on an empty prompt).
+ */
+async function regenerateLook(jobId) {
+  const id = state.look.characterId;
+  if (!id || state.look.busy) return;
+  const job = state.lookJobs.find((item) => item.id === jobId);
+  if (job) {
+    const look = state.look;
+    const categories = categoryOptions(state.lookCategories);
+    if (categories.some((option) => option.value === job.categoryId)) {
+      look.categoryId = job.categoryId;
+    }
+    const character = state.characters.find((item) => item.id === id);
+    const choices = referenceChoices(character ?? {}, VIEW_LABEL);
+    if (choices.some((choice) => choice.id === job.referenceImageId)) {
+      look.referenceImageId = job.referenceImageId;
+    }
+    if (job.prompt) look.prompt = job.prompt;
+    if (job.variantLabel) look.variantLabel = job.variantLabel;
+    look.description = job.description ?? look.description;
+  }
+  await generateLook();
 }
 
 async function saveLookJob(jobId) {
@@ -1080,27 +1157,33 @@ async function saveLookJob(jobId) {
     }
     toast('已保存到角色文件夹');
   } catch (err) {
-    look.error = err.message;
+    if (state.look.characterId === id) look.error = err.message;
   } finally {
-    if (state.look.characterId === id) {
+    if (state.look.characterId === id || !state.look.characterId) {
       look.busy = '';
-      renderCharacters();
-      scheduleLookPoll();
+      if (state.look.characterId === id) {
+        renderCharacters();
+        scheduleLookPoll();
+      }
     }
   }
 }
 
 async function discardLookJob(jobId) {
   const id = state.look.characterId;
-  if (!id) return;
+  // A save is already copying the preview into the folder; discarding now
+  // would race it and can leave the image saved under a "cancelled" job.
+  if (!id || state.look.busy === 'save') return;
   try {
     const data = await api(`/api/characters/${id}/look-jobs/${jobId}`, { method: 'DELETE' });
+    if (state.look.characterId !== id) return;
     state.lookJobs = state.lookJobs
       .map((job) => (job.id === jobId ? data.job : job))
       .sort((a, b) => b.createdAt - a.createdAt);
     refreshLookJobs(id);
     scheduleLookPoll();
   } catch (err) {
+    if (state.look.characterId !== id) return;
     state.look.error = err.message;
     renderCharacters();
   }
@@ -1732,6 +1815,18 @@ function renderStage(project, { force = false } = {}) {
   else if (key === 'external') renderExternalStage(project, readOnly);
   else if (key === 'videos') renderVideosStage(project, readOnly);
   else renderDoneStage(project, readOnly);
+}
+
+/**
+ * Replacing innerHTML briefly empties the page, and the browser clamps scrollY
+ * to 0; restoring it right after the rebuild keeps a shot expand/collapse in
+ * place instead of jumping to the top of the page.
+ */
+function rerenderStageInPlace() {
+  const y = window.scrollY;
+  state.panelSig = '';
+  renderStage(state.current, { force: true });
+  window.scrollTo(0, y);
 }
 
 function renderStoryboardStage(project, readOnly) {
@@ -3757,7 +3852,8 @@ function bind() {
     if (event.target.closest('[data-look-category-add]')) return addLookCategory();
     if (event.target.closest('[data-look-category-del]')) return deleteLookCategory();
     if (event.target.closest('[data-look-generate]')) return generateLook();
-    if (event.target.closest('[data-look-regen]')) return generateLook();
+    const lookRegen = event.target.closest('[data-look-regen]');
+    if (lookRegen) return regenerateLook(lookRegen.dataset.lookRegen);
     const lookSave = event.target.closest('[data-look-save]');
     if (lookSave) return saveLookJob(lookSave.dataset.lookSave);
     const lookDiscard = event.target.closest('[data-look-discard]');
@@ -3812,7 +3908,12 @@ function bind() {
     const field = event.target;
     if (field.matches('[data-look-label]')) state.look.variantLabel = field.value;
     else if (field.matches('[data-look-desc]')) state.look.description = field.value;
-    else if (field.matches('[data-look-prompt]')) state.look.prompt = field.value;
+    else if (field.matches('[data-look-prompt]')) {
+      state.look.prompt = field.value;
+      // The button rendered disabled while the prompt was empty; typing has to
+      // re-enable it without a full re-render (which would drop the caret).
+      updateLookGenerateButton(lookPanelNode());
+    }
   });
 
   // `toggle` does not bubble, so listen in the capture phase.
@@ -3910,8 +4011,7 @@ function bind() {
       const id = card.dataset.shotId;
       if (state.expandedShots.has(id)) state.expandedShots.delete(id);
       else state.expandedShots.add(id);
-      state.panelSig = '';
-      renderStage(state.current, { force: true });
+      rerenderStageInPlace();
       return;
     }
     if (action === 'toggle-all-shots') {
@@ -3919,8 +4019,7 @@ function bind() {
       const all = shots.every((shot) => state.expandedShots.has(shot.id));
       if (all) state.expandedShots.clear();
       else shots.forEach((shot) => state.expandedShots.add(shot.id));
-      state.panelSig = '';
-      renderStage(state.current, { force: true });
+      rerenderStageInPlace();
       return;
     }
     if (action === 'export-prompts') return exportPrompts(state.current);

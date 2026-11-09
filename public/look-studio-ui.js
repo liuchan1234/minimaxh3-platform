@@ -71,7 +71,9 @@ export function jobStatusText(job) {
   switch (job?.status) {
     case 'queued': return '排队中';
     case 'running': return `生成中 ${Number(job.progress) || 0}%`;
-    case 'done': return '预览已生成';
+    // The server keeps a `done` record after its temp preview ages out, but an
+    // empty previewUrl means there is nothing left to look at or save.
+    case 'done': return job.previewUrl === '' ? '预览已过期' : '预览已生成';
     case 'saved': return `已保存为「${job.savedVariantLabel || job.variantLabel || '造型'}」`;
     case 'cancelled': return '已取消';
     case 'failed': return job.error ? `生成失败：${job.error}` : '生成失败';
@@ -87,10 +89,20 @@ export function isActiveJob(job) {
   return ACTIVE_LOOK_STATUSES.has(job?.status);
 }
 
-/** Newest first, one line of status copy per job. */
+/**
+ * Newest first, one line of status copy per job. The list is capped so the
+ * panel does not grow forever, but a finished preview is GPU work the user may
+ * still want to save (and a running job still needs its cancel button), so
+ * those stay visible even when newer rows pushed them past the cap.
+ */
 export function jobRows(jobs = [], limit = 5) {
-  return (Array.isArray(jobs) ? jobs : [])
-    .slice(0, limit)
+  const list = Array.isArray(jobs) ? jobs : [];
+  const keep = new Set(list.slice(0, limit).map((job) => job.id));
+  for (const job of list) {
+    if (canSaveJob(job) || isActiveJob(job)) keep.add(job.id);
+  }
+  return list
+    .filter((job) => keep.has(job.id))
     .map((job) => ({
       id: job.id,
       status: job.status,

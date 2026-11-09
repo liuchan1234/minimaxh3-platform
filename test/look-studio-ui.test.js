@@ -76,6 +76,8 @@ test('任务状态文案与可保存判断', () => {
   assert.equal(jobStatusText({ status: 'queued' }), '排队中');
   assert.equal(jobStatusText({ status: 'running', progress: 40 }), '生成中 40%');
   assert.equal(jobStatusText({ status: 'done' }), '预览已生成');
+  assert.equal(jobStatusText({ status: 'done', previewUrl: '/p' }), '预览已生成');
+  assert.equal(jobStatusText({ status: 'done', previewUrl: '' }), '预览已过期');
   assert.equal(jobStatusText({ status: 'saved', savedVariantLabel: '仙子' }), '已保存为「仙子」');
   assert.equal(jobStatusText({ status: 'failed', error: '显存不足' }), '生成失败：显存不足');
   assert.equal(canSaveJob({ status: 'done', previewUrl: '/p' }), true);
@@ -92,4 +94,17 @@ test('任务状态文案与可保存判断', () => {
   ]);
   assert.equal(isActiveJob({ status: 'queued' }), true);
   assert.equal(isActiveJob({ status: 'done' }), false);
+
+  // An unsaved preview or a running job must not disappear just because newer
+  // terminal rows pushed it past the visible cap.
+  const many = [
+    { id: '6', status: 'saved' },
+    { id: '5', status: 'failed' },
+    { id: '4', status: 'cancelled' },
+    { id: '3', status: 'saved' },
+    { id: '2', status: 'saved' },
+    { id: '1', status: 'done', previewUrl: '/old' },
+    { id: '0', status: 'running', progress: 5 }
+  ];
+  assert.deepEqual(jobRows(many, 5).map((row) => row.id), ['6', '5', '4', '3', '2', '1', '0']);
 });
