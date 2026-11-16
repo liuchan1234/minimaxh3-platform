@@ -245,6 +245,59 @@ test('continuity 打开时在画面描述后追加承接参考视频的说明', 
   assert.match(chained, /overall_soundscape:/);
 });
 
+test('场景和道具指定的主图排在参考图最前面', () => {
+  const scene = {
+    id: 'scene1',
+    name: '急诊走廊',
+    kind: 'scene',
+    images: [
+      { id: 'sc-1', storedName: 'a.png', ext: '.png' },
+      { id: 'sc-2', storedName: 'b.png', ext: '.png' }
+    ]
+  };
+  const prop = {
+    id: 'prop1',
+    name: '病历夹',
+    kind: 'prop',
+    images: [
+      { id: 'pr-1', storedName: 'p1.png', ext: '.png' },
+      { id: 'pr-2', storedName: 'p2.png', ext: '.png' }
+    ]
+  };
+  const withAssets = {
+    ...project,
+    characters: [character('a', '苏晚', 1), scene, prop],
+    assetPlan: {
+      subjects: [
+        { key: 'character:苏晚', kind: 'character', name: '苏晚', libraryId: 'a' },
+        {
+          key: 'scene:急诊走廊',
+          kind: 'scene',
+          name: '急诊走廊',
+          libraryId: 'scene1',
+          approvedImageId: 'sc-2'
+        },
+        {
+          key: 'prop:病历夹',
+          kind: 'prop',
+          name: '病历夹',
+          libraryId: 'prop1',
+          approvedImageId: 'pr-2'
+        }
+      ]
+    }
+  };
+  const refs = resolveShotReferences(withAssets, shot({
+    characterIds: ['a'],
+    subjectKeys: ['character:苏晚', 'scene:急诊走廊', 'prop:病历夹']
+  }));
+  const byKey = new Map(refs.subjects.map((subject) => [subject.key, subject.imageIds]));
+  // The picked scene image leads; the rest of the scene's images follow.
+  assert.deepEqual(byKey.get('scene:急诊走廊'), ['sc-2', 'sc-1']);
+  // A prop still contributes only one picture, but it is the picked one.
+  assert.deepEqual(byKey.get('prop:病历夹'), ['pr-2']);
+});
+
 test('sceneKeys 只收集场景资产', () => {
   const mixed = {
     ...project,

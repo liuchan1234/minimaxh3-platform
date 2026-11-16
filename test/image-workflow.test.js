@@ -245,6 +245,21 @@ test('buildEditPromptText falls back to the framed prompt without an override', 
   assert.match(text, /电影感/);
 });
 
+test('保存过的最终提示词再次渲染时不会重复整段编辑前言', () => {
+  // The prompt textarea shows the rendered edit prompt; clicking 保存提示词
+  // stores that text verbatim. Re-rendering it must not stack another wrapper.
+  const subject = { ...referenceSubject, variantLabel: '仙界官服', description: '月白广袖云纹仙袍' };
+  const first = buildEditPromptText(subject, {
+    style: '中国3D动画电影CG渲染',
+    base: '月白广袖云纹仙袍，青玉发冠与流苏长簪，衣袂无风微扬。'
+  });
+  const second = buildEditPromptText(subject, { style: '中国3D动画电影CG渲染', base: first });
+  assert.equal(second, first);
+  assert.equal((second.match(/参考图是同一角色的既有定妆资料/g) ?? []).length, 1);
+  assert.equal((second.match(/整体风格：中国3D动画电影CG渲染/g) ?? []).length, 1);
+  assert.match(second, /月白广袖云纹仙袍/);
+});
+
 test('character sheet prompt asks for six consistent views on white', () => {
   const prompt = buildSubjectPrompt({ kind: 'character', name: '林医生', description: '三十五岁外科医生，白大褂' });
   assert.match(prompt, /2×3/);

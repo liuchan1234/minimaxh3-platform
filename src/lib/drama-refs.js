@@ -201,6 +201,16 @@ export function shotSubjects(project, shot) {
     if (approvalRequired) {
       images = approvedImageId ? images.filter((image) => image.id === approvedImageId) : [];
     }
+    // Scenes and props need no approval, but the card lets the user pick a
+    // main image when there are several. Upload order used to decide silently,
+    // so a better second take never reached the shot; float the pick to the
+    // front and the pass loop below uses it first.
+    if (kind !== 'character' && approvedImageId) {
+      const chosen = images.findIndex((image) => image.id === approvedImageId);
+      if (chosen > 0) {
+        images = [images[chosen], ...images.slice(0, chosen), ...images.slice(chosen + 1)];
+      }
+    }
     subjects.push({
       key: subjectKey,
       identityKey: key,
@@ -211,9 +221,16 @@ export function shotSubjects(project, shot) {
       variantCount,
       libraryId: asset?.id ?? planned?.libraryId ?? null,
       description: kind === 'character'
-        ? (variant?.description || asset?.description || '')
+        // A named look must never borrow the default look's costume text: that
+        // would describe the wrong clothes and make two looks read the same.
+        ? (variant?.description
+          || libVariant?.description
+          || (variant && variant.id !== DEFAULT_VARIANT_ID ? '' : asset?.description)
+          || '')
         : (planned?.description || asset?.description || ''),
-      imagePrompt: kind === 'character' ? (variant?.imagePrompt ?? '') : '',
+      imagePrompt: kind === 'character'
+        ? (variant?.imagePrompt || libVariant?.imagePrompt || '')
+        : '',
       voice: asset?.voice || '',
       approvedImageId,
       approvalRequired,

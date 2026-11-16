@@ -374,6 +374,21 @@ export class DramaManager {
           variant.libraryVariantId = nextId;
           planChanged = true;
         }
+        // A named look's costume text belongs to the library record: editing
+        // "仙界官服" there must reach projects analysed before that edit. The
+        // default look keeps the storyboard's episode-specific description.
+        if (libVariant && normalizeVariantLabel(variant.label)) {
+          const description = String(libVariant.description ?? '').trim();
+          const imagePrompt = String(libVariant.imagePrompt ?? '').trim();
+          if (description && variant.description !== description) {
+            variant.description = description;
+            planChanged = true;
+          }
+          if (imagePrompt && variant.imagePrompt !== imagePrompt) {
+            variant.imagePrompt = imagePrompt;
+            planChanged = true;
+          }
+        }
         if (variant.referenceImageId
           && !(asset?.images ?? []).some((image) => image.id === variant.referenceImageId)) {
           variant.referenceImageId = null;

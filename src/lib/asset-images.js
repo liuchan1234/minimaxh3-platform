@@ -153,6 +153,45 @@ export function buildSubjectPrompt(subject, { style = '' } = {}) {
   ].filter(Boolean).join('\n');
 }
 
+// Every sentence the edit wrapper adds. A prompt that was saved from an
+// already-rendered edit prompt starts with these, and wrapping it again would
+// duplicate the whole preamble (and the style line) twice.
+const EDIT_PROMPT_PREAMBLE = [
+  '参考图是同一角色的既有定妆资料，只作为人物身份依据。',
+  '保持同一张脸：脸型、五官比例、年龄感、肤色、发际线都不变，不要换人。',
+  '按下面的文字更换服装、发型和妆容；不要沿用参考图里的旧服装。',
+  '输出同样是一张 2×3 六视图角色板，视角顺序、站姿和纯白背景与参考图一致。',
+  '输出一张完整、清晰的定妆照，纯色背景，单人入画。',
+  '没有文字，没有水印，没有其他人物。',
+  '参考图是同一场景/道具的既有画面，只作为外观和风格依据。',
+  '保持相同的结构、材质、颜色和光线方向，按下面的文字做改动。',
+  '没有文字，没有水印。'
+];
+
+/**
+ * Saved overrides are often the textarea's contents, and that textarea shows
+ * the final prompt with the edit preamble already in it. Strip that outer
+ * wrapper so re-composing the prompt stays idempotent.
+ */
+export function stripEditPromptWrapper(value) {
+  let rest = String(value ?? '').trim();
+  let changed = true;
+  while (changed && rest) {
+    changed = false;
+    for (const line of EDIT_PROMPT_PREAMBLE) {
+      if (!rest.startsWith(line)) continue;
+      rest = rest.slice(line.length).replace(/^\s+/, '');
+      changed = true;
+    }
+    const styleLine = rest.match(/^整体风格：[^\n]*(?:\n+|$)/);
+    if (styleLine) {
+      rest = rest.slice(styleLine[0].length).trim();
+      changed = true;
+    }
+  }
+  return rest;
+}
+
 /**
  * Prompt for Qwen-Image-Edit: the reference carries the identity, the text only
  * asks for the new costume/scene. Keeping the two instructions separate matters
@@ -180,7 +219,7 @@ export function buildEditPromptText(subject, { style = '', base = '' } = {}) {
   // A hand-written prompt replaces the framed description, but must not drop
   // the project's style preset: without it the edit falls back to the reference
   // image's rendering style (often photoreal) instead of the chosen look.
-  const custom = clean(base);
+  const custom = stripEditPromptWrapper(base);
   const body = custom
     ? [clean(style) ? `整体风格：${clean(style)}。` : '', custom].filter(Boolean).join('\n')
     : buildSubjectPrompt(subject, { style });

@@ -2413,6 +2413,9 @@ function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true
   const kind = row.kind ?? 'character';
   const variantId = rowVariantId(row);
   const approvalRequired = approval && Boolean(row.approvalRequired);
+  // Characters must pick one still before prompts; scenes and props do not,
+  // but picking a main image decides which one leads when a card has several.
+  const adoptable = kind === 'character' ? approvalRequired : approval;
   const approvedId = row.approvedImageId ?? '';
   const views = planViews(row);
   const viewText = views.length
@@ -2426,8 +2429,8 @@ function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true
   const taskFailed = task?.status === 'failed';
 
   const images = (row.images ?? []).map((image) => {
-    const approved = approvalRequired && approvedId === image.id;
-    const adopt = approvalRequired
+    const approved = adoptable && approvedId === image.id;
+    const adopt = adoptable
       ? readOnly
         ? (approved ? '<span class="adopt-btn is-approved">✓ 已用这张</span>' : '')
         : `<button class="btn ${approved ? 'ghost' : 'primary'} sm adopt-btn${approved ? ' is-approved' : ''}" type="button" data-approve-image="${escapeHtml(subject.key)}" data-image-id="${escapeHtml(image.id)}" data-variant-id="${escapeHtml(variantId)}"${approved ? ' disabled' : ''}>${approved ? '✓ 已用这张' : '用这张'}</button>`
@@ -2629,7 +2632,7 @@ function assetPlanBlock(project, { readOnly = false, approval = true } = {}) {
         `B. 场景与道具（${imaged}/${others.length} 有图）`,
         gateActive
           ? '先把上面的角色定妆照确认完，再来生成场景和道具。'
-          : '场景和道具不需要确认，有图就能用。',
+          : '场景和道具不需要确认：有图就会自动用；一张卡片有多张图时，点「用这张」指定主图。',
         others,
         { readOnly, canGen, gateBlocked: gateActive, approval }
       )
@@ -3686,8 +3689,9 @@ async function approvePlanImage(key, imageId, variantId = DEFAULT_VARIANT_ID) {
       body: { subjectKey: key, approvedImageId: imageId, variantId: variantId || DEFAULT_VARIANT_ID }
     });
     const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === key);
+    const what = (subject?.kind ?? 'character') === 'character' ? '定妆照' : '主图';
     applyProject(project);
-    flash(`已选用这张作为「${planLookName(subject, variantId)}」的定妆照；其他镜头会引用这一张`);
+    flash(`已选用这张作为「${planLookName(subject, variantId)}」的${what}；其他镜头会引用这一张`);
   } catch (err) {
     showDetailError(err.message);
   }
