@@ -7,7 +7,7 @@ import {
   resolveShotReferences,
   sceneKeys
 } from './drama-refs.js';
-import { directionSignature } from './prompt-director.js';
+import { directionSignature, neighborShots } from './prompt-director.js';
 import { firstFrameArgs, isContinuation, lastFrameArgs, parseSsim, ssimArgs } from './frame-anchor.js';
 
 /**
@@ -331,18 +331,22 @@ export class DramaRunner {
           maxAudios: this.drama.audioRefLimit(),
           cropSheet: this.dramaConfig.cropSheet !== false
         });
-        const sig = directionSignature(project, shot, refs);
+        const neighbors = neighborShots(project, shot);
+        const sig = directionSignature(project, shot, refs, neighbors);
         if (shot.direction && shot.directionSig === sig) continue;
-        const direction = await this.promptDirector.direct({ project, shot, refs });
+        const direction = await this.promptDirector.direct({ project, shot, refs, neighbors });
         shot.direction = direction;
         shot.directionSig = sig;
         shot.directionUpdatedAt = Date.now();
+        this.drama.addWarnings(project, direction.warnings ?? []);
         await this.drama.touch(project);
       } catch (err) {
         console.warn(`[drama] 第 ${shot.index} 镜导演稿失败，回退模板：${err.message}`);
         shot.direction = null;
         shot.directionSig = null;
         shot.directionUpdatedAt = null;
+        this.drama.addWarnings(project, [`第 ${shot.index} 镜导演稿生成失败，已回退模板：${err.message}`]);
+        await this.drama.touch(project).catch(() => {});
       }
     }
   }

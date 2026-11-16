@@ -5,9 +5,12 @@
 
 import { extractJson, estimateSpeechSeconds, shotDialogueLines } from './drama-schema.js';
 
-const MAX_BEATS = 4;
+const MAX_BEATS = 2;
 const MAX_ATTRIBUTES = 8;
 const MAX_ATTRIBUTE_CHARS = 80;
+const MAX_LOOK_CHARS = 260;
+const CONTINUOUS_TRANSITION = 'continuous';
+const isContinuous = (shot) => String(shot?.transition ?? '').trim().toLowerCase() === CONTINUOUS_TRANSITION;
 
 const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const number = (value) => {
@@ -25,11 +28,46 @@ function attributeList(value) {
 }
 
 /**
+ * Compact view of a neighbouring shot for the director. Only the fields that
+ * inform coverage are included; the full prompt would swamp the context.
+ */
+function digestShot(shot) {
+  if (!shot || typeof shot !== 'object') return null;
+  return {
+    index: shot.index ?? null,
+    duration: Number(shot.duration) || 0,
+    framing: shot.framing || '',
+    angle: shot.angle || '',
+    movement: shot.movement || '',
+    transition: shot.transition || '',
+    scene: shot.scene || '',
+    visual_prompt: clean(shot.prompt, 500),
+    dialogue: shotDialogueLines(shot).map((line) => clean(`${line.speakerName ? `${line.speakerName}: ` : ''}${line.text}`, 160))
+  };
+}
+
+/**
+ * Previous/next shot in storyboard order for the given shot. Used both to give
+ * the director coverage context and to salt the direction signature, so a
+ * changed neighbour invalidates a direction that was designed against it.
+ */
+export function neighborShots(project, shot) {
+  const shots = [...(project?.shots ?? [])].sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
+  const position = shots.findIndex((item) => item.id === shot?.id);
+  if (position < 0) return { previous: null, next: null };
+  return {
+    previous: shots[position - 1] ?? null,
+    next: shots[position + 1] ?? null
+  };
+}
+
+/**
  * Shape the director request. Dialogue is passed as data with an index and an
  * estimated duration; the model may place a line but may not rewrite it.
  */
-export function buildDirectorMessages({ project, shot, refs }) {
+export function buildDirectorMessages({ project, shot, refs, neighbors = null }) {
   const duration = Math.max(2, Number(shot.duration) || 6);
+  const continuous = isContinuous(shot);
   const lines = Array.isArray(refs.dialogueLines) ? refs.dialogueLines : [];
   const subjects = (refs.subjects ?? []).map((subject) => ({
     key: subject.key,
@@ -44,20 +82,27 @@ export function buildDirectorMessages({ project, shot, refs }) {
       : `Picture ${subject.pictureStart}-${subject.pictureEnd}`
   }));
 
+  const beatRule = continuous
+    ? `- This shot is ONE continuous take. Do not cut and do not introduce a new camera setup, angle or location. Use 1-${MAX_BEATS} beats only as time phases of the same moving take, cover 0 to ${duration} seconds with no gaps, first beat starts at 0, and keep the camera description continuous between them.`
+    : `- Beats are cuts INSIDE this one generation. Use 1-${MAX_BEATS} beats, cover 0 to ${duration} seconds, no gaps, first beat starts at 0. A second beat is allowed only when a second camera setup is dramatically necessary; never cut just to show another angle of the same action.`;
+
   const system = `You are a drama director and H3 prompt writer. You plan ONE short vertical-video generation from a storyboard shot. Return one JSON object only, no Markdown, no commentary.
 
 Rules:
 - Write all descriptive fields in English. Dialogue is data: never repeat, translate, paraphrase or invent dialogue text. Use lineIndex only.
-- Beats are cuts INSIDE this one generation. Use 1-${MAX_BEATS} beats, cover 0 to ${duration} seconds, no gaps, first beat starts at 0.
+- This generation lasts exactly ${duration} seconds. Every beat, timestamp, line and sentence must end by ${duration}s. Never state or imply a longer duration: no "N-second" phrases and no timestamps past ${duration}s.
+${beatRule}
 - camera: shot size, angle, lens/height, camera movement. action: only visible action. performance: facial expression, breathing, gaze, rhythm.
 - Every subject that is visible in a beat must be listed in that beat's subjects, using its exact key.
 - subjects[].attributes: 3-6 short, concrete, visible identity cues copied from the reference description (age, hair, clothing, build, distinguishing marks). Do not invent new costume or features.
+- look is the photography of THIS shot, not a generic style. lens: focal length and depth of field. lighting: direction, quality, motivation and contrast. color: palette, temperature and grade. production_design: set dressing, props and surface texture. Write 1-2 concrete English sentences per field. Vary it from the neighbouring shots.
+- Use NEIGHBORING_SHOTS to design coverage. Do not repeat the previous shot's framing + angle, and leave room for the next shot to cut. Shot/reverse-shot and inserts belong to separate shots; never add a cut inside this generation to fake them. This rule does not apply when this shot is continuous.
 - dialogue_beats places each line once: lineIndex must be 0..${Math.max(0, lines.length - 1)}, beatIndex must point at an existing beat, at is seconds from the start of the generation. delivery is a short English performance note.
-- summary is 1-2 English sentences; tone is the overall performance/lighting tone; soundscape is diegetic ambience; music is "N/A" unless non-diegetic music is explicitly required.
-- No on-screen text, captions, subtitles or watermarks.
+- summary is 1-2 English sentences; tone is the overall performance tone; soundscape is diegetic ambience; music is "N/A" unless non-diegetic music is explicitly required.
+- No readable text anywhere in frame: no on-screen text, captions, subtitles, watermarks, signage, posters, screens, documents or labels. Keep walls and props free of lettering.
 
 JSON shape:
-{"summary":"...","tone":"...","subjects":[{"key":"character:Name","attributes":["..."]}],"beats":[{"start":0,"end":3,"camera":"...","action":"...","performance":"...","subjects":["character:Name"]}],"dialogue_beats":[{"lineIndex":0,"beatIndex":0,"at":0.4,"delivery":"..."}],"soundscape":"...","music":"N/A"}`;
+{"summary":"...","tone":"...","look":{"lens":"...","lighting":"...","color":"...","production_design":"..."},"subjects":[{"key":"character:Name","attributes":["..."]}],"beats":[{"start":0,"end":3,"camera":"...","action":"...","performance":"...","subjects":["character:Name"]}],"dialogue_beats":[{"lineIndex":0,"beatIndex":0,"at":0.4,"delivery":"..."}],"soundscape":"...","music":"N/A"}`;
 
   const user = [
     'PROJECT',
@@ -71,12 +116,20 @@ JSON shape:
     JSON.stringify({
       index: shot.index,
       duration,
+      transition: shot.transition || '',
+      scene: shot.scene || '',
+      props: Array.isArray(shot.props) ? shot.props : [],
       framing: shot.framing || '',
       angle: shot.angle || '',
       movement: shot.movement || '',
       mood: shot.mood || '',
       visual_prompt: shot.prompt || '',
       sound: shot.sound || ''
+    }, null, 2),
+    'NEIGHBORING_SHOTS',
+    JSON.stringify({
+      previous: digestShot(neighbors?.previous),
+      next: digestShot(neighbors?.next)
     }, null, 2),
     'SUBJECTS',
     JSON.stringify(subjects, null, 2),
@@ -109,6 +162,17 @@ export function validateDirection(raw, { shot, refs }) {
   const known = new Map((refs?.subjects ?? []).map((subject) => [subject.key, subject]));
   const warnings = [];
 
+  const rawLook = raw.look && typeof raw.look === 'object' && !Array.isArray(raw.look) ? raw.look : {};
+  const look = {
+    lens: clean(rawLook.lens ?? raw.lens, MAX_LOOK_CHARS),
+    lighting: clean(rawLook.lighting ?? raw.lighting, MAX_LOOK_CHARS),
+    color: clean(rawLook.color ?? rawLook.color_grade ?? raw.color ?? raw.color_grade, MAX_LOOK_CHARS),
+    production_design: clean(
+      rawLook.production_design ?? rawLook.productionDesign ?? raw.production_design ?? raw.productionDesign,
+      MAX_LOOK_CHARS
+    )
+  };
+
   const subjects = [];
   for (const item of Array.isArray(raw.subjects) ? raw.subjects : []) {
     if (!item || typeof item !== 'object') continue;
@@ -139,10 +203,31 @@ export function validateDirection(raw, { shot, refs }) {
       };
     })
     .filter((beat) => beat && beat.end > beat.start)
-    .sort((a, b) => a.start - b.start)
-    .slice(0, MAX_BEATS);
+    .sort((a, b) => a.start - b.start);
 
   if (!beats.length) return null;
+  const rawBeatCount = beats.length;
+  if (beats.length > MAX_BEATS) {
+    // Merging the tail (instead of dropping it) keeps the prompt's timeline
+    // covering the whole clip. Dropping beats would leave the final seconds
+    // undescribed and silently shorten the action.
+    const kept = beats.slice(0, MAX_BEATS);
+    const tail = beats.slice(MAX_BEATS);
+    const last = kept[kept.length - 1];
+    for (const beat of tail) {
+      last.end = Math.max(last.end, beat.end);
+      if (beat.camera) last.camera = `${last.camera} ${beat.camera}`.trim();
+      if (beat.action) last.action = `${last.action} ${beat.action}`.trim();
+      if (beat.performance) last.performance = `${last.performance} ${beat.performance}`.trim();
+      for (const key of beat.subjects) {
+        if (!last.subjects.includes(key)) last.subjects.push(key);
+      }
+    }
+    beats = kept;
+    warnings.push(
+      `第 ${shot?.index ?? '?'} 镜导演稿给了 ${rawBeatCount} 个节拍，已合并为 ${MAX_BEATS} 个，避免一镜内多次内切`
+    );
+  }
   if (beats[0].start > 0) beats[0].start = 0;
   if (duration - beats[beats.length - 1].end <= 0.5) beats[beats.length - 1].end = duration;
 
@@ -156,9 +241,12 @@ export function validateDirection(raw, { shot, refs }) {
     const beatIndex = number(item.beatIndex);
     if (!Number.isInteger(lineIndex) || !Number.isInteger(beatIndex)) continue;
     if (lineIndex < 0 || lineIndex >= lines.length || seen.has(lineIndex)) continue;
-    if (beatIndex < 0 || beatIndex >= beats.length) continue;
+    // The director numbers beats in the reply, before any merge. A line that
+    // sat in a merged tail beat moves to the last kept beat, keeping its time.
+    if (beatIndex < 0 || beatIndex >= rawBeatCount) continue;
+    const resolvedBeatIndex = Math.min(beatIndex, beats.length - 1);
     seen.add(lineIndex);
-    const beat = beats[beatIndex];
+    const beat = beats[resolvedBeatIndex];
     const at = Math.min(beat.end, Math.max(beat.start, number(item.at) ?? beat.start));
     const line = lines[lineIndex];
     const spoken = estimateSpeechSeconds(line.text);
@@ -171,7 +259,7 @@ export function validateDirection(raw, { shot, refs }) {
     }
     dialogueBeats.push({
       lineIndex,
-      beatIndex,
+      beatIndex: resolvedBeatIndex,
       at: round3(at),
       delivery: clean(item.delivery, 200)
     });
@@ -181,6 +269,7 @@ export function validateDirection(raw, { shot, refs }) {
   return {
     summary: clean(raw.summary, 500),
     tone: clean(raw.tone, 500),
+    look,
     subjects,
     beats,
     dialogueBeats,
@@ -196,10 +285,53 @@ export function normalizeDirectionForPrompt(direction, { shot, refs }) {
 }
 
 /**
- * Identity of everything that makes a direction the right one for this shot.
- * A changed line (text or delivery), duration or reference range invalidates it.
+ * Latest second mentioned anywhere in a raw director reply: beat ends,
+ * dialogue timestamps, and timestamps/durations written into prose. The model
+ * sometimes writes "a 14-second conclusion" into a 12-second shot; clamping
+ * only the beat numbers leaves that prose intact, so the caller retries.
  */
-export function directionSignature(project, shot, refs) {
+export function latestScriptedSecond(raw) {
+  if (!raw || typeof raw !== 'object') return 0;
+  let latest = 0;
+  const note = (value) => {
+    if (Number.isFinite(value) && value >= 0 && value <= 1200) latest = Math.max(latest, value);
+  };
+  const texts = [raw.summary, raw.tone, raw.soundscape, raw.music];
+  for (const beat of Array.isArray(raw.beats) ? raw.beats : []) {
+    if (!beat || typeof beat !== 'object') continue;
+    texts.push(beat.camera, beat.action, beat.performance);
+  }
+  for (const text of texts) {
+    if (typeof text !== 'string') continue;
+    for (const match of text.matchAll(/(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?/g)) {
+      note(Number(match[1]) * 60 + Number(match[2]) + (match[3] ? Number(`0.${match[3]}`) : 0));
+    }
+    for (const match of text.matchAll(/(\d+(?:\.\d+)?)[\s-]*(?:seconds?|secs?|s)\b/gi)) {
+      note(Number(match[1]));
+    }
+    for (const match of text.matchAll(/(\d+(?:\.\d+)?)\s*秒/g)) {
+      note(Number(match[1]));
+    }
+  }
+  for (const beat of Array.isArray(raw.beats) ? raw.beats : []) note(Number(beat?.end));
+  const dialogue = Array.isArray(raw.dialogue_beats) ? raw.dialogue_beats
+    : (Array.isArray(raw.dialogueBeats) ? raw.dialogueBeats : []);
+  for (const line of dialogue) note(Number(line?.at));
+  return latest;
+}
+
+const propSignature = (shot) => (Array.isArray(shot?.props) ? shot.props.join('|') : '');
+const neighborSignature = (shot) => (shot
+  ? [shot.index ?? '', shot.duration ?? '', shot.framing ?? '', shot.angle ?? '',
+    shot.movement ?? '', shot.transition ?? '', shot.scene ?? '', propSignature(shot), shot.prompt ?? ''].join(':')
+  : '');
+
+/**
+ * Identity of everything that makes a direction the right one for this shot.
+ * A changed line (text or delivery), duration, reference range or neighbour
+ * invalidates it, because coverage was designed against that context.
+ */
+export function directionSignature(project, shot, refs, neighbors = null) {
   return JSON.stringify([
     project?.style ?? '',
     project?.synopsis ?? '',
@@ -209,6 +341,11 @@ export function directionSignature(project, shot, refs) {
     shot?.angle ?? '',
     shot?.movement ?? '',
     shot?.mood ?? '',
+    shot?.transition ?? '',
+    shot?.scene ?? '',
+    propSignature(shot),
+    neighborSignature(neighbors?.previous),
+    neighborSignature(neighbors?.next),
     (refs?.subjects ?? []).map((subject) => `${subject.key}:${subject.pictureStart}-${subject.pictureEnd}`).join('|'),
     shotDialogueLines(shot).map((line) => [line.speakerId ?? '', line.text, line.delivery ?? ''].join(':')).join('||')
   ]);
@@ -222,9 +359,10 @@ export class PromptDirector {
     this.timeoutMs = Number(config.directorTimeoutMs) || 30_000;
   }
 
-  async direct({ project, shot, refs }) {
+  async direct({ project, shot, refs, neighbors = null }) {
     if (!this.enabled) throw Object.assign(new Error('导演稿功能未启用'), { status: 503 });
-    const messages = buildDirectorMessages({ project, shot, refs });
+    const duration = Math.max(2, Number(shot?.duration) || 6);
+    const messages = buildDirectorMessages({ project, shot, refs, neighbors });
     let lastError = null;
     let lastContent = '';
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -236,7 +374,7 @@ export class PromptDirector {
             { role: 'assistant', content: lastContent },
             {
               role: 'user',
-              content: `上一次输出无法使用：${lastError?.message ?? '格式不正确'}。请只输出修正后的 JSON 对象，beats 必须覆盖整段时长，台词只能引用 lineIndex。`
+              content: `上一次输出无法使用：${lastError?.message ?? '格式不正确'}。请只输出修正后的 JSON 对象，beats 必须覆盖 0 到 ${duration} 秒，任何时间戳、时长描述和台词都不得超过 ${duration} 秒，台词只能引用 lineIndex。`
             }
           ];
         const { content } = await this.llm.complete({
@@ -246,8 +384,19 @@ export class PromptDirector {
           timeoutMs: this.timeoutMs
         });
         lastContent = content;
-        const direction = validateDirection(extractJson(content), { shot, refs });
+        const raw = extractJson(content);
+        const direction = validateDirection(raw, { shot, refs });
         if (!direction) throw new Error('导演稿没有可用的 beats');
+
+        const overrun = latestScriptedSecond(raw) - duration;
+        if (overrun > 0.25 && attempt === 0) {
+          throw new Error(`时间轴写到 ${(duration + overrun).toFixed(1)} 秒，但本镜只有 ${duration} 秒`);
+        }
+        if (overrun > 0.25) {
+          direction.warnings.push(
+            `第 ${shot?.index ?? '?'} 镜导演稿写到 ${(duration + overrun).toFixed(1)} 秒，已按 ${duration} 秒截断`
+          );
+        }
         return direction;
       } catch (err) {
         lastError = err;

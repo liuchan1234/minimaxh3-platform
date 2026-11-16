@@ -4,7 +4,7 @@ import path from 'node:path';
 import { canonicalAspect, normalizeParams } from './workflow.js';
 import { DEFAULT_PACING, normalizePacing, normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
 import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
-import { directionSignature } from './prompt-director.js';
+import { directionSignature, neighborShots } from './prompt-director.js';
 import {
   DEFAULT_VARIANT_ID,
   cleanCharacterVariants,
@@ -1348,6 +1348,7 @@ export class DramaManager {
 
     const now = Date.now();
     const warnings = [];
+    const directorWarnings = [];
     const directorOn = Boolean(this.promptDirector?.enabled);
     const prepared = shots.map((shot) => ({
       shot,
@@ -1361,15 +1362,19 @@ export class DramaManager {
     if (directorOn) {
       await mapLimit(prepared, this.drama.directorConcurrency ?? 2, async ({ shot, refs }) => {
         try {
-          const direction = await this.promptDirector.direct({ project, shot, refs });
+          const neighbors = neighborShots(project, shot);
+          const direction = await this.promptDirector.direct({ project, shot, refs, neighbors });
           shot.direction = direction;
-          shot.directionSig = directionSignature(project, shot, refs);
+          shot.directionSig = directionSignature(project, shot, refs, neighbors);
           shot.directionUpdatedAt = Date.now();
+          directorWarnings.push(...(direction.warnings ?? []));
         } catch (err) {
           shot.direction = null;
           shot.directionSig = null;
           shot.directionUpdatedAt = null;
-          warnings.push(`第 ${shot.index} 镜导演稿生成失败，已回退模板：${err.message}`);
+          const warning = `第 ${shot.index} 镜导演稿生成失败，已回退模板：${err.message}`;
+          warnings.push(warning);
+          directorWarnings.push(warning);
         }
       });
     }
@@ -1391,6 +1396,7 @@ export class DramaManager {
     if (shots.length && (STAGE_INDEX.get(this.stageOf(project)) ?? 0) < (STAGE_INDEX.get('prompts') ?? 0)) {
       project.stage = 'prompts';
     }
+    this.addWarnings(project, directorWarnings);
     project.updatedAt = now;
     await this.persist();
     return { project, warnings: [...new Set(warnings)] };
@@ -1797,6 +1803,21 @@ export class DramaManager {
     project.updatedAt = Date.now();
     await this.persist();
     return project;
+  }
+
+  /**
+   * Merge workflow warnings into the project so they survive the toast and are
+   * rendered in the detail view. Deduped and capped: repeated runs of the same
+   * failing shot must not grow the list without bound.
+   */
+  addWarnings(project, warnings, limit = 40) {
+    const incoming = (Array.isArray(warnings) ? warnings : [warnings])
+      .map((warning) => String(warning ?? '').trim())
+      .filter(Boolean);
+    if (!incoming.length) return [];
+    const existing = Array.isArray(project.warnings) ? project.warnings : [];
+    project.warnings = [...new Set([...existing, ...incoming])].slice(-limit);
+    return incoming.filter((warning) => !existing.includes(warning));
   }
 
   /** Persist shot-level changes without changing project status. */

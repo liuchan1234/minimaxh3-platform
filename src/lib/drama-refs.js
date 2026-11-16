@@ -523,7 +523,7 @@ function retentionSentence(subject, label) {
   if (subject.kind === 'prop') {
     return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - shape, color, material and markings stay identical.`;
   }
-  return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - face, hairstyle, body shape and costume stay identical within this shot; the look comes from the reference sheet.`;
+  return `<Subject ${label.slice(1)}> (appears in [Shot 1]): fully_preserved - face, hairstyle, body shape and costume stay identical within this shot; identity comes from the reference, while lighting, color and atmosphere come from this shot's direction.`;
 }
 
 /**
@@ -607,6 +607,7 @@ export function composeLegacyPrompt(project, shot, refs, { continuity = false, a
     }
 
     lines.push('detailed_description:');
+    lines.push('Natural skin texture and visible pores, subtle film grain, directional motivated lighting with shadow falloff; no beauty retouching, no waxy or plastic skin. No readable text on signs, posters, screens or documents.');
     lines.push('[Shot 1]');
     const direction = [];
     if (movement) {
@@ -639,6 +640,7 @@ export function composeLegacyPrompt(project, shot, refs, { continuity = false, a
       const prefix = label ? `<Subject ${label.slice(1)}> (${label})${using} says: ` : '';
       lines.push(`${prefix}<d>[Chinese] ${line.text}</d>`);
     }
+    lines.push('Skin, hair, fabric and props keep real texture; lighting stays directional and motivated; no beauty filter and no readable text anywhere in frame.');
     lines.push('');
 
     lines.push('overall_soundscape:');
@@ -722,10 +724,10 @@ function directedSubjectSentence(subject, label, attributes) {
   const costume = attrs.length ? ' and the costume shown' : '';
   if (subject.sheet && subject.cropView && subject.pictureStart === subject.pictureEnd) {
     const view = VIEW_LABEL[subject.cropView] ?? subject.cropView;
-    return `<Subject ${number}> is ${name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use the ${view} view cropped for this shot's framing, not the whole sheet as a composition.${description}`;
+    return `<Subject ${number}> is ${name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use the ${view} view cropped for this shot's framing, not the whole sheet as a composition. Do not copy the sheet's white background, flat studio lighting or mannequin pose; place the character in this shot's location and lighting.${description}`;
   }
   if (subject.sheet && subject.pictureStart === subject.pictureEnd) {
-    return `<Subject ${number}> is ${name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use only the view that matches this shot's framing and camera angle, not the whole sheet as a composition.${description}`;
+    return `<Subject ${number}> is ${name} from ${range}${preserve}${costume}. The reference is a 2x3 six-view character sheet; use only the view that matches this shot's framing and camera angle, not the whole sheet as a composition. Do not copy the sheet's white background, flat studio lighting or mannequin pose; place the character in this shot's location and lighting.${description}`;
   }
   return `<Subject ${number}> is ${name} from ${range}, a character reference${preserve}${costume}. Keep face, hairstyle, body shape and costume identical within this shot.${description}`;
 }
@@ -737,7 +739,7 @@ function directedRetentionSentence(subject, label, appears) {
   if (subject.kind === 'prop') {
     return `<Subject ${label.slice(1)}> (appears in ${appears}): fully_preserved - shape, color, material and markings stay identical.`;
   }
-  return `<Subject ${label.slice(1)}> (appears in ${appears}): fully_preserved - face, hairstyle, body shape and costume stay identical within this shot; the look comes from the reference sheet.`;
+  return `<Subject ${label.slice(1)}> (appears in ${appears}): fully_preserved - face, hairstyle, body shape and costume stay identical within this shot; identity comes from the reference, while lighting, color and atmosphere come from this shot's direction.`;
 }
 
 /**
@@ -835,7 +837,17 @@ export function composeDirectedPrompt(project, shot, refs, { continuity = false,
     const intro = [];
     if (direction.tone) intro.push(sentence(cut(direction.tone, sizes.tone)));
     if (project.style) intro.push(`Visual style: ${String(project.style).trim()}.`);
-    intro.push('All dialogue is performed with synchronized Mandarin lip movement; no captions, subtitles or on-screen text.');
+    const look = direction.look ?? {};
+    const lookParts = [
+      look.lens && sentence(`Lens: ${cut(look.lens, 120)}`),
+      look.lighting && sentence(`Lighting: ${cut(look.lighting, 180)}`),
+      look.color && sentence(`Color and grade: ${cut(look.color, 120)}`),
+      look.production_design && sentence(`Production design: ${cut(look.production_design, 180)}`)
+    ].filter(Boolean);
+    if (lookParts.length) intro.push(lookParts.join(' '));
+    intro.push('Natural skin texture and visible pores, subtle film grain, directional motivated lighting with shadow falloff; no beauty retouching, no waxy or plastic skin.');
+    intro.push('No readable text anywhere in frame: no signage, posters, screens, documents, labels, captions or watermarks.');
+    intro.push('All dialogue is performed with synchronized Mandarin lip movement.');
     lines.push(intro.filter(Boolean).join(' '));
 
     const beats = direction.beats ?? [];
@@ -892,6 +904,7 @@ export function composeDirectedPrompt(project, shot, refs, { continuity = false,
     if (continuity) {
       lines.push('This shot continues directly from the previous shot; ref_video_0 is the previous clip. Keep character appearance, costume, lighting direction and set dressing consistent, and continue the action from the previous shot\'s final pose; do not copy its composition or camera movement.');
     }
+    lines.push('Skin, hair, fabric and props keep real texture; lighting stays directional and motivated; no beauty filter and no readable text anywhere in frame.');
     lines.push('');
 
     lines.push('overall_soundscape:');

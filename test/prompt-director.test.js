@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   buildDirectorMessages,
   directionSignature,
+  latestScriptedSecond,
+  neighborShots,
   PromptDirector,
   validateDirection
 } from '../src/lib/prompt-director.js';
@@ -211,7 +213,7 @@ test('PromptDirector 失败重试一次后成功，仍失败则抛错', async ()
   await assert.rejects(() => off.direct({ project, shot: s, refs }), /未启用/);
 });
 
-test('directionSignature 随台词和时长变化', () => {
+test('directionSignature 随台词、时长和相邻镜变化', () => {
   const first = pair();
   const same = pair();
   assert.equal(
@@ -230,4 +232,125 @@ test('directionSignature 随台词和时长变化', () => {
     directionSignature(project, first.shot, first.refs),
     directionSignature(project, changedDuration.shot, changedDuration.refs)
   );
+  const previous = shot({ id: 'prev', index: 1, framing: '远景' });
+  const changedNeighbor = shot({ id: 'next', index: 3, framing: '特写' });
+  assert.notEqual(
+    directionSignature(project, first.shot, first.refs, { previous, next: null }),
+    directionSignature(project, first.shot, first.refs, { previous: null, next: null })
+  );
+  assert.notEqual(
+    directionSignature(project, first.shot, first.refs, { previous: null, next: changedNeighbor }),
+    directionSignature(project, first.shot, first.refs, { previous: null, next: null })
+  );
+});
+
+test('neighborShots 按分镜顺序取前后镜', () => {
+  const first = shot({ id: 'n1', index: 1 });
+  const second = shot({ id: 'n2', index: 2 });
+  const third = shot({ id: 'n3', index: 3 });
+  const ordered = { ...project, shots: [third, first, second] };
+  assert.deepEqual(neighborShots(ordered, second), { previous: first, next: third });
+  assert.deepEqual(neighborShots(ordered, first), { previous: null, next: second });
+  assert.deepEqual(neighborShots(ordered, { id: 'missing' }), { previous: null, next: null });
+});
+
+test('导演稿摄影字段进入最终提示词', () => {
+  const { shot: s, refs } = pair();
+  const direction = validateDirection({
+    summary: '对峙',
+    look: {
+      lens: '50mm, shallow depth of field',
+      lighting: 'low-key tungsten from the corridor fixtures',
+      color: 'desaturated teal shadows, warm skin highlights',
+      production_design: 'scuffed linoleum, wet umbrellas, peeling paint'
+    },
+    beats: [{ start: 0, end: 6, camera: 'medium', action: 'she speaks', subjects: ['character:苏晚'] }]
+  }, { shot: s, refs });
+  assert.equal(direction.look.lens, '50mm, shallow depth of field');
+  assert.equal(direction.look.production_design, 'scuffed linoleum, wet umbrellas, peeling paint');
+  const prompt = composeShotPrompt(project, s, refs, { direction });
+  assert.match(prompt, /Lens: 50mm, shallow depth of field\./);
+  assert.match(prompt, /Lighting: low-key tungsten from the corridor fixtures\./);
+  assert.match(prompt, /Color and grade: desaturated teal shadows, warm skin highlights\./);
+  assert.match(prompt, /Production design: scuffed linoleum, wet umbrellas, peeling paint\./);
+});
+
+test('连续镜头禁止换机位，并把前后镜交给导演', () => {
+  const previous = shot({ id: 'c0', index: 1, framing: '远景', angle: '平视' });
+  const next = shot({ id: 'c2', index: 3, framing: '全景', angle: '俯拍' });
+  const { shot: s, refs } = pair({ transition: 'continuous' });
+  const [system, user] = buildDirectorMessages({ project, shot: s, refs, neighbors: { previous, next } });
+  assert.match(system.content, /ONE continuous take/);
+  assert.match(system.content, /Do not cut/);
+  const neighbors = section(user.content, 'NEIGHBORING_SHOTS');
+  assert.equal(neighbors.previous.index, 1);
+  assert.equal(neighbors.previous.framing, '远景');
+  assert.equal(neighbors.next.index, 3);
+  assert.equal(neighbors.next.angle, '俯拍');
+});
+
+test('镜头叙述里的超长时间戳能被发现', () => {
+  assert.equal(latestScriptedSecond({ summary: 'A 14-second conclusion.' }), 14);
+  assert.equal(latestScriptedSecond({ beats: [{ action: 'the shot ends at 00:12.500' }] }), 12.5);
+  assert.equal(latestScriptedSecond({ beats: [{ end: 6, action: 'she speaks' }] }), 6);
+  assert.equal(latestScriptedSecond({ summary: '50mm lens, 24 fps' }), 0);
+});
+
+test('导演稿时间轴超长时重问，第二次仍超长则带 warning 截断', async () => {
+  const { shot: s, refs } = pair();
+  const over = JSON.stringify({
+    summary: 'A 14-second conclusion.',
+    beats: [{ start: 0, end: 6, camera: 'medium', action: 'she speaks', subjects: ['character:苏晚'] }]
+  });
+  const calls = [];
+  const llm = {
+    enabled: true,
+    async complete({ messages, temperature }) {
+      calls.push({ temperature, last: messages.at(-1).content });
+      return { content: over };
+    }
+  };
+  const director = new PromptDirector({ llm, config: {} });
+  const direction = await director.direct({ project, shot: s, refs });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].temperature, 0.4);
+  assert.equal(calls[1].temperature, 0);
+  assert.match(calls[1].last, /0 到 6 秒/);
+  assert.ok(direction.warnings.some((warning) => warning.includes('14.0 秒')));
+  assert.equal(direction.beats.at(-1).end, 6);
+});
+
+test('最多保留两个 beat，避免一镜之内多次无意义内切', () => {
+  const { shot: s, refs } = pair();
+  const direction = validateDirection({
+    beats: [
+      { start: 0, end: 1.5, camera: 'wide', action: 'she enters', subjects: ['character:苏晚'] },
+      { start: 1.5, end: 3, camera: 'medium', action: 'he turns', subjects: ['character:陆沉'] },
+      { start: 3, end: 4.5, camera: 'close', action: 'she looks', subjects: ['character:苏晚'] },
+      { start: 4.5, end: 6, camera: 'insert', action: 'phone buzzes' }
+    ]
+  }, { shot: s, refs });
+  assert.equal(direction.beats.length, 2);
+  // The tail is merged into the last beat so the plot still covers 0-6s.
+  assert.equal(direction.beats.at(-1).end, 6);
+  assert.match(direction.beats.at(-1).action, /he turns she looks phone buzzes/);
+  assert.ok(direction.warnings.some((warning) => warning.includes('已合并')));
+});
+
+test('提示词不再把参考图的影棚观感带进画面，并重复真实质感约束', () => {
+  const { shot: s, refs } = pair();
+  const direction = validateDirection({
+    summary: '对峙',
+    beats: [{ start: 0, end: 6, camera: 'medium', action: 'she speaks', subjects: ['character:苏晚'] }]
+  }, { shot: s, refs });
+  const prompts = [
+    composeShotPrompt(project, s, refs),
+    composeShotPrompt(project, s, refs, { direction })
+  ];
+  for (const prompt of prompts) {
+    assert.doesNotMatch(prompt, /look comes from the reference sheet/);
+    assert.match(prompt, /identity comes from the reference/);
+    assert.match(prompt, /no beauty retouching/i);
+    assert.match(prompt, /no readable text anywhere in frame/i);
+  }
 });

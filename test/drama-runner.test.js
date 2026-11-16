@@ -643,6 +643,25 @@ test('导演失败只回退模板，镜头照常生成', async () => {
   assert.doesNotMatch(calls.generates[0].prompt, /At 00:00\.000/);
   assert.match(calls.generates[0].prompt, /^summary:/);
   assert.match(calls.generates[0].prompt, /\[Shot 1\]\n第1镜/);
+  assert.ok(project.warnings.some((warning) => warning.includes('导演稿生成失败')));
+  await cleanup();
+});
+
+test('导演稿的时间轴 warning 进入项目警告并持久化', async () => {
+  const warning = '第 1 镜导演稿写到 14.0 秒，已按 4 秒截断';
+  const director = {
+    enabled: true,
+    async direct() {
+      return { ...directionFor(4), warnings: [warning] };
+    }
+  };
+  const { drama, runner, jobManager, cleanup } = await setup({ promptDirector: director });
+  const project = await drama.create({ story: '故事', storyboard: storyboard(1) });
+
+  await runner.run(makeJob(project), jobManager);
+
+  assert.equal(project.status, 'done');
+  assert.ok(project.warnings.includes(warning));
   await cleanup();
 });
 
