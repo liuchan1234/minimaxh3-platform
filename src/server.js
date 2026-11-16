@@ -972,6 +972,20 @@ app.get('/api/pod/stats', requireAuth, async (req, res) => {
   }
 });
 
+/**
+ * Starting a stopped pod is itself a control-API call, so it cannot succeed
+ * before RunPod resets the exhausted window. Say so instead of echoing a raw
+ * countdown the user cannot act on.
+ */
+function sendRateLimitedStart(res, err) {
+  const wait = err.retryAfter >= 60
+    ? `约 ${Math.ceil(err.retryAfter / 60)} 分钟后`
+    : err.retryAfter ? `约 ${err.retryAfter} 秒后` : '稍后';
+  return res.status(429).json({
+    error: `RunPod 控制接口限流中，${wait}才能启动 pod；这是 RunPod 侧的配额重置，正在运行的 pod 不受影响`
+  });
+}
+
 app.post('/api/pod/start', requireAuth, async (req, res) => {
   if (config.comfyUrlOverride) return res.status(400).json({ error: '外部模式不支持启动 pod' });
   try {
@@ -983,6 +997,7 @@ app.post('/api/pod/start', requireAuth, async (req, res) => {
     if (RunPod.isCapacityError(err)) {
       return res.status(503).json({ error: '当前数据中心没有空闲的 4090 可租，稍后再点一次启动（本次未产生 GPU 费用）' });
     }
+    if (err.status === 429) return sendRateLimitedStart(res, err);
     res.status(502).json({ error: err.message });
   }
 });
@@ -1028,6 +1043,7 @@ app.post('/api/image/pod/start', requireAuth, async (req, res) => {
     if (RunPod.isCapacityError(err)) {
       return res.status(503).json({ error: '当前数据中心没有空闲的 4090 可租，稍后再点一次启动（本次未产生 GPU 费用）' });
     }
+    if (err.status === 429) return sendRateLimitedStart(res, err);
     res.status(502).json({ error: err.message });
   }
 });

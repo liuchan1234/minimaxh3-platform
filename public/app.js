@@ -1274,6 +1274,11 @@ async function refresh() {
     $('pod-dot').className = 'dot error';
     $('gpu-pill').dataset.state = 'error';
     $('pod-status').textContent = err.message;
+    // A failed poll never reaches renderPod, so nothing would re-enable the
+    // buttons that a failed start/stop click left disabled — the UI used to
+    // stay stuck for as long as RunPod kept rejecting status reads.
+    $('pod-start').disabled = false;
+    $('pod-stop').disabled = false;
   }
 }
 
