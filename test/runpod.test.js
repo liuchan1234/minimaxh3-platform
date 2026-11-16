@@ -168,6 +168,29 @@ test('a 429 pod read falls back to the last known running status', async () => {
   }
 });
 
+test('a status read can ask for a longer cache to spare the hourly quota', async () => {
+  const api = await stubApi({
+    'GET /pods/p1': () => [200, { id: 'p1', desiredStatus: 'RUNNING' }]
+  });
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: api.baseUrl,
+    store: memoryStore(),
+    payloadPath: await payloadFile(),
+    cacheTtlMs: 0
+  });
+  try {
+    await runpod.getPod('p1', { ttlMs: 60_000 });
+    await runpod.getPod('p1', { ttlMs: 60_000 });
+    assert.equal(api.calls.filter((call) => call === 'GET /pods/p1').length, 1);
+    // The default TTL still applies to callers that need a fresh answer.
+    await runpod.getPod('p1');
+    assert.equal(api.calls.filter((call) => call === 'GET /pods/p1').length, 2);
+  } finally {
+    await api.close();
+  }
+});
+
 test('a 429 does not let a fresh read trust a stale stopped pod', async () => {
   let limited = false;
   const api = await stubApi({

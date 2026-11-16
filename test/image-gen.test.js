@@ -329,3 +329,27 @@ test('startIdleWatcher 只启动一次并返回同一个定时器', async () => 
   imageGen.idleTimer = null;
   await cleanup();
 });
+
+test('控制接口限流时用 ComfyUI 探活判断生图 pod 状态', async () => {
+  const limited = Object.assign(new Error('RunPod API 限流中，约 1203 秒后恢复'), { status: 429 });
+  const { imageGen, cleanup } = await setup({
+    runpod: { getPod: async () => { throw limited; } },
+    config: { podId: 'p1' }
+  });
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: true });
+    const up = await imageGen.status();
+    assert.equal(up.status, 'running');
+    assert.match(up.warning, /限流/);
+
+    // Nothing answers on the proxy either: report "limited" rather than
+    // pretending the pod is stopped (it may be booting or running).
+    globalThis.fetch = async () => ({ ok: false });
+    const unknown = await imageGen.status();
+    assert.equal(unknown.status, 'limited');
+  } finally {
+    globalThis.fetch = original;
+    await cleanup();
+  }
+});

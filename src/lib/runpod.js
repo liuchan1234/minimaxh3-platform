@@ -66,6 +66,11 @@ export class RunPod {
         const header = Number(res.headers.get('retry-after'));
         retryAfter = Number.isFinite(header) && header > 0 ? header : 30;
         this.rateLimitedUntil = Date.now() + retryAfter * 1000;
+        // RunPod enforces minute/hour/day windows and names the one that ran
+        // out in these headers; without them a 1200s wait looks like a bug.
+        const policy = res.headers.get('ratelimit-policy');
+        const window = res.headers.get('ratelimit');
+        console.warn(`[runpod] 429 限流：Retry-After ${retryAfter}s${policy ? `；policy ${policy}` : ''}${window ? `；${window}` : ''}`);
         message = `RunPod API 请求过于频繁（429），约 ${retryAfter} 秒后恢复`;
       }
       const err = new Error(message);
@@ -81,10 +86,10 @@ export class RunPod {
    * in-flight request, and a 429 falls back to the last known status instead of
    * failing an image job because the dashboard was polling too fast.
    */
-  async getPod(podId, { fresh = false } = {}) {
+  async getPod(podId, { fresh = false, ttlMs = this.cacheTtlMs } = {}) {
     const key = String(podId);
     const cached = this.podCache.get(key);
-    if (!fresh && cached && Date.now() - cached.at < this.cacheTtlMs) return cached.value;
+    if (!fresh && cached && Date.now() - cached.at < ttlMs) return cached.value;
 
     const running = this.podInFlight.get(key);
     if (running) return running;

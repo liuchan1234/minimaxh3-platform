@@ -875,7 +875,32 @@ app.get('/api/pod', requireAuth, async (req, res) => {
     const saved = await store.readJson('pod.json', {});
     if (!podId) return res.json({ mode: 'managed', status: 'absent', podId: null, url: null });
 
-    const pod = await runpod.getPod(podId);
+    let pod;
+    try {
+      // The dashboard polls this every 5s. RunPod rate-limits the control API
+      // by the minute and the hour, so a status read is shared for a minute;
+      // ComfyUI is still probed live below, so "running" stays accurate.
+      pod = await runpod.getPod(podId, { ttlMs: 60_000 });
+    } catch (err) {
+      if (err.status !== 429) throw err;
+      // The limit is on RunPod's REST API, not on the pod itself. ComfyUI is
+      // served through the proxy, so a reachable /system_stats proves the GPU
+      // is up and usable even while the control plane refuses requests.
+      const ready = await comfyReachable(podId);
+      const startedAt = saved.podId === podId ? saved.startedAt ?? null : null;
+      const runningHours = ready && startedAt ? (Date.now() - startedAt) / 3_600_000 : 0;
+      return res.json({
+        mode: 'managed',
+        status: ready ? 'running' : 'limited',
+        podId,
+        url: RunPod.urlFor(podId),
+        startedAt,
+        runningHours: Number(runningHours.toFixed(2)),
+        estimatedUsd: Number((runningHours * config.hourlyUsd).toFixed(2)),
+        hourlyUsd: config.hourlyUsd,
+        warning: err.message
+      });
+    }
     if (!pod) return res.json({ mode: 'managed', status: 'deleted', podId, url: null });
 
     // desiredStatus flips to RUNNING while the image is still booting, and REST

@@ -259,13 +259,26 @@ export class ImageGen {
 
     const podId = await this.currentPodId();
     if (!podId) return { mode: 'managed', status: 'absent', podId: null, url: null };
-    const pod = await this.runpod.getPod(podId);
-    if (!pod) return { mode: 'managed', status: 'deleted', podId, url: null };
 
     const saved = await this.store.readJson(this.config.stateFile ?? 'image-pod.json', {});
     const startedAt = saved.podId === podId ? saved.startedAt ?? null : null;
+    let pod;
     let status = 'stopped';
-    if (pod.desiredStatus === 'RUNNING') {
+    let warning = '';
+    try {
+      // The GPU popover polls this every 5s. RunPod rate-limits the control
+      // API by the minute and the hour, so one status read is reused for a
+      // minute; the live ComfyUI probe below still decides running vs starting.
+      pod = await this.runpod.getPod(podId, { ttlMs: 60_000 });
+    } catch (err) {
+      if (err.status !== 429) throw err;
+      // ComfyUI answers through the pod proxy, not the rate-limited REST API,
+      // so a 429 says nothing about whether the pod is running.
+      status = (await this.reachable(podId)) ? 'running' : 'limited';
+      warning = err.message;
+    }
+    if (pod === null) return { mode: 'managed', status: 'deleted', podId, url: null };
+    if (pod && pod.desiredStatus === 'RUNNING') {
       status = (await this.reachable(podId)) ? 'running' : 'starting';
     }
     const runningHours = status === 'running' && startedAt ? (Date.now() - startedAt) / 3_600_000 : 0;
@@ -278,6 +291,7 @@ export class ImageGen {
       runningHours: Number(runningHours.toFixed(2)),
       estimatedUsd: Number((runningHours * this.config.hourlyUsd).toFixed(2)),
       hourlyUsd: this.config.hourlyUsd,
+      warning,
       idleStopMinutes: Number(this.config.idleStopMs ?? 0) > 0
         ? Math.round(Number(this.config.idleStopMs) / 60_000)
         : 0

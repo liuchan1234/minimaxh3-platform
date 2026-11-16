@@ -286,6 +286,7 @@ function renderPod(pod) {
     stopped: ['stopped', 'GPU 已停止'],
     deleted: ['stopped', 'GPU 已释放'],
     absent: ['stopped', 'GPU 未启动'],
+    limited: ['starting', 'GPU 状态受限'],
     unconfigured: ['error', '未配置']
   };
   const [cls, text] = map[pod.status] ?? ['error', `状态：${pod.status}`];
@@ -297,6 +298,10 @@ function renderPod(pod) {
     $('pod-cost').textContent = `已运行 ${pod.runningHours.toFixed(2)} 小时 · 约 $${pod.estimatedUsd.toFixed(2)}（$${pod.hourlyUsd}/h）`;
   } else if (pod.status === 'starting') {
     $('pod-cost').textContent = '首次冷启动约 4–5 分钟';
+  } else if (pod.status === 'limited') {
+    // ComfyUI did not answer either, so we cannot tell running from stopped.
+    // Never claim "不计费" here: the pod may well be burning GPU time.
+    $('pod-cost').textContent = 'RunPod 控制接口限流中，状态暂不可查';
   } else {
     $('pod-cost').textContent = '不计费';
   }
@@ -379,6 +384,9 @@ function renderImagePod() {
   } else if (pod.status === 'starting') {
     status.textContent = '启动中';
     cost.textContent = '冷启动约 11 分钟';
+  } else if (pod.status === 'limited') {
+    status.textContent = '限流中';
+    cost.textContent = 'RunPod 控制接口限流，状态暂不可查';
   } else if (['stopped', 'absent', 'deleted'].includes(pod.status)) {
     status.textContent = '已停止';
     cost.textContent = '不计费';
