@@ -308,7 +308,11 @@ export class JobManager {
       }
       return { comfy: this.comfyFactory(`https://${podId}-8188.proxy.runpod.net`), podId };
     }
-    podId = await this.runpod.ensureRunning(podId);
+    podId = await this.runpod.ensureRunning(podId, {
+      // If RunPod's control API is rate-limited but ComfyUI already answers,
+      // the pod is running and the clip can proceed.
+      probe: (id) => this.comfyFactory(`https://${id}-8188.proxy.runpod.net`).isReady()
+    });
     return { comfy: this.comfyFactory(`https://${podId}-8188.proxy.runpod.net`), podId };
   }
 

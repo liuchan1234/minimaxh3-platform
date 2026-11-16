@@ -56,7 +56,10 @@ export class ImageGen {
       return { comfy: this.comfyFactory(this.config.comfyUrlOverride), podId: null, external: true };
     }
     if (!this.runpod) throw new Error('未配置生图 GPU（需要 IMAGE_POD_ID 或 IMAGE_COMFY_URL）');
-    const podId = await this.runpod.ensureRunning(await this.currentPodId());
+    const podId = await this.runpod.ensureRunning(await this.currentPodId(), {
+      // A rate-limited control API must not fail a job when ComfyUI is already up.
+      probe: (id) => this.comfyFactory(RunPod.urlFor(id)).isReady()
+    });
     return { comfy: this.comfyFactory(RunPod.urlFor(podId)), podId };
   }
 

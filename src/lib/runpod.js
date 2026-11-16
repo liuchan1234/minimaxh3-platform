@@ -4,7 +4,18 @@ const DEFAULT_BASE = 'https://rest.runpod.io/v1';
 
 /** Minimal RunPod REST client: pod lookup, start/stop, recreate. */
 export class RunPod {
-  constructor({ apiKey, baseUrl = DEFAULT_BASE, store, payloadPath, stateFile = 'pod.json' }) {
+  constructor({
+    apiKey,
+    baseUrl = DEFAULT_BASE,
+    store,
+    payloadPath,
+    stateFile = 'pod.json',
+    // The dashboard polls pod status every few seconds. RunPod rate-limits the
+    // REST API per minute, so one status read is shared by every caller in this
+    // window; a stale read is still preferable to failing a job on a 429.
+    cacheTtlMs = 10_000,
+    staleTtlMs = 5 * 60_000
+  }) {
     this.apiKey = apiKey;
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.store = store;
@@ -13,9 +24,22 @@ export class RunPod {
     // never overwrite each other's id or start time.
     this.stateFile = stateFile;
     this.createPromise = null;
+    this.cacheTtlMs = cacheTtlMs;
+    this.staleTtlMs = staleTtlMs;
+    this.podCache = new Map();
+    this.podInFlight = new Map();
+    this.rateLimitedUntil = 0;
   }
 
   async request(path, { method = 'GET', body, timeout = 30_000 } = {}) {
+    if (Date.now() < this.rateLimitedUntil) {
+      const wait = Math.max(1, Math.ceil((this.rateLimitedUntil - Date.now()) / 1000));
+      const err = new Error(`RunPod API 限流中，约 ${wait} 秒后恢复`);
+      err.status = 429;
+      err.retryAfter = wait;
+      throw err;
+    }
+
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers: {
@@ -36,32 +60,92 @@ export class RunPod {
       data = text;
     }
     if (!res.ok) {
-      const err = new Error(`RunPod ${method} ${path} -> ${res.status} ${String(text).slice(0, 200)}`);
+      let message = `RunPod ${method} ${path} -> ${res.status} ${String(text).slice(0, 200)}`;
+      let retryAfter = 0;
+      if (res.status === 429) {
+        const header = Number(res.headers.get('retry-after'));
+        retryAfter = Number.isFinite(header) && header > 0 ? header : 30;
+        this.rateLimitedUntil = Date.now() + retryAfter * 1000;
+        message = `RunPod API 请求过于频繁（429），约 ${retryAfter} 秒后恢复`;
+      }
+      const err = new Error(message);
       err.status = res.status;
+      if (retryAfter) err.retryAfter = retryAfter;
       throw err;
     }
     return { status: res.status, data };
   }
 
-  async getPod(podId) {
-    const { status, data } = await this.request(`/pods/${encodeURIComponent(podId)}`);
-    return status === 404 ? null : data;
+  /**
+   * Pod lookup with a short shared cache. Concurrent callers share one
+   * in-flight request, and a 429 falls back to the last known status instead of
+   * failing an image job because the dashboard was polling too fast.
+   */
+  async getPod(podId, { fresh = false } = {}) {
+    const key = String(podId);
+    const cached = this.podCache.get(key);
+    if (!fresh && cached && Date.now() - cached.at < this.cacheTtlMs) return cached.value;
+
+    const running = this.podInFlight.get(key);
+    if (running) return running;
+
+    const promise = (async () => {
+      try {
+        const { status, data } = await this.request(`/pods/${encodeURIComponent(podId)}`);
+        const value = status === 404 ? null : data;
+        this.podCache.set(key, { at: Date.now(), value });
+        return value;
+      } catch (err) {
+        const stale = this.podCache.get(key);
+        const age = stale ? Date.now() - stale.at : Infinity;
+        const usable = stale && age <= this.staleTtlMs
+          // A fresh read is used to start or resume a pod; only trust a stale
+          // RUNNING pod there, never a stale EXITED one.
+          && (!fresh || stale.value?.desiredStatus === 'RUNNING');
+        if (err.status === 429 && usable) {
+          console.warn(`[runpod] ${podId} 状态查询被限流，沿用 ${Math.round(age / 1000)} 秒前的缓存`);
+          return stale.value;
+        }
+        throw err;
+      } finally {
+        this.podInFlight.delete(key);
+      }
+    })();
+    this.podInFlight.set(key, promise);
+    return promise;
+  }
+
+  forgetPod(podId) {
+    this.podCache.delete(String(podId));
+  }
+
+  /** ComfyUI answered on this pod, so it is running even if the control API is limited. */
+  rememberRunning(podId) {
+    const key = String(podId);
+    const current = this.podCache.get(key)?.value;
+    this.podCache.set(key, {
+      at: Date.now(),
+      value: { ...(current ?? {}), id: current?.id ?? podId, desiredStatus: 'RUNNING' }
+    });
   }
 
   async start(podId) {
     const { data } = await this.request(`/pods/${encodeURIComponent(podId)}/start`, { method: 'POST' });
+    this.forgetPod(podId);
     await this.markStarted(podId);
     return data;
   }
 
   async stop(podId) {
     const { data } = await this.request(`/pods/${encodeURIComponent(podId)}/stop`, { method: 'POST' });
+    this.forgetPod(podId);
     return data;
   }
 
   /** Delete the pod. The network volume and everything on it stays put. */
   async terminate(podId) {
     const { status } = await this.request(`/pods/${encodeURIComponent(podId)}`, { method: 'DELETE' });
+    this.forgetPod(podId);
     return status;
   }
 
@@ -119,9 +203,23 @@ export class RunPod {
    * Resuming a stopped pod pins it to its old machine, which may have no free
    * GPU left. In that case the pod is deleted and a fresh one is rented on any
    * host in the data center that has capacity; the network volume reattaches.
+   *
+   * `probe` is used only when the control API is rate-limited: if ComfyUI is
+   * already answering on the pod's proxy, the pod is running and the job can
+   * proceed without a status read.
    */
-  async ensureRunning(podId, { manual = false } = {}) {
-    let pod = podId ? await this.getPod(podId) : null;
+  async ensureRunning(podId, { manual = false, probe = null } = {}) {
+    let pod = null;
+    try {
+      pod = podId ? await this.getPod(podId) : null;
+    } catch (err) {
+      if (err.status === 429 && podId && probe && await probe(podId).catch(() => false)) {
+        console.warn(`[runpod] 控制面被限流，但 ${podId} 的 ComfyUI 正常响应，继续使用该 pod`);
+        this.rememberRunning(podId);
+        return podId;
+      }
+      throw err;
+    }
 
     if (pod) {
       if (pod.desiredStatus === 'RUNNING') return podId;
@@ -130,6 +228,11 @@ export class RunPod {
         console.log(`[runpod] 已启动 pod ${podId}`);
         return podId;
       } catch (err) {
+        if (err.status === 429 && probe && await probe(podId).catch(() => false)) {
+          console.warn(`[runpod] 启动接口被限流，但 ${podId} 的 ComfyUI 正常响应，继续使用该 pod`);
+          this.rememberRunning(podId);
+          return podId;
+        }
         if (!RunPod.isCapacityError(err)) throw err;
         console.log(`[runpod] ${podId} 所在机器没有空闲 GPU，删除后重新租用`);
         await this.terminate(podId).catch((e) => console.log('[runpod] 删除旧 pod 失败', e.message));

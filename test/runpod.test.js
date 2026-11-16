@@ -120,3 +120,125 @@ test('terminate accepts 204 and 404', async () => {
     await api.close();
   }
 });
+
+test('pod status reads are cached and concurrent reads share one request', async () => {
+  const api = await stubApi({
+    'GET /pods/p1': () => [200, { id: 'p1', desiredStatus: 'RUNNING' }]
+  });
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: api.baseUrl,
+    store: memoryStore(),
+    payloadPath: await payloadFile(),
+    cacheTtlMs: 60_000
+  });
+  try {
+    const [first, second] = await Promise.all([runpod.getPod('p1'), runpod.getPod('p1')]);
+    assert.equal(first.desiredStatus, 'RUNNING');
+    assert.equal(second.desiredStatus, 'RUNNING');
+    await runpod.getPod('p1');
+    assert.equal(api.calls.filter((call) => call === 'GET /pods/p1').length, 1);
+  } finally {
+    await api.close();
+  }
+});
+
+test('a 429 pod read falls back to the last known running status', async () => {
+  let limited = false;
+  const api = await stubApi({
+    'GET /pods/p1': () => limited
+      ? [429, { error: 'rate limit exceeded for the minute window' }]
+      : [200, { id: 'p1', desiredStatus: 'RUNNING' }]
+  });
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: api.baseUrl,
+    store: memoryStore(),
+    payloadPath: await payloadFile(),
+    cacheTtlMs: 0
+  });
+  try {
+    assert.equal((await runpod.getPod('p1')).desiredStatus, 'RUNNING');
+    limited = true;
+    const cached = await runpod.getPod('p1', { fresh: true });
+    assert.equal(cached.desiredStatus, 'RUNNING');
+    assert.equal(api.calls.filter((call) => call === 'GET /pods/p1').length, 2);
+  } finally {
+    await api.close();
+  }
+});
+
+test('a 429 does not let a fresh read trust a stale stopped pod', async () => {
+  let limited = false;
+  const api = await stubApi({
+    'GET /pods/p1': () => limited
+      ? [429, { error: 'rate limit exceeded for the minute window' }]
+      : [200, { id: 'p1', desiredStatus: 'EXITED' }]
+  });
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: api.baseUrl,
+    store: memoryStore(),
+    payloadPath: await payloadFile(),
+    cacheTtlMs: 0
+  });
+  try {
+    assert.equal((await runpod.getPod('p1')).desiredStatus, 'EXITED');
+    limited = true;
+    await assert.rejects(runpod.getPod('p1', { fresh: true }), /限流|429/);
+  } finally {
+    await api.close();
+  }
+});
+
+test('a rate-limited control API still reuses the pod when ComfyUI answers', async () => {
+  const api = await stubApi({
+    'GET /pods/p1': () => [429, { error: 'rate limit exceeded for the minute window' }]
+  });
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: api.baseUrl,
+    store: memoryStore(),
+    payloadPath: await payloadFile()
+  });
+  try {
+    let probes = 0;
+    const id = await runpod.ensureRunning('p1', {
+      probe: async (podId) => {
+        probes += 1;
+        return podId === 'p1';
+      }
+    });
+    assert.equal(id, 'p1');
+    assert.equal(probes, 1);
+
+    // Drop the RUNNING hint so the second call has to consult the limited API.
+    runpod.forgetPod('p1');
+    await assert.rejects(
+      runpod.ensureRunning('p1', { probe: async () => false }),
+      /限流|429/
+    );
+  } finally {
+    await api.close();
+  }
+});
+
+test('a rate-limited start still reuses the pod when ComfyUI answers', async () => {
+  const api = await stubApi({
+    'POST /pods/p1/start': () => [429, { error: 'rate limit exceeded for the minute window' }]
+  });
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: api.baseUrl,
+    store: memoryStore(),
+    payloadPath: await payloadFile(),
+    cacheTtlMs: 60_000
+  });
+  runpod.podCache.set('p1', { at: Date.now(), value: { id: 'p1', desiredStatus: 'EXITED' } });
+  try {
+    assert.equal(await runpod.ensureRunning('p1', { probe: async () => true }), 'p1');
+    assert.equal(runpod.podCache.get('p1').value.desiredStatus, 'RUNNING');
+  } finally {
+    await api.close();
+  }
+});
