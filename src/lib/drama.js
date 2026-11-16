@@ -67,6 +67,15 @@ function shotSignature(shot) {
   ]);
 }
 
+/** Which assets/looks a shot points at; pictures and costume text hang off this. */
+function shotAssetSig(shot) {
+  return JSON.stringify([
+    shot.characterIds ?? [],
+    shot.subjectKeys ?? [],
+    cleanCharacterVariants(shot.characterVariants ?? {})
+  ]);
+}
+
 /** Run `worker` over `items` with at most `limit` in flight. */
 async function mapLimit(items, limit, worker) {
   const list = Array.isArray(items) ? items : [];
@@ -486,8 +495,59 @@ export class DramaManager {
     project.characters = snapshot;
     project.characterIds = [...ids].filter((id) => snapshot.some((asset) => asset.id === id));
     project.updatedAt = Date.now();
+    // Library edits (a new costume text, an upload, a deleted still) change what
+    // the shot prompts should say. Rebuild them here so the stored prompt never
+    // keeps describing clothes the project no longer uses.
+    this.recomposePrompts(project);
     await this.persist();
     return project;
+  }
+
+  /**
+   * Rebuild stored prompts from the current assets without asking the director.
+   *
+   * Prompts used to be a snapshot taken once: picking another look, accepting a
+   * new still or editing the costume text left the old costume in every shot
+   * until the user regenerated the whole batch, so the video never matched the
+   * chosen picture. This keeps them in sync, deterministically and for free.
+   *
+   * Manually edited prompts and shots with a returned clip are never touched.
+   * A director direction is reused only while its signature still matches;
+   * otherwise the template prompt is rebuilt from the new costume text.
+   */
+  recomposePrompts(project, { shots = null } = {}) {
+    let changed = false;
+    const list = Array.isArray(shots) ? shots : (project.shots ?? []);
+    for (const shot of list) {
+      if (!shot || shot.status === 'done') continue;
+      if (!shot.promptFinal || shot.promptSource === 'edited') continue;
+
+      const refs = resolveShotReferences(project, shot, {
+        perCharacter: this.drama.characterImagesPerShot ?? 2,
+        maxImages: 9,
+        maxAudios: this.audioRefLimit()
+      });
+      const neighbors = neighborShots(project, shot);
+      const sig = directionSignature(project, shot, refs, neighbors);
+      const direction = shot.direction && shot.directionSig === sig ? shot.direction : null;
+      const built = buildShotPrompt(project, shot, {
+        perCharacter: this.drama.characterImagesPerShot ?? 2,
+        maxImages: 9,
+        maxAudios: this.audioRefLimit(),
+        direction
+      });
+      const assetsKey = (assets) => JSON.stringify(assets ?? []);
+      if (built.promptFinal === shot.promptFinal
+        && assetsKey(built.assets) === assetsKey(shot.promptAssets)) {
+        continue;
+      }
+      shot.promptFinal = built.promptFinal;
+      shot.promptAssets = built.assets;
+      shot.promptSource = direction ? 'director' : 'auto';
+      shot.promptUpdatedAt = Date.now();
+      changed = true;
+    }
+    return changed;
   }
 
   /** Asset plan with live library matches, so uploads show up without re-analysis. */
@@ -1062,6 +1122,7 @@ export class DramaManager {
           directionUpdatedAt: null
         };
         const before = shotSignature(shot);
+        const beforeAssets = shotAssetSig(shot);
         const previousFinal = shot.promptFinal ?? '';
         Object.assign(shot, normalized, {
           index: index + 1,
@@ -1081,6 +1142,12 @@ export class DramaManager {
         if ((shot.promptFinal ?? '') !== previousFinal) {
           shot.promptSource = shot.promptFinal ? 'edited' : null;
           shot.promptUpdatedAt = shot.promptFinal ? now : null;
+        }
+        // Switching the look (or toggling a subject) changes the reference
+        // pictures and costume text. Rebuild the prompt in place so it follows
+        // the pick immediately, without waiting for a batch regeneration.
+        if (shotAssetSig(shot) !== beforeAssets) {
+          this.recomposePrompts(project, { shots: [shot] });
         }
         next.push(shot);
       }
@@ -1172,6 +1239,9 @@ export class DramaManager {
     }
 
     project.updatedAt = Date.now();
+    // Re-binding to another library record changes both the pictures and the
+    // costume text the shot prompt copies, so stored prompts follow along.
+    this.recomposePrompts(project);
     await this.persist();
     return project;
   }
@@ -1199,6 +1269,59 @@ export class DramaManager {
       mirrorPlanDefault(subject);
     }
     project.updatedAt = Date.now();
+    await this.persist();
+    return project;
+  }
+
+  /**
+   * Edit the text the shot prompt itself copies: the costume for one look, or
+   * the set dressing for a scene/prop.
+   *
+   * This is deliberately separate from 生图提示词. Users kept editing the image
+   * prompt (or swapping the picture) and wondering why the shot still described
+   * the old clothes — the shot prompt only ever reads this field. A named look
+   * is owned by the library and reaches every project using it; the default
+   * look and scenes/props keep the edit inside this project, because analysis
+   * wrote them for this story.
+   */
+  async saveAssetDescription(project, subjectKey, description, variantId = DEFAULT_VARIANT_ID) {
+    this.assertEditable(project);
+    const subject = (project.assetPlan?.subjects ?? []).find((item) => item.key === subjectKey);
+    if (!subject) throw bad(404, '资产清单里没有这一项');
+    const text = String(description ?? '').trim().slice(0, 600);
+    if ((subject.kind ?? 'character') !== 'character') {
+      subject.description = text;
+    } else {
+      const variants = normalizePlanVariants(subject);
+      const wanted = planVariantId(variantId);
+      const variant = variants.find((item) => item.id === wanted);
+      if (!variant) throw bad(404, '这个造型不存在，请刷新资产清单');
+      variant.description = text;
+      // The default look is mirrored from the subject's top-level fields, and
+      // mirrorPlanDefault rebuilds those from this very value — writing the
+      // variant alone would be overwritten by the old top-level text.
+      if (variant.id === DEFAULT_VARIANT_ID) subject.description = text;
+      subject.variants = variants;
+      mirrorPlanDefault(subject);
+      // refreshAssets copies a named look's text from the library, so a
+      // plan-only edit would be silently reverted on the next read. The
+      // default look stays project-local: its text was written for this story.
+      if (variant.label && variant.libraryVariantId) {
+        const asset = assetForSubject(this.characters, subject);
+        if (asset) {
+          const libraryVariants = normalizeLibraryVariants(asset).map((item) => (
+            item.id === variant.libraryVariantId ? { ...item, description: text } : item
+          ));
+          await this.characters.update(asset.id, { variants: libraryVariants });
+          if (!(project.characterIds ?? []).includes(asset.id)) {
+            project.characterIds = [...(project.characterIds ?? []), asset.id];
+          }
+          project.characters = this.characters.snapshot(project.characterIds);
+        }
+      }
+    }
+    project.updatedAt = Date.now();
+    this.recomposePrompts(project);
     await this.persist();
     return project;
   }
@@ -1292,6 +1415,9 @@ export class DramaManager {
       project.characters = this.characters.snapshot(project.characterIds);
     }
     project.updatedAt = Date.now();
+    // The chosen still decides which picture every shot references; stored
+    // prompts that still point at the old numbering must be rebuilt.
+    this.recomposePrompts(project);
     await this.persist();
     return project;
   }

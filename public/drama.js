@@ -2480,6 +2480,27 @@ function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true
       : gateBlocked
         ? '<p class="plan-task muted">先把上面的角色定妆照确认完，再生成场景和道具。</p>'
         : '';
+  // The costume/set text H3 is told to shoot. It is a different field from the
+  // image prompt below: swapping the picture never changed it, which is why
+  // shots kept describing the old costume.
+  const descriptionText = row.description ?? '';
+  const descriptionPreview = descriptionText.length > 24
+    ? `${descriptionText.slice(0, 24)}…`
+    : descriptionText;
+  const descriptionLabel = kind === 'character'
+    ? '镜头提示词里的造型描述'
+    : kind === 'scene' ? '镜头提示词里的场景描述' : '镜头提示词里的道具描述';
+  const librarySynced = kind === 'character' && Boolean(row.variantLabel && row.libraryVariantId);
+  const description = `
+    <details class="plan-prompt asset-description">
+      <summary>${descriptionLabel}${descriptionPreview ? ` · ${escapeHtml(descriptionPreview)}` : ' · 未填写'}</summary>
+      <textarea rows="2" maxlength="600" spellcheck="false" data-asset-description="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}"${readOnly ? ' disabled' : ''} placeholder="${kind === 'character' ? '例如：青灰色窄袖官服，束发，腰佩玉牌' : '例如：木构街署，晨光斜照，青石地面'}">${escapeHtml(descriptionText)}</textarea>
+      <p class="muted tiny">镜头提示词里的${kind === 'character' ? '服装' : '外观'}描述只来自这里，换图或改下面的生图提示词都不会改它${librarySynced ? '；这套造型的描述会同步到素材库' : ''}。</p>
+      ${readOnly ? '' : `<div class="prompt-actions">
+        <button class="btn ghost sm" type="button" data-save-description="${escapeHtml(subject.key)}" data-variant-id="${escapeHtml(variantId)}">保存描述</button>
+      </div>`}
+    </details>
+  `;
   const finalPrompt = row.imagePromptFinal || row.imagePrompt || '';
   const customPrompt = Boolean(row.imagePromptCustom);
   const prompt = finalPrompt
@@ -2508,6 +2529,7 @@ function lookBody(row, subject, { readOnly, canGen, gateBlocked, approval = true
       ${tools}
       ${row.inLibrary ? '<span class="muted tiny">已在素材库</span>' : '<span class="muted tiny">上传后自动加入素材库</span>'}
     </div>
+    ${description}
     ${prompt}
   `;
 }
@@ -2648,7 +2670,7 @@ function readonlyPromptBlock(shot, { loadSingle = false } = {}) {
   return `
     <div class="prompt-final">
       <div class="prompt-final-head">
-        <span class="muted tiny">画面提示词${shot.promptStale ? ' · 镜头脚本改过，可能过期' : ''}</span>
+        <span class="muted tiny">画面提示词${shot.promptStale ? ' · 镜头内容或参考图改过，可能过期' : ''}</span>
         <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
         ${loadSingle ? '<button class="btn ghost sm" type="button" data-load-single title="把提示词、参数、参考图和角色音频载入单镜生成页，不会自动开始生成">载入单镜生成页</button>' : ''}
       </div>
@@ -2668,7 +2690,7 @@ function promptBlock(project, shot, locked = false) {
   const canEdit = editable(project) && !locked;
   const ro = canEdit ? '' : ' disabled';
   const source = plainPromptSource(shot.promptSource);
-  const stale = shot.promptStale ? '<span class="prompt-stale">镜头脚本改过，提示词可能过期</span>' : '';
+  const stale = shot.promptStale ? '<span class="prompt-stale">镜头内容或参考图改过，提示词可能过期</span>' : '';
   return `
     <div class="prompt-final">
       <div class="prompt-final-head">
@@ -2821,7 +2843,7 @@ function shotLookPicker(project, shot, ro) {
     <div class="shot-chars">
       <span class="muted tiny">本镜造型</span>
       ${rows}
-      ${ro ? '' : '<span class="muted tiny">换造型后重新生成本镜提示词</span>'}
+      ${ro ? '' : '<span class="muted tiny">保存后本镜提示词会按新造型自动重建</span>'}
     </div>
   `;
 }
@@ -3655,6 +3677,27 @@ async function savePlanPrompt(key, promptOverride, variantId = DEFAULT_VARIANT_I
   }
 }
 
+/**
+ * Save the costume/set text the shot prompt copies. The server rebuilds every
+ * stored prompt with it, so no separate "regenerate prompts" click is needed.
+ */
+async function savePlanDescription(key, description, variantId = DEFAULT_VARIANT_ID) {
+  if (!state.current) return;
+  if (state.dirty && !(await saveProject({ silent: true }))) return;
+  try {
+    const project = await api(`/api/drama/projects/${state.current.id}/asset-plan`, {
+      method: 'PATCH',
+      body: { subjectKey: key, description, variantId: variantId || DEFAULT_VARIANT_ID }
+    });
+    applyProject(project);
+    flash(description
+      ? '描述已保存，已生成的镜头提示词也按新描述同步了（手改过的提示词除外）'
+      : '描述已清空：镜头提示词会改用素材库里的资产描述，没有就只按参考图和画面内容生成');
+  } catch (err) {
+    showDetailError(err.message);
+  }
+}
+
 /** Pin / auto-select / disable the Qwen-Image-Edit reference for one look. */
 async function savePlanReference(key, referenceImageId, variantId = DEFAULT_VARIANT_ID) {
   if (!state.current) return;
@@ -4248,6 +4291,15 @@ function bind() {
         savePrompt.dataset.saveImagePrompt,
         box?.value ?? '',
         savePrompt.dataset.variantId || DEFAULT_VARIANT_ID
+      );
+    }
+    const saveDescription = event.target.closest('[data-save-description]');
+    if (saveDescription) {
+      const box = saveDescription.closest('.plan-prompt')?.querySelector('textarea');
+      return savePlanDescription(
+        saveDescription.dataset.saveDescription,
+        box?.value ?? '',
+        saveDescription.dataset.variantId || DEFAULT_VARIANT_ID
       );
     }
     const resetPrompt = event.target.closest('[data-reset-image-prompt]');

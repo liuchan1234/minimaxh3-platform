@@ -779,7 +779,7 @@ test('项目创建后替换参考音频，refreshAssets 更新快照', async () 
   await cleanup();
 });
 
-test('替换参考音频后提示词被标记为过期', async () => {
+test('替换参考音频后提示词改用新音频，不需要重新生成', async () => {
   const { drama, characters, cleanup } = await setup();
   const character = await addCharacterMedia(characters);
   const board = storyboard([shot({ characterIds: [character.id], speakerId: character.id })]);
@@ -791,12 +791,16 @@ test('替换参考音频后提示词被标记为过期', async () => {
 
   const temp = path.join(characters.store.path('characters', '.tmp'), 'new.mp3');
   await fsp.writeFile(temp, MP3);
-  await characters.addAudioFromPath(character.id, temp, 'new.mp3');
+  const replacement = await characters.addAudioFromPath(character.id, temp, 'new.mp3');
   await drama.refreshAssets(project);
 
-  assert.equal(drama.publicView(project).shots[0].promptStale, true);
-  await drama.generatePrompts(project);
+  // <Audio 1> stays the same reference slot; the prompt record now points at
+  // the replacement clip, so the shot can be generated without a rebuild.
   assert.equal(drama.publicView(project).shots[0].promptStale, false);
+  assert.deepEqual(
+    project.shots[0].promptAssets.flatMap((asset) => asset.audioIds ?? []),
+    [replacement.id]
+  );
   await cleanup();
 });
 
@@ -1193,5 +1197,186 @@ test('导演开关关闭时完全不调用', async () => {
   await drama.generatePrompts(project);
   assert.equal(director.calls, 0);
   assert.equal(project.shots[0].promptSource, 'auto');
+  await cleanup();
+});
+
+test('改造型描述后已生成的镜头提示词自动同步，不必重新生成', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  const key = 'character:苏晚';
+  const board = storyboard([shot({
+    characterIds: [character.id],
+    subjectKeys: [key],
+    dialogueLines: []
+  })]);
+  board.assetPlan = { subjects: [planSubject(character, { description: '青灰色窄袖官服' })] };
+  const project = await drama.create({
+    story: '雨夜急诊',
+    characterIds: [character.id],
+    storyboard: board
+  });
+  await drama.approveAssetImage(project, key, characters.get(character.id).images[0].id);
+  await drama.generatePrompts(project);
+  assert.match(project.shots[0].promptFinal, /青灰色窄袖官服/);
+
+  await drama.saveAssetDescription(project, key, '绯红织金长裙');
+  assert.match(project.shots[0].promptFinal, /绯红织金长裙/);
+  assert.doesNotMatch(project.shots[0].promptFinal, /青灰色窄袖官服/);
+  assert.equal(drama.publicView(project).shots[0].promptStale, false);
+  // The default look is this story's own text; the library record is untouched.
+  assert.notEqual(characters.get(character.id).description, '绯红织金长裙');
+  await cleanup();
+});
+
+test('改造型描述后导演稿里旧的服装描述不会残留', async () => {
+  const key = 'character:苏晚';
+  const director = {
+    enabled: true,
+    async direct() {
+      return {
+        ...validDirection(6),
+        subjects: [{ key, attributes: ['青灰色窄袖官服'] }]
+      };
+    }
+  };
+  const { drama, characters, cleanup } = await setup({ promptDirector: director });
+  const character = await addCharacterMedia(characters, { name: '苏晚', audio: false });
+  const board = storyboard([shot({
+    characterIds: [character.id],
+    subjectKeys: [key],
+    speakerId: character.id
+  })]);
+  board.assetPlan = { subjects: [planSubject(character, { description: '青灰色窄袖官服' })] };
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [character.id],
+    storyboard: board
+  });
+  await drama.approveAssetImage(project, key, characters.get(character.id).images[0].id);
+  await drama.generatePrompts(project);
+  assert.equal(project.shots[0].promptSource, 'director');
+  assert.match(project.shots[0].promptFinal, /青灰色窄袖官服/);
+
+  await drama.saveAssetDescription(project, key, '绯红织金长裙');
+  assert.match(project.shots[0].promptFinal, /绯红织金长裙/);
+  assert.doesNotMatch(project.shots[0].promptFinal, /青灰色窄袖官服/);
+  await cleanup();
+});
+
+test('镜头换造型后提示词立刻改用那套造型的描述', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏念薇' });
+  const key = 'character:苏念薇';
+  const board = storyboard([shot({
+    characterIds: [character.id],
+    subjectKeys: [key],
+    dialogueLines: []
+  })]);
+  board.assetPlan = { subjects: [planSubject(character, { description: '现代白衬衫' })] };
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [character.id],
+    storyboard: board
+  });
+  await drama.approveAssetImage(project, key, characters.get(character.id).images[0].id);
+  await drama.generatePrompts(project);
+  assert.match(project.shots[0].promptFinal, /现代白衬衫/);
+
+  const look = await characters.ensureVariant(character.id, {
+    label: '古装官服',
+    description: '仙界青灰色官服'
+  });
+  const temp = path.join(characters.store.path('characters', '.tmp'), '古装.png');
+  await fsp.writeFile(temp, PNG);
+  const lookImage = await characters.addImageFromPath(character.id, temp, '古装.png', {
+    variantId: look.id
+  });
+  await drama.refreshAssets(project);
+  await drama.approveAssetImage(project, key, lookImage.id, { variantId: '古装官服' });
+
+  await drama.update(project, {
+    shots: [{ id: project.shots[0].id, characterVariants: { [key]: '古装官服' } }]
+  });
+  assert.match(project.shots[0].promptFinal, /仙界青灰色官服/);
+  assert.doesNotMatch(project.shots[0].promptFinal, /现代白衬衫/);
+  assert.equal(drama.publicView(project).shots[0].promptStale, false);
+
+  // A named look belongs to the library, so editing it here must survive the
+  // next refresh instead of being reverted by the library copy.
+  await drama.saveAssetDescription(project, key, '绯红织金长裙', '古装官服');
+  assert.match(project.shots[0].promptFinal, /绯红织金长裙/);
+  const libraryLook = characters.get(character.id).variants.find((item) => item.label === '古装官服');
+  assert.equal(libraryLook.description, '绯红织金长裙');
+  await drama.refreshAssets(project);
+  assert.match(project.shots[0].promptFinal, /绯红织金长裙/);
+
+  // Editing the look in the library takes the refreshAssets path instead.
+  await characters.update(character.id, {
+    variants: characters.get(character.id).variants.map((item) => (
+      item.label === '古装官服' ? { ...item, description: '墨蓝劲装' } : item
+    ))
+  });
+  await drama.refreshAssets(project);
+  assert.match(project.shots[0].promptFinal, /墨蓝劲装/);
+  await cleanup();
+});
+
+test('改用另一张定妆图后已生成的提示词改用新图', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏晚' });
+  const second = await addImage(characters, character.id, '苏晚二.png');
+  const project = await projectWithCast({ drama, characters, character });
+  const images = characters.get(character.id).images;
+  await drama.approveAssetImage(project, 'character:苏晚', images[0].id);
+  await drama.generatePrompts(project);
+  assert.deepEqual(
+    project.shots[0].promptAssets.flatMap((asset) => asset.imageIds ?? []),
+    [images[0].id]
+  );
+
+  await drama.approveAssetImage(project, 'character:苏晚', second.id);
+  assert.deepEqual(
+    project.shots[0].promptAssets.flatMap((asset) => asset.imageIds ?? []),
+    [second.id]
+  );
+  assert.equal(drama.publicView(project).shots[0].promptStale, false);
+  await cleanup();
+});
+
+test('手改过的镜头提示词不会被素材同步覆盖', async () => {
+  const { drama, characters, cleanup } = await setup();
+  const character = await addCharacterMedia(characters, { name: '苏念薇' });
+  const key = 'character:苏念薇';
+  const board = storyboard([shot({
+    characterIds: [character.id],
+    subjectKeys: [key],
+    dialogueLines: []
+  })]);
+  board.assetPlan = { subjects: [planSubject(character, { description: '现代白衬衫' })] };
+  const project = await drama.create({
+    story: '故事',
+    characterIds: [character.id],
+    storyboard: board
+  });
+  await drama.approveAssetImage(project, key, characters.get(character.id).images[0].id);
+  await drama.generatePrompts(project);
+  await drama.update(project, {
+    shots: [{ id: project.shots[0].id, promptFinal: '我手写的画面提示词' }]
+  });
+  assert.equal(project.shots[0].promptSource, 'edited');
+
+  const look = await characters.ensureVariant(character.id, {
+    label: '古装官服',
+    description: '仙界青灰色官服'
+  });
+  const temp = path.join(characters.store.path('characters', '.tmp'), '古装.png');
+  await fsp.writeFile(temp, PNG);
+  await characters.addImageFromPath(character.id, temp, '古装.png', { variantId: look.id });
+  await drama.refreshAssets(project);
+  await drama.update(project, {
+    shots: [{ id: project.shots[0].id, characterVariants: { [key]: '古装官服' } }]
+  });
+
+  assert.equal(project.shots[0].promptFinal, '我手写的画面提示词');
   await cleanup();
 });

@@ -232,6 +232,12 @@ test('directionSignature 随台词、时长和相邻镜变化', () => {
     directionSignature(project, first.shot, first.refs),
     directionSignature(project, changedDuration.shot, changedDuration.refs)
   );
+  const changedLook = pair();
+  changedLook.refs.subjects[0].description = '另一套衣服';
+  assert.notEqual(
+    directionSignature(project, first.shot, first.refs),
+    directionSignature(project, changedLook.shot, changedLook.refs)
+  );
   const previous = shot({ id: 'prev', index: 1, framing: '远景' });
   const changedNeighbor = shot({ id: 'next', index: 3, framing: '特写' });
   assert.notEqual(

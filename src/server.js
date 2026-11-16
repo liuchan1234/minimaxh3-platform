@@ -1839,12 +1839,15 @@ app.patch('/api/drama/projects/:id/asset-plan', requireAuth, async (req, res, ne
   try {
     const project = projectOr404(req, res);
     if (!project) return;
-    const { subjectKey, libraryId, approvedImageId, promptOverride, referenceImageId, variantId } = req.body ?? {};
+    const { subjectKey, libraryId, approvedImageId, promptOverride, description, referenceImageId, variantId } = req.body ?? {};
     if (!subjectKey) return res.status(400).json({ error: '缺少 subjectKey' });
     // The default look is the historical behaviour, so an absent variantId
     // keeps old clients working unchanged.
     const look = variantId ? String(variantId) : 'default';
-    if (promptOverride !== undefined) {
+    if (description !== undefined) {
+      // The costume/set text that the shot prompt itself copies.
+      await drama.saveAssetDescription(project, subjectKey, description, look);
+    } else if (promptOverride !== undefined) {
       await drama.saveAssetPrompt(project, subjectKey, promptOverride, look);
     } else if (approvedImageId !== undefined) {
       // 采用 one still as the character's look (资产验收).

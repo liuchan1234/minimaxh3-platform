@@ -346,7 +346,13 @@ export function directionSignature(project, shot, refs, neighbors = null) {
     propSignature(shot),
     neighborSignature(neighbors?.previous),
     neighborSignature(neighbors?.next),
-    (refs?.subjects ?? []).map((subject) => `${subject.key}:${subject.pictureStart}-${subject.pictureEnd}`).join('|'),
+    // The costume text is part of the input the director saw, and it may be
+    // repeated in its subject attributes. A changed look therefore needs a new
+    // pass instead of silently keeping the old clothes in the prompt.
+    (refs?.subjects ?? []).map((subject) => [
+      `${subject.key}:${subject.pictureStart}-${subject.pictureEnd}`,
+      subject.description ?? ''
+    ].join(':')).join('|'),
     shotDialogueLines(shot).map((line) => [line.speakerId ?? '', line.text, line.delivery ?? ''].join(':')).join('||')
   ]);
 }
