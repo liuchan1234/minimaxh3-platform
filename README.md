@@ -172,7 +172,7 @@ npm test
    node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
    ```
 
-   `POD_ID` 是 RunPod 控制台里那个 8 位左右的 pod id（也记在本机 `h3-pod-pack/pod-id.txt`）。留空也能跑：第一次生成时会按 `workflows/h3-gpu-pod.json` 新建一个。平台租到新 pod 后会把 id 写进 `/data/pod.json`，之后以它为准，不用改这个变量。
+   `POD_ID` 是 RunPod 控制台里那个 8 位左右的 pod id（也记在本机 `h3-pod-pack/pod-id.txt`）。留空也能跑：第一次生成时会按 `workflows/h3-gpu-pod.json` 新建一个。平台租到新 pod 后会把 id 写进 `/data/pod.json`，之后以它为准，不用改这个变量。`workflows/` 里的请求体还是 v1 写法（`imageName` / `gpuTypeIds` / `dockerStartCmd`），客户端发送前会自动转成 v2（`api.runpod.io/v2`，2026-11-15 起 v1 已停用），老文件不用改。
 
 4. **挂卷**：服务 *Settings → Volumes → Add Volume*，挂载路径填 `/data`。
    没挂卷也能启动，但重启后任务记录和成片会丢（`DATA_DIR` 会回退到容器临时目录）。
@@ -289,6 +289,7 @@ IMAGE_POD_ID=<pod-id>
 | 变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
 | `RUNPOD_API_KEY` | 托管模式必填 | — | 只存在服务端，不发给浏览器 |
+| `RUNPOD_API_BASE` | 否 | `https://api.runpod.io/v2` | RunPod 控制接口地址。v1 的 `rest.runpod.io` 已于 2026-11-15 停用；RunPod 再换域名时改这里即可，不用改代码 |
 | `APP_PASSWORD` | 是 | — | 网页登录密码；不设则永远登录不上 |
 | `SESSION_SECRET` | 强烈建议 | 随机临时值 | 换掉会让所有人重新登录 |
 | `POD_ID` | 否 | — | 现有 pod；为空时首次生成自动创建 |

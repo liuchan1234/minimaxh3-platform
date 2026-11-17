@@ -50,8 +50,8 @@ async function stubApi(routes) {
 
 test('a pod whose host has no free GPU is deleted and replaced', async () => {
   const api = await stubApi({
-    'GET /pods/p1': () => [200, { id: 'p1', desiredStatus: 'EXITED' }],
-    'POST /pods/p1/start': () => [500, { error: 'start pod: There are not enough free GPUs on the host machine to start this pod.' }],
+    'GET /pods/p1': () => [200, { id: 'p1', status: 'EXITED' }],
+    'POST /pods/p1/action': () => [500, { error: 'start pod: There are not enough free GPUs on the host machine to start this pod.' }],
     'DELETE /pods/p1': () => [204, null],
     'POST /pods': () => [200, { id: 'p2' }]
   });
@@ -60,7 +60,7 @@ test('a pod whose host has no free GPU is deleted and replaced', async () => {
   try {
     const id = await runpod.ensureRunning('p1', { manual: true });
     assert.equal(id, 'p2');
-    assert.deepEqual(api.calls, ['GET /pods/p1', 'POST /pods/p1/start', 'DELETE /pods/p1', 'POST /pods']);
+    assert.deepEqual(api.calls, ['GET /pods/p1', 'POST /pods/p1/action', 'DELETE /pods/p1', 'POST /pods']);
     assert.equal(store.data['pod.json'].podId, 'p2');
   } finally {
     await api.close();
@@ -68,17 +68,147 @@ test('a pod whose host has no free GPU is deleted and replaced', async () => {
 });
 
 test('a stopped pod that can start is reused, not replaced', async () => {
+  let startBody = null;
   const api = await stubApi({
-    'GET /pods/p1': () => [200, { id: 'p1', desiredStatus: 'EXITED' }],
-    'POST /pods/p1/start': () => [200, { id: 'p1', desiredStatus: 'RUNNING' }]
+    'GET /pods/p1': () => [200, { id: 'p1', status: 'EXITED' }],
+    // v2 starts a pod through the action endpoint, not POST /pods/{id}/start.
+    'POST /pods/p1/action': (body) => {
+      startBody = JSON.parse(body);
+      return [200, { id: 'p1', status: 'RUNNING' }];
+    }
   });
   const runpod = new RunPod({ apiKey: 'test', baseUrl: api.baseUrl, store: memoryStore(), payloadPath: await payloadFile() });
   try {
     assert.equal(await runpod.ensureRunning('p1'), 'p1');
-    assert.deepEqual(api.calls, ['GET /pods/p1', 'POST /pods/p1/start']);
+    assert.deepEqual(api.calls, ['GET /pods/p1', 'POST /pods/p1/action']);
+    assert.deepEqual(startBody, { action: 'start' });
   } finally {
     await api.close();
   }
+});
+
+test('v2 lifecycle and runtime fields are normalized for the rest of the app', async () => {
+  const api = await stubApi({
+    'GET /pods/p1': () => [200, {
+      id: 'p1',
+      status: 'RUNNING',
+      runtime: { uptime: 125, ports: [] }
+    }]
+  });
+  const runpod = new RunPod({ apiKey: 'test', baseUrl: api.baseUrl, store: memoryStore(), payloadPath: await payloadFile() });
+  try {
+    const pod = await runpod.getPod('p1');
+    assert.equal(pod.status, 'RUNNING');
+    assert.equal(pod.desiredStatus, 'RUNNING');
+    assert.equal(pod.runtime.uptimeInSeconds, 125);
+  } finally {
+    await api.close();
+  }
+});
+
+test('legacy v1 create payloads are translated to the v2 body', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-runpod-'));
+  const file = path.join(dir, 'legacy.json');
+  await fsp.writeFile(file, JSON.stringify({
+    name: 'h3-test',
+    imageName: 'python:3.12-slim',
+    computeType: 'GPU',
+    gpuTypeIds: ['NVIDIA GeForce RTX 4090'],
+    gpuCount: 1,
+    cloudType: 'SECURE',
+    networkVolumeId: 'vol1',
+    volumeMountPath: '/runpod-volume',
+    containerDiskInGb: 30,
+    ports: ['8188/http'],
+    env: { PORT: '8188' },
+    dockerStartCmd: ['bash', '-lc', 'echo hi']
+  }));
+  let posted = null;
+  const api = await stubApi({
+    'POST /pods': (body) => {
+      posted = JSON.parse(body);
+      return [200, { id: 'p9' }];
+    }
+  });
+  const runpod = new RunPod({ apiKey: 'test', baseUrl: api.baseUrl, store: memoryStore(), payloadPath: file });
+  try {
+    assert.equal(await runpod.create({ manual: true }), 'p9');
+    assert.deepEqual(posted, {
+      name: 'h3-test',
+      image: 'python:3.12-slim',
+      gpu: { id: 'NVIDIA GeForce RTX 4090', count: 1 },
+      cloud: 'SECURE',
+      disk: 30,
+      ports: ['8188/http'],
+      env: { PORT: '8188' },
+      mounts: { network: [{ volumeId: 'vol1', path: '/runpod-volume' }] },
+      cmd: ['bash', '-lc', 'echo hi']
+    });
+  } finally {
+    await api.close();
+  }
+});
+
+test('legacy v1 CPU payloads map the flavor and vCPU count under cpu', async () => {
+  let posted = null;
+  const api = await stubApi({
+    'POST /pods': (body) => {
+      posted = JSON.parse(body);
+      return [200, { id: 'cpu1' }];
+    }
+  });
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'h3-runpod-'));
+  const file = path.join(dir, 'cpu.json');
+  await fsp.writeFile(file, JSON.stringify({
+    name: 'download',
+    imageName: 'python:3.12-slim',
+    computeType: 'CPU',
+    cpuFlavorIds: ['cpu3c'],
+    cpuFlavorPriority: 'availability',
+    vcpuCount: 2,
+    networkVolumeId: 'vol1',
+    volumeMountPath: '/runpod-volume',
+    containerDiskInGb: 10
+  }));
+  const runpod = new RunPod({ apiKey: 'test', baseUrl: api.baseUrl, store: memoryStore(), payloadPath: file });
+  try {
+    await runpod.create({ manual: true });
+    assert.deepEqual(posted, {
+      name: 'download',
+      image: 'python:3.12-slim',
+      cpu: { id: 'cpu3c', vcpuCount: 2 },
+      disk: 10,
+      mounts: { network: [{ volumeId: 'vol1', path: '/runpod-volume' }] }
+    });
+  } finally {
+    await api.close();
+  }
+});
+
+test('a DNS/network failure names the control host instead of "fetch failed"', async () => {
+  // Bind and immediately close a port so nothing listens there.
+  const server = http.createServer(() => {});
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+
+  const runpod = new RunPod({
+    apiKey: 'test',
+    baseUrl: `http://127.0.0.1:${port}`,
+    store: memoryStore(),
+    payloadPath: await payloadFile(),
+    staleTtlMs: 0
+  });
+  await assert.rejects(
+    runpod.getPod('p1'),
+    (err) => {
+      assert.equal(err.network, true);
+      assert.match(err.message, /RunPod 控制接口连不上/);
+      assert.match(err.message, new RegExp(`127\\.0\\.0\\.1:${port}`));
+      assert.doesNotMatch(err.message, /^RunPod GET/);
+      return true;
+    }
+  );
 });
 
 test('a deleted pod is recreated', async () => {
@@ -248,7 +378,7 @@ test('a rate-limited control API still reuses the pod when ComfyUI answers', asy
 
 test('a rate-limited start still reuses the pod when ComfyUI answers', async () => {
   const api = await stubApi({
-    'POST /pods/p1/start': () => [429, { error: 'rate limit exceeded for the minute window' }]
+    'POST /pods/p1/action': () => [429, { error: 'rate limit exceeded for the minute window' }]
   });
   const runpod = new RunPod({
     apiKey: 'test',

@@ -15,9 +15,11 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { toV2CreatePayload } from '../src/lib/runpod.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const API = 'https://rest.runpod.io/v1';
+// RunPod retired rest.runpod.io/v1 on 2026-11-15; the control API is v2 now.
+const API = process.env.RUNPOD_API_BASE || 'https://api.runpod.io/v2';
 const POD_NAME = 'qwen-image-models-dl';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -67,17 +69,21 @@ async function getText(url, timeoutMs = 8000) {
 
 async function findPod() {
   if (fixedPodId) return fixedPodId;
-  const pods = (await api('GET', '/pods')) ?? [];
+  const response = await api('GET', '/pods?limit=100');
+  // v2 wraps the list in { pods, pagination }; v1 returned a bare array.
+  const pods = Array.isArray(response) ? response : response?.pods ?? [];
   const existing = pods.find((pod) => pod.name === POD_NAME);
   return existing?.id ?? null;
 }
 
 async function createPod() {
-  const payload = JSON.parse(
+  const raw = JSON.parse(
     await fsp.readFile(path.join(root, 'workflows', 'qwen-image-download-pod.json'), 'utf8')
   );
+  // The repo payload is still written in v1 terms; translate before sending.
+  const payload = toV2CreatePayload(raw);
   const pod = await api('POST', '/pods', payload);
-  console.log(`创建下载 pod ${pod.id}（${pod.cpuFlavorId ?? payload.cpuFlavorIds?.[0] ?? 'cpu'}，EU-RO-1）`);
+  console.log(`创建下载 pod ${pod.id}（${pod.cpu?.id ?? payload.cpu?.id ?? 'cpu'}，EU-RO-1）`);
   return pod.id;
 }
 

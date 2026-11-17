@@ -301,7 +301,8 @@ function renderPod(pod) {
   } else if (pod.status === 'limited') {
     // ComfyUI did not answer either, so we cannot tell running from stopped.
     // Never claim "不计费" here: the pod may well be burning GPU time.
-    $('pod-cost').textContent = 'RunPod 控制接口限流中，状态暂不可查';
+    // Name the real reason (rate limit vs. network/DNS) instead of guessing.
+    $('pod-cost').textContent = pod.warning ? `状态暂不可查：${pod.warning}` : 'RunPod 控制接口暂不可用，状态查不到';
   } else {
     $('pod-cost').textContent = '不计费';
   }
@@ -385,8 +386,8 @@ function renderImagePod() {
     status.textContent = '启动中';
     cost.textContent = '冷启动约 11 分钟';
   } else if (pod.status === 'limited') {
-    status.textContent = '限流中';
-    cost.textContent = 'RunPod 控制接口限流，状态暂不可查';
+    status.textContent = '状态受限';
+    cost.textContent = pod.warning ? `状态暂不可查：${pod.warning}` : 'RunPod 控制接口暂不可用，状态查不到';
   } else if (['stopped', 'absent', 'deleted'].includes(pod.status)) {
     status.textContent = '已停止';
     cost.textContent = '不计费';

@@ -85,6 +85,9 @@ const config = {
   templatePath: path.join(root, 'workflows', 'api-base.json'),
   payloadPath: path.resolve(env.POD_PAYLOAD_PATH ?? path.join(root, 'workflows', 'h3-gpu-pod.json')),
   apiKey: env.RUNPOD_API_KEY ?? '',
+  // Escape hatch: if RunPod moves the control host again, point the app at the
+  // new base without a deploy (default is the v2 API, v1 was retired).
+  runpodBase: String(env.RUNPOD_API_BASE ?? '').trim(),
   podId: env.POD_ID ?? '',
   comfyUrlOverride: env.COMFY_URL ? env.COMFY_URL.replace(/\/+$/, '') : '',
   appPassword: env.APP_PASSWORD ?? '',
@@ -274,9 +277,12 @@ if (config.image.editWorkflowPath) {
   }
 }
 
-const runpod = config.apiKey ? new RunPod({ apiKey: config.apiKey, store, payloadPath: config.payloadPath }) : null;
+const runpodBase = config.runpodBase ? { baseUrl: config.runpodBase } : {};
+const runpod = config.apiKey
+  ? new RunPod({ apiKey: config.apiKey, ...runpodBase, store, payloadPath: config.payloadPath })
+  : null;
 const imageRunpod = config.apiKey
-  ? new RunPod({ apiKey: config.apiKey, store, payloadPath: config.image.payloadPath, stateFile: config.image.stateFile })
+  ? new RunPod({ apiKey: config.apiKey, ...runpodBase, store, payloadPath: config.image.payloadPath, stateFile: config.image.stateFile })
   : null;
 
 const r2 = r2Configured ? new R2(config.r2) : null;
@@ -882,10 +888,10 @@ app.get('/api/pod', requireAuth, async (req, res) => {
       // ComfyUI is still probed live below, so "running" stays accurate.
       pod = await runpod.getPod(podId, { ttlMs: 60_000 });
     } catch (err) {
-      if (err.status !== 429) throw err;
-      // The limit is on RunPod's REST API, not on the pod itself. ComfyUI is
-      // served through the proxy, so a reachable /system_stats proves the GPU
-      // is up and usable even while the control plane refuses requests.
+      // A 429 or an unreachable control host says nothing about the pod
+      // itself. ComfyUI is served through the proxy, so a reachable
+      // /system_stats proves the GPU is up and usable even then.
+      if (err.status !== 429 && !err.network) throw err;
       const ready = await comfyReachable(podId);
       const startedAt = saved.podId === podId ? saved.startedAt ?? null : null;
       const runningHours = ready && startedAt ? (Date.now() - startedAt) / 3_600_000 : 0;
@@ -903,9 +909,9 @@ app.get('/api/pod', requireAuth, async (req, res) => {
     }
     if (!pod) return res.json({ mode: 'managed', status: 'deleted', podId, url: null });
 
-    // desiredStatus flips to RUNNING while the image is still booting, and REST
-    // v1 leaves pod.runtime null even after the container is up, so the only
-    // reliable "usable" signal is ComfyUI answering through the proxy.
+    // desiredStatus (v1) / status (v2) flips to RUNNING while the image is
+    // still booting, so the only reliable "usable" signal is ComfyUI
+    // answering through the proxy.
     const status = pod.desiredStatus !== 'RUNNING'
       ? 'stopped'
       : (await comfyReachable(podId)) ? 'running' : 'starting';

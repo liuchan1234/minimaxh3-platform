@@ -1,6 +1,88 @@
 import fsp from 'node:fs/promises';
 
-const DEFAULT_BASE = 'https://rest.runpod.io/v1';
+// RunPod retired the v1 REST host (rest.runpod.io) on 2026-11-15: the name no
+// longer resolves at all, so every call failed with an opaque "fetch failed".
+// v2 lives on api.runpod.io/v2 and is the only supported control API now.
+const DEFAULT_BASE = 'https://api.runpod.io/v2';
+
+/**
+ * v2 reports lifecycle as `status` and runtime as `uptime`; the rest of the
+ * app was written against v1's `desiredStatus` and `uptimeInSeconds`. Keep one
+ * normalized view so callers do not need to know which API answered.
+ */
+function normalizePod(pod) {
+  if (!pod || typeof pod !== 'object') return pod;
+  const status = pod.status ?? pod.desiredStatus;
+  const runtime = pod.runtime && typeof pod.runtime === 'object'
+    ? { ...pod.runtime, uptimeInSeconds: pod.runtime.uptimeInSeconds ?? pod.runtime.uptime ?? 0 }
+    : pod.runtime;
+  return {
+    ...pod,
+    ...(status ? { status, desiredStatus: pod.desiredStatus ?? status } : {}),
+    runtime
+  };
+}
+
+/**
+ * Accept the pod-create payloads written for v1 (imageName, gpuTypeIds,
+ * containerDiskInGb, dockerStartCmd, networkVolumeId) and translate them to
+ * the v2 create body. Native v2 payloads pass through untouched.
+ */
+export function toV2CreatePayload(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const next = { ...payload };
+
+  if (next.imageName !== undefined && next.image === undefined) next.image = next.imageName;
+  delete next.imageName;
+
+  // v1 CPU pods picked a flavor with cpuFlavorIds + vcpuCount; v2 nests both
+  // under `cpu`, selected from /v2/catalog/cpus.
+  if (Array.isArray(next.cpuFlavorIds)) {
+    next.cpu = { ...(next.cpu ?? {}) };
+    if (next.cpu.id === undefined) next.cpu.id = next.cpuFlavorIds[0];
+    if (next.cpu.vcpuCount === undefined && next.vcpuCount !== undefined) {
+      next.cpu.vcpuCount = next.vcpuCount;
+    }
+    delete next.cpuFlavorIds;
+    delete next.cpuFlavorPriority;
+    delete next.vcpuCount;
+  }
+  delete next.computeType;
+
+  if (Array.isArray(next.gpuTypeIds)) {
+    next.gpu = { ...(next.gpu ?? {}) };
+    if (next.gpu.id === undefined) next.gpu.id = next.gpuTypeIds[0];
+    if (next.gpu.count === undefined && next.gpuCount !== undefined) next.gpu.count = next.gpuCount;
+    delete next.gpuTypeIds;
+  }
+  delete next.gpuCount;
+
+  if (next.cloudType !== undefined && next.cloud === undefined) next.cloud = next.cloudType;
+  delete next.cloudType;
+
+  if (next.containerDiskInGb !== undefined && next.disk === undefined) next.disk = next.containerDiskInGb;
+  delete next.containerDiskInGb;
+
+  // v1 asked for a scratch disk next to the network volume with volumeInGb;
+  // v2 only has the container disk plus explicit mounts.
+  delete next.volumeInGb;
+
+  if (next.networkVolumeId !== undefined) {
+    const network = Array.isArray(next.mounts?.network) ? [...next.mounts.network] : [];
+    if (!network.some((mount) => mount.volumeId === next.networkVolumeId)) {
+      network.push({ volumeId: next.networkVolumeId, path: next.volumeMountPath ?? '/runpod-volume' });
+    }
+    next.mounts = { ...(next.mounts ?? {}), network };
+    delete next.networkVolumeId;
+  }
+  delete next.volumeMountPath;
+
+  if (Array.isArray(next.dockerStartCmd)) {
+    if (next.cmd === undefined && next.args === undefined) next.cmd = next.dockerStartCmd;
+    delete next.dockerStartCmd;
+  }
+  return next;
+}
 
 /** Minimal RunPod REST client: pod lookup, start/stop, recreate. */
 export class RunPod {
@@ -40,15 +122,40 @@ export class RunPod {
       throw err;
     }
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        ...(body ? { 'Content-Type': 'application/json' } : {})
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeout)
-    });
+    const url = `${this.baseUrl}${path}`;
+    let res;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          ...(body ? { 'Content-Type': 'application/json' } : {})
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeout)
+      });
+    } catch (err) {
+      // Node's fetch only says "fetch failed"; the hostname/DNS/timeout reason
+      // hides in err.cause. Surface it, and mark the error as a network fault
+      // so callers can fall back to the ComfyUI probe like they do for 429.
+      let host = this.baseUrl;
+      try {
+        host = new URL(url).host;
+      } catch {}
+      const cause = err?.cause;
+      const code = cause?.code ?? cause?.errno ?? '';
+      const detail = [code, cause?.message].filter(Boolean).join(' ');
+      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      const wrapped = new Error(
+        timedOut
+          ? `RunPod 控制接口请求超时（${host}，${Math.round(timeout / 1000)} 秒）`
+          : `RunPod 控制接口连不上（${host}）${detail ? `：${detail}` : ''}`
+      );
+      wrapped.status = 0;
+      wrapped.network = true;
+      wrapped.cause = err;
+      throw wrapped;
+    }
 
     if (res.status === 404) return { status: 404, data: null };
 
@@ -97,7 +204,7 @@ export class RunPod {
     const promise = (async () => {
       try {
         const { status, data } = await this.request(`/pods/${encodeURIComponent(podId)}`);
-        const value = status === 404 ? null : data;
+        const value = status === 404 ? null : normalizePod(data);
         this.podCache.set(key, { at: Date.now(), value });
         return value;
       } catch (err) {
@@ -107,8 +214,10 @@ export class RunPod {
           // A fresh read is used to start or resume a pod; only trust a stale
           // RUNNING pod there, never a stale EXITED one.
           && (!fresh || stale.value?.desiredStatus === 'RUNNING');
-        if (err.status === 429 && usable) {
-          console.warn(`[runpod] ${podId} 状态查询被限流，沿用 ${Math.round(age / 1000)} 秒前的缓存`);
+        // A rate limit or an unreachable control plane both say nothing about
+        // the pod itself; the last known state is better than failing a job.
+        if ((err.status === 429 || err.network) && usable) {
+          console.warn(`[runpod] ${podId} 状态查询失败（${err.message}），沿用 ${Math.round(age / 1000)} 秒前的缓存`);
           return stale.value;
         }
         throw err;
@@ -130,19 +239,34 @@ export class RunPod {
     const current = this.podCache.get(key)?.value;
     this.podCache.set(key, {
       at: Date.now(),
-      value: { ...(current ?? {}), id: current?.id ?? podId, desiredStatus: 'RUNNING' }
+      value: {
+        ...(current ?? {}),
+        id: current?.id ?? podId,
+        status: 'RUNNING',
+        desiredStatus: 'RUNNING'
+      }
     });
   }
 
+  // v2 exposes lifecycle transitions as POST /pods/{id}/action {"action":...}.
+  async action(podId, action, { timeout = 60_000 } = {}) {
+    const { data } = await this.request(`/pods/${encodeURIComponent(podId)}/action`, {
+      method: 'POST',
+      body: { action },
+      timeout
+    });
+    return normalizePod(data);
+  }
+
   async start(podId) {
-    const { data } = await this.request(`/pods/${encodeURIComponent(podId)}/start`, { method: 'POST' });
+    const data = await this.action(podId, 'start');
     this.forgetPod(podId);
     await this.markStarted(podId);
     return data;
   }
 
   async stop(podId) {
-    const { data } = await this.request(`/pods/${encodeURIComponent(podId)}/stop`, { method: 'POST' });
+    const data = await this.action(podId, 'stop');
     this.forgetPod(podId);
     return data;
   }
@@ -160,7 +284,7 @@ export class RunPod {
       this.createPromise = (async () => {
         // A deliberate click may bypass the hourly cap; background recovery may not.
         if (!manual) await this.assertCreateBudget();
-        const payload = JSON.parse(await fsp.readFile(this.payloadPath, 'utf8'));
+        const payload = toV2CreatePayload(JSON.parse(await fsp.readFile(this.payloadPath, 'utf8')));
         const { data } = await this.request('/pods', { method: 'POST', body: payload, timeout: 180_000 });
         if (!data?.id) throw new Error('RunPod 创建 pod 后没有返回 id');
         await this.recordCreate();
@@ -215,11 +339,14 @@ export class RunPod {
    */
   async ensureRunning(podId, { manual = false, probe = null } = {}) {
     let pod = null;
+    // 429 and a dead control-plane connection are both "cannot ask RunPod";
+    // neither means the pod is down, so the ComfyUI probe decides.
+    const controlUnavailable = (err) => err.status === 429 || err.network;
     try {
       pod = podId ? await this.getPod(podId) : null;
     } catch (err) {
-      if (err.status === 429 && podId && probe && await probe(podId).catch(() => false)) {
-        console.warn(`[runpod] 控制面被限流，但 ${podId} 的 ComfyUI 正常响应，继续使用该 pod`);
+      if (controlUnavailable(err) && podId && probe && await probe(podId).catch(() => false)) {
+        console.warn(`[runpod] 控制面不可用（${err.message}），但 ${podId} 的 ComfyUI 正常响应，继续使用该 pod`);
         this.rememberRunning(podId);
         return podId;
       }
@@ -227,14 +354,15 @@ export class RunPod {
     }
 
     if (pod) {
+      // v2 uses `status`; normalizePod mirrors it into desiredStatus.
       if (pod.desiredStatus === 'RUNNING') return podId;
       try {
         await this.start(podId);
         console.log(`[runpod] 已启动 pod ${podId}`);
         return podId;
       } catch (err) {
-        if (err.status === 429 && probe && await probe(podId).catch(() => false)) {
-          console.warn(`[runpod] 启动接口被限流，但 ${podId} 的 ComfyUI 正常响应，继续使用该 pod`);
+        if (controlUnavailable(err) && probe && await probe(podId).catch(() => false)) {
+          console.warn(`[runpod] 启动接口不可用（${err.message}），但 ${podId} 的 ComfyUI 正常响应，继续使用该 pod`);
           this.rememberRunning(podId);
           return podId;
         }
