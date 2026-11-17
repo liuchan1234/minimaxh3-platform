@@ -225,6 +225,54 @@ test('编辑保留已完成镜头，不能删除已完成镜头', async () => {
   await cleanup();
 });
 
+test('检查视频页可以改已完成镜头的时长和提示词，旧视频保留', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({ story: '故事', storyboard: storyboard([shot()]), mode: 'manual' });
+  project.stage = 'videos';
+  const target = project.shots[0];
+  Object.assign(target, {
+    status: 'done',
+    promptFinal: '旧提示词',
+    promptSource: 'director',
+    promptUpdatedAt: 1000,
+    updatedAt: 1000,
+    seed: 111,
+    finishedAt: 2000,
+    result: { source: 'generated', duration: 6, storedName: 'clip.mp4' }
+  });
+  await drama.persist();
+
+  await drama.update(project, {
+    shots: [{
+      id: target.id,
+      prompt: '雨夜走廊',
+      duration: 10,
+      promptFinal: '新的六段式提示词',
+      characterIds: [],
+      dialogueLines: []
+    }]
+  });
+
+  const updated = project.shots[0];
+  assert.equal(updated.duration, 10);
+  assert.equal(updated.promptFinal, '新的六段式提示词');
+  assert.equal(updated.promptSource, 'edited');
+  assert.equal(updated.status, 'done');
+  assert.equal(updated.result.duration, 6);
+  assert.equal(updated.result.storedName, 'clip.mp4');
+  const view = drama.publicView(project).shots[0];
+  assert.equal(view.promptStale, false);
+  assert.equal(view.videoStale, true);
+
+  await assert.rejects(
+    () => drama.update(project, {
+      shots: [{ id: target.id, prompt: '雨夜走廊', promptFinal: '   ' }]
+    }),
+    (err) => err.status === 400 && /不能为空/.test(err.message)
+  );
+  await cleanup();
+});
+
 test('超过总时长时开始生成被拒绝', async () => {
   const { drama, cleanup } = await setup();
   const project = await drama.create({

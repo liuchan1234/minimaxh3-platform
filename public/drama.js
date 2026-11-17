@@ -2686,7 +2686,7 @@ function toggleAllShotsButton(project) {
   return `<button class="btn ghost sm" type="button" data-action="toggle-all-shots">${all ? '收起全部提示词' : '展开全部提示词'}</button>`;
 }
 
-function promptBlock(project, shot, locked = false) {
+function promptBlock(project, shot, locked = false, { regenerate = true, lockHint = ' · 已有视频，删除视频后可改' } = {}) {
   const canEdit = editable(project) && !locked;
   const ro = canEdit ? '' : ' disabled';
   const source = plainPromptSource(shot.promptSource);
@@ -2694,12 +2694,12 @@ function promptBlock(project, shot, locked = false) {
   return `
     <div class="prompt-final">
       <div class="prompt-final-head">
-        <span class="muted tiny">画面提示词 · ${source}${locked ? ' · 已有视频，删除视频后可改' : ''}</span>
+        <span class="muted tiny">画面提示词 · ${source}${locked ? lockHint : ''}</span>
         ${stale}
-        <button class="btn ghost sm" type="button" data-shot-prompt${canEdit ? '' : ' disabled'}>重新生成这一镜</button>
+        ${regenerate ? `<button class="btn ghost sm" type="button" data-shot-prompt${canEdit ? '' : ' disabled'}>重新生成这一镜</button>` : ''}
         <button class="btn ghost sm" type="button" data-copy-shot>复制</button>
       </div>
-      <textarea rows="8" spellcheck="false" data-field="promptFinal"${ro} placeholder="点「重新生成这一镜」或上面的「生成全部提示词」">${escapeHtml(shot.promptFinal ?? '')}</textarea>
+      <textarea rows="8" spellcheck="false" data-field="promptFinal"${ro} placeholder="${regenerate ? '点「重新生成这一镜」或上面的「生成全部提示词」' : '可以直接修改；点「重新生成视频」会先保存再覆盖当前视频'}">${escapeHtml(shot.promptFinal ?? '')}</textarea>
       ${shot.referenceWarnings?.length ? `<p class="muted tiny">${escapeHtml(shot.referenceWarnings.join('；'))}</p>` : ''}
     </div>
   `;
@@ -3011,8 +3011,20 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
     `;
   }
   if (stage === 'videos') {
+    const dramaConfig = state.config?.drama ?? {};
+    const maxShotSeconds = dramaConfig.maxShotSeconds ?? 12;
+    const canEditHere = stageEditable && editable(project);
+    const roHere = canEditHere ? '' : ' disabled';
+    const stale = shot.videoStale
+      ? '<p class="prompt-stale">时长或提示词改过，当前视频还是旧版本；点「重新生成视频」会先保存修改，再覆盖它。</p>'
+      : '';
     return `
-      ${readonlyPromptBlock(shot)}
+      <div class="shot-grid">
+        <label class="field"><span>时长（2–${maxShotSeconds} 秒）</span><input type="number" min="2" max="${maxShotSeconds}" step="1" value="${shot.duration}" data-field="duration"${roHere}></label>
+      </div>
+      <p class="muted tiny">改时长后，提示词里的「本镜 N 秒」和时间码不会自动同步；可以直接在下面改，或回第 3 步重新生成。</p>
+      ${stale}
+      ${promptBlock(project, shot, !canEditHere, { regenerate: false, lockHint: '' })}
       ${shotVideoDropzone(project, shot, !stageEditable || !editable(project))}
     `;
   }
@@ -3046,6 +3058,7 @@ function shotCard(project, shot, stage, { readOnly = false } = {}) {
     : '';
   const badges = [
     stage === 'prompts' && shot.promptStale ? '<span class="prompt-stale">可能过期</span>' : '',
+    stage === 'videos' && shot.videoStale ? '<span class="prompt-stale">视频待更新</span>' : '',
     shot.error ? '<span class="prompt-stale">生成失败</span>' : '',
     stage === 'videos' && shot.result
       ? `<span class="muted tiny">${formatDuration(shot.result.duration)} · ${shot.result.width}×${shot.result.height}</span>`
@@ -3251,8 +3264,8 @@ async function regenerateShotVideo(shot) {
   if (!editable(state.current)) return;
   if (state.busy.size) return;
   const message = shot.result
-    ? `重新生成第 ${shot.index} 镜？当前视频会被覆盖，并换一个新的随机种子；成片需要重新合成。同场景后面的镜头可能也要一起重做。要改提示词，请先删除视频回第 3 步。`
-    : `在平台生成第 ${shot.index} 镜？生成后可以和其他镜头一起合成。要改提示词，请先回第 3 步。`;
+    ? `重新生成第 ${shot.index} 镜？会先保存刚改的时长/提示词，当前视频会被覆盖，并换一个新的随机种子；成片需要重新合成。同场景后面的镜头可能也要一起重做。`
+    : `在平台生成第 ${shot.index} 镜？会先保存刚改的时长/提示词，生成后可以和其他镜头一起合成。`;
   if (!confirm(message)) return;
   await withBusy('regen', async () => {
     if (state.dirty && !(await saveProject({ silent: true }))) return;

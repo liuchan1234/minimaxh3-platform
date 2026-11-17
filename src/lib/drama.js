@@ -829,6 +829,17 @@ export class DramaManager {
           )
         ),
         promptAssets: shot.promptAssets ?? [],
+        // The clip was rendered before the latest prompt/duration edit, so the
+        // video-check page should offer to re-render instead of pretending it
+        // still matches the shot. Older projects have no finishedAt; the
+        // persisted flag is the only reliable marker for those clips.
+        videoStale: Boolean(shot.result && (
+          shot.videoStale === true
+          || (Number(shot.finishedAt) > 0 && (
+            (shot.updatedAt ?? 0) > shot.finishedAt
+            || (shot.promptUpdatedAt ?? 0) > shot.finishedAt
+          ))
+        )),
         attempts: shot.attempts ?? 0,
         comfyPromptId: shot.comfyPromptId ?? null,
         error: shot.error ?? null,
@@ -1100,7 +1111,33 @@ export class DramaManager {
         if (existing?.status === 'done') {
           if (used.has(existing.id)) throw bad(400, '镜头重复');
           used.add(existing.id);
-          next.push({ ...existing, index: index + 1 });
+          const shot = { ...existing, index: index + 1 };
+          // 「检查视频」页可以不动已生成的视频，直接改时长和提示词：
+          // 这两项正是重生成读取的输入，旧片先留着，点「重新生成视频」再覆盖。
+          if (this.stageOf(project) === 'videos') {
+            const editedAt = Date.now();
+            let changed = false;
+            if (normalized.duration !== existing.duration) {
+              shot.duration = normalized.duration;
+              shot.updatedAt = editedAt;
+              // The director's timed script was written for the old duration.
+              shot.direction = null;
+              shot.directionSig = null;
+              shot.directionUpdatedAt = null;
+              changed = true;
+            }
+            const nextFinal = normalized.promptFinal ?? '';
+            if (nextFinal !== (existing.promptFinal ?? '')) {
+              if (!nextFinal.trim()) throw bad(400, `第 ${index + 1} 镜的提示词不能为空`);
+              shot.promptFinal = nextFinal;
+              shot.promptSource = 'edited';
+              shot.promptUpdatedAt = editedAt;
+              shot.updatedAt = editedAt;
+              changed = true;
+            }
+            if (changed && shot.result) shot.videoStale = true;
+          }
+          next.push(shot);
           continue;
         }
 
@@ -1527,6 +1564,7 @@ export class DramaManager {
         maxAudios: this.audioRefLimit(),
         direction: shot.direction ?? null
       });
+      if (shot.result && built.promptFinal !== (shot.promptFinal ?? '')) shot.videoStale = true;
       shot.promptFinal = built.promptFinal;
       shot.promptSource = shot.direction ? 'director' : 'auto';
       shot.promptUpdatedAt = now;
@@ -1603,6 +1641,7 @@ export class DramaManager {
     shot.status = 'done';
     shot.error = null;
     shot.finishedAt = now;
+    shot.videoStale = false;
     shot.result = {
       storedName: `drama/clips/${project.id}/${shot.id}.mp4`,
       size: Number(size) || 0,

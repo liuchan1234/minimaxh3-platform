@@ -539,6 +539,7 @@ export class DramaRunner {
         shot.status = 'done';
         shot.error = null;
         shot.finishedAt = Date.now();
+        shot.videoStale = false;
         await this.drama.touch(project);
         console.log(`[drama] ${project.id} 第 ${shot.index}/${project.shots.length} 镜完成`);
         return true;
