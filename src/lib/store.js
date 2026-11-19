@@ -15,6 +15,9 @@ export class Store {
     await fsp.mkdir(path.join(this.dir, 'characters', '.tmp'), { recursive: true });
     await fsp.mkdir(path.join(this.dir, 'drama', 'clips'), { recursive: true });
     await fsp.mkdir(path.join(this.dir, 'drama', 'final'), { recursive: true });
+    // Standalone image workbench gallery: kept images plus per-batch staging.
+    await fsp.mkdir(path.join(this.dir, 'gallery'), { recursive: true });
+    await fsp.mkdir(path.join(this.dir, 'gallery', '.tmp'), { recursive: true });
     await this.assertWritable();
   }
 

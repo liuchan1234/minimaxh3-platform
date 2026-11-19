@@ -83,6 +83,91 @@ badForm.append('file', new Blob([Buffer.from('not an image')], { type: 'image/pn
 const badUpload = await json('/api/uploads', { method: 'POST', body: badForm });
 check('伪造扩展名被拒绝', badUpload.status === 400, `status=${badUpload.status}`);
 
+// ---------------------------------------------------------------- image workbench
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+async function waitImageJob(id, timeout = 120_000) {
+  const until = Date.now() + timeout;
+  let last = null;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const list = await json('/api/images/jobs?limit=20');
+    last = list.data.jobs?.find((job) => job.id === id) ?? last;
+    if (last && !['queued', 'running'].includes(last.status)) return last;
+  }
+  return last;
+}
+
+const platform = await json('/api/config');
+const imageCfg = platform.data.image;
+check('生图配置可读', platform.status === 200 && imageCfg && typeof imageCfg.maxBatch === 'number');
+
+if (!imageCfg?.enabled) {
+  console.log('SKIP  生图未配置，跳过工作台冒烟');
+} else {
+  const imageSubmit = await json('/api/images/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt: 'smoke test: a red apple on a table',
+      width: 512,
+      height: 512,
+      steps: 1,
+      cfg: 1,
+      seed: 123,
+      count: 1
+    })
+  });
+  const imageJobId = imageSubmit.data.jobs?.[0]?.id;
+  check('提交生图任务', imageSubmit.status === 202 && Boolean(imageJobId), `status=${imageSubmit.status}`);
+
+  if (imageJobId) {
+    const imageJob = await waitImageJob(imageJobId);
+    check('生图到达终态', imageJob && !['queued', 'running'].includes(imageJob.status), `status=${imageJob?.status} ${imageJob?.error ?? ''}`);
+    check('生图成功', imageJob?.status === 'done');
+
+    if (imageJob?.status === 'done') {
+      const file = await call(`/api/images/jobs/${imageJobId}/file`);
+      const fileBytes = Buffer.from(await file.arrayBuffer());
+      check('生图文件可下载', file.status === 200 && fileBytes.length > 0, `${fileBytes.length} bytes`);
+      check('生图是 PNG', fileBytes.subarray(0, 8).equals(PNG_MAGIC));
+    }
+
+    const removed = await json(`/api/images/jobs/${imageJobId}`, { method: 'DELETE' });
+    check('删除生图任务', removed.status === 200 && removed.data.ok === true);
+  }
+
+  if (imageCfg.editEnabled && upload.data.storedName) {
+    const editSubmit = await json('/api/images/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'turn this into a watercolor painting',
+        width: 512,
+        height: 512,
+        steps: 1,
+        cfg: 1,
+        seed: 456,
+        count: 1,
+        references: [{
+          uploadId: upload.data.uploadId,
+          storedName: upload.data.storedName,
+          name: 'smoke.png'
+        }]
+      })
+    });
+    const editId = editSubmit.data.jobs?.[0]?.id;
+    check('提交参考图生图', editSubmit.status === 202 && Boolean(editId), `status=${editSubmit.status}`);
+    if (editId) {
+      const editJob = await waitImageJob(editId);
+      check('参考图生图到达终态', editJob && !['queued', 'running'].includes(editJob.status), `status=${editJob?.status} ${editJob?.error ?? ''}`);
+      check('参考图生图成功', editJob?.status === 'done');
+      await json(`/api/images/jobs/${editId}`, { method: 'DELETE' });
+    }
+  }
+}
+
 // ---------------------------------------------------------------- job
 
 const submit = await json('/api/jobs', {

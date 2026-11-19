@@ -42,6 +42,7 @@ import { PromptDirector } from './lib/prompt-director.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGate } from './lib/image-gate.js';
 import { ImageGen } from './lib/image-gen.js';
+import { ImageStudio } from './lib/image-studio.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
 import { LookCategories } from './lib/look-categories.js';
@@ -217,7 +218,15 @@ const config = {
       env.IMAGE_EDIT_CFG,
       env.IMAGE_EDIT_LORA ? 1 : envNumber(env.IMAGE_CFG, 3.5)
     ),
-    editLoraStrength: env.IMAGE_EDIT_LORA_STRENGTH ? Number(env.IMAGE_EDIT_LORA_STRENGTH) : undefined
+    editLoraStrength: env.IMAGE_EDIT_LORA_STRENGTH ? Number(env.IMAGE_EDIT_LORA_STRENGTH) : undefined,
+    // Standalone image workbench: batch size, reference count, queue depth and
+    // how much finished history stays on the volume.
+    maxBatch: Math.min(4, Math.max(1, Number(env.IMAGE_MAX_BATCH ?? 4) || 4)),
+    maxReferences: 3,
+    maxQueued: Math.max(1, Number(env.IMAGE_MAX_QUEUE ?? 40) || 40),
+    galleryMaxJobs: Math.max(20, Number(env.IMAGE_GALLERY_MAX ?? 300) || 300),
+    galleryTtlMs: Math.max(1, Number(env.IMAGE_GALLERY_TTL_DAYS ?? 30) || 30) * 86400000,
+    maxReferenceBytes: 20 * 1024 * 1024
   },
   ffmpeg: {
     bin: env.FFMPEG_BIN ?? 'ffmpeg',
@@ -346,6 +355,15 @@ const lookStudio = new LookStudio({
   config: { ...config.image, imagesPerCharacter: config.characterImagesMax },
   gate: imageGate
 });
+// Free-form image workbench: owns its own queue and gallery, but submits
+// through the same gate so it never races the other two image flows.
+const imageStudio = new ImageStudio({
+  imageGen,
+  assets,
+  store,
+  config: config.image,
+  gate: imageGate
+});
 
 // Asset batches arrive in bursts: release the image GPU once the queue has been
 // empty for IMAGE_IDLE_STOP_MINUTES (default 15, 0 disables).
@@ -353,6 +371,7 @@ imageGen.startIdleWatcher({
   isBusy: () => Boolean(assetImages.active)
     || assetImages.tasks.some((task) => task.status === 'queued')
     || lookStudio.busy
+    || imageStudio.busy
 });
 
 const dramaRunner = new DramaRunner({
@@ -385,6 +404,7 @@ await characters.init();
 await lookCategories.init();
 await drama.init(); // reconcile projects before jobs.init marks old jobs interrupted
 await assets.init(); // resume may archive a recovered clip, so R2 must be ready first
+await imageStudio.init(); // restore the gallery; never resumes interrupted GPU work
 await jobs.init();
 
 const ffmpegAvailable = await ffmpeg.isAvailable();
@@ -448,6 +468,9 @@ const loginLimiter = createLimiter({ limit: 5, windowMs: 15 * 60 * 1000 });
 const uploadLimiter = createLimiter({ limit: 40, windowMs: 10 * 60 * 1000 });
 const jobLimiter = createLimiter({ limit: 60, windowMs: 60 * 60 * 1000 });
 const llmLimiter = createLimiter({ limit: 20, windowMs: 60 * 60 * 1000 });
+// One workbench submission can create up to four images; the queue itself caps
+// concurrent GPU work, so this only stops a runaway client from filling memory.
+const imageLimiter = createLimiter({ limit: 120, windowMs: 60 * 60 * 1000 });
 // One novel can legitimately call the model many times in a session (outline,
 // cast, each volume, each 20-chapter plan segment, every chapter). Writing 400
 // chapters takes hours, so 200/hour is a loop guard, not a realistic budget.
@@ -635,6 +658,17 @@ app.get('/api/config', requireAuth, (req, res) => {
       stages: STAGES,
       sheetViews: SIX_VIEWS,
       sceneViews: SCENE_VIEWS
+    },
+    image: {
+      enabled: imageStudio.enabled,
+      editEnabled: imageStudio.editEnabled,
+      steps: config.image.steps,
+      cfg: config.image.cfg,
+      editSteps: config.image.editSteps,
+      editCfg: config.image.editCfg,
+      maxBatch: config.image.maxBatch,
+      maxReferences: config.image.maxReferences,
+      maxQueue: config.image.maxQueued
     }
   });
 });
@@ -1059,10 +1093,13 @@ app.post('/api/image/pod/stop', requireAuth, async (req, res) => {
   if (!imageRunpod) return res.status(400).json({ error: '未配置 RUNPOD_API_KEY' });
   // A queued or running image dies with the pod. The UI confirms and retries
   // with force; this guard also covers scripted callers.
-  const pending = assetImages.tasks.filter((task) => ['queued', 'running'].includes(task.status)).length;
+  const pending = assetImages.tasks.filter((task) => ['queued', 'running'].includes(task.status)).length
+    + imageStudio.queue.length
+    + (imageStudio.active ? 1 : 0)
+    + (lookStudio.busy ? 1 : 0);
   if (pending && req.body?.force !== true) {
     return res.status(409).json({
-      error: `还有 ${pending} 张图没生成完，停止会中断它们`,
+      error: `还有 ${pending} 个生图任务没完成，停止会中断它们`,
       pending
     });
   }
@@ -1902,13 +1939,91 @@ app.post('/api/image/tasks/:id/cancel', requireAuth, (req, res) => {
   res.json({ ok: assetImages.cancel(req.params.id) });
 });
 
+// ---------------------------------------------------------------- image studio
+// Free-form 生图 workbench. Every image is its own job; a batch shares one
+// prompt and consecutive seeds.
+
+app.get('/api/images/jobs', requireAuth, (req, res) => {
+  res.json(imageStudio.list({
+    limit: req.query.limit,
+    status: typeof req.query.status === 'string' ? req.query.status : ''
+  }));
+});
+
+app.post('/api/images/jobs', requireAuth, (req, res, next) => {
+  const limit = imageLimiter(req.ip);
+  if (!limit.ok) {
+    return res.status(429)
+      .set('Retry-After', String(limit.retryAfter))
+      .json({ error: '生图请求过于频繁，请稍后再试' });
+  }
+  next();
+}, async (req, res, next) => {
+  try {
+    const result = await imageStudio.submit(req.body ?? {});
+    res.status(202).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/images/jobs/:id/file', requireAuth, (req, res) => {
+  const job = imageStudio.get(req.params.id);
+  if (!job || job.status !== 'done' || job.fileMissing) return res.status(404).end();
+  const file = imageStudio.filePath(job);
+  if (!file) return res.status(404).end();
+  // Job ids are UUIDs and the file never changes, so the browser may cache it.
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  res.setHeader('Content-Type', 'image/png');
+  if (req.query.download) {
+    return res.download(file, `image-${job.id.slice(0, 8)}.png`, (err) => {
+      if (err && !res.headersSent) res.status(404).end();
+    });
+  }
+  res.sendFile(file, (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
+});
+
+app.post('/api/images/jobs/:id/cancel', requireAuth, async (req, res, next) => {
+  try {
+    res.json({ job: await imageStudio.cancel(req.params.id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/images/jobs/:id', requireAuth, async (req, res, next) => {
+  try {
+    res.json(await imageStudio.remove(req.params.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/images/jobs/:id/save', requireAuth, async (req, res, next) => {
+  try {
+    const result = await imageStudio.save(req.params.id, {
+      folder: req.body?.folder,
+      name: req.body?.name
+    });
+    res.json(result);
+  } catch (err) {
+    // Anything without an explicit HTTP status here is an R2 failure.
+    if (!err.status) err.status = 502;
+    next(err);
+  }
+});
+
 app.post('/api/drama/projects/:id/prompts', requireAuth, async (req, res, next) => {
   try {
     const project = projectOr404(req, res);
     if (!project) return;
     const result = await drama.generatePrompts(project, {
       shotId: req.body?.shotId ?? null,
-      force: Boolean(req.body?.force)
+      force: Boolean(req.body?.force),
+      // Only meaningful together with shotId; ignored for bulk generation.
+      allowLocked: Boolean(req.body?.allowLocked)
     });
     res.json({ ...drama.publicView(project), promptWarnings: result.warnings });
   } catch (err) {
@@ -2342,6 +2457,7 @@ app.get('/api/novels/:id/export', requireAuth, (req, res, next) => {
 
 app.get('/assets', (req, res) => res.sendFile(path.join(config.publicDir, 'assets.html')));
 app.get('/novel', (req, res) => res.sendFile(path.join(config.publicDir, 'novel.html')));
+app.get('/images', (req, res) => res.sendFile(path.join(config.publicDir, 'images.html')));
 // The UI files have no content hashes, so a one-hour max-age kept operators on
 // the previous build after a deploy. Revalidate instead (ETag → 304 is cheap).
 app.use(express.static(config.publicDir, { index: 'index.html', maxAge: 0, etag: true }));
@@ -2377,6 +2493,11 @@ async function sweep() {
     } catch {
       /* missing dir is fine */
     }
+  }
+  try {
+    await imageStudio.prune();
+  } catch (err) {
+    console.error(`[sweep] 生图画廊清理失败：${err.message}`);
   }
 }
 setInterval(sweep, 3600 * 1000).unref();

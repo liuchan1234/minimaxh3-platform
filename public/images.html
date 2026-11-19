@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>生图工作台 · MiniMax H3</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/images.css">
+</head>
+<body>
+
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <h1>生图工作台</h1>
+    <p class="muted">输入访问密码</p>
+    <input id="password" type="password" name="password" autocomplete="current-password" required placeholder="访问密码">
+    <button type="submit" class="primary">进入</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/?view=single">MiniMax H3 <span>生成台</span></a>
+      <nav id="images-nav" class="nav" aria-label="主导航">
+        <a class="nav-link" href="/">返回工作台</a>
+        <a class="nav-link active" href="/images" aria-current="page">生图</a>
+        <a class="nav-link" href="/novel">小说</a>
+        <a class="nav-link" href="/assets">资产库</a>
+      </nav>
+      <button id="images-logout" class="btn ghost sm" type="button">退出</button>
+      <button id="images-menu" class="btn ghost sm menu-toggle" type="button" aria-expanded="false" aria-controls="images-nav">菜单</button>
+    </div>
+  </header>
+
+  <main class="images-page">
+    <div class="images-layout">
+
+      <aside class="images-composer">
+        <section class="card composer">
+          <div class="card-head">
+            <h2>生图</h2>
+            <span id="prompt-count" class="muted tiny"></span>
+          </div>
+          <textarea id="prompt" rows="7" maxlength="4000" spellcheck="false" placeholder="描述你想要的画面：主体、场景、光线、镜头、风格……&#10;例如：雨夜的赛博朋克街角，一个穿黄色雨衣的女孩回头，霓虹倒影，电影感浅景深，85mm 镜头"></textarea>
+
+          <details class="images-advanced">
+            <summary>高级设置</summary>
+            <div class="images-advanced-body">
+              <label class="field">
+                <span>负向提示词 <span id="negative-count" class="muted tiny"></span></span>
+                <textarea id="negative" rows="2" maxlength="1000" spellcheck="false" placeholder="不想出现的内容，例如：模糊、多余的手指、文字、水印"></textarea>
+              </label>
+              <div class="images-param-grid">
+                <label class="field">
+                  <span>步数</span>
+                  <input id="steps" type="number" min="1" max="80" step="1" value="30">
+                </label>
+                <label class="field">
+                  <span>CFG</span>
+                  <input id="cfg" type="number" min="0" max="20" step="0.1" value="3.5">
+                </label>
+                <label class="field">
+                  <span>种子（空 = 随机）</span>
+                  <span class="images-seed-row">
+                    <input id="seed" type="number" min="0" step="1" inputmode="numeric" placeholder="随机">
+                    <button id="seed-random" class="btn ghost sm" type="button" title="填入一个随机种子">🎲</button>
+                  </span>
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <div class="card-head images-section-head">
+            <h2>参考图</h2>
+            <span id="refs-count" class="muted tiny">0 / 3</span>
+          </div>
+          <div class="row wrap">
+            <label class="upload-btn">＋ 上传参考图<input id="refs-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></label>
+            <button id="refs-pick" class="btn ghost sm hidden" type="button">📚 从资产库选择</button>
+          </div>
+          <p id="refs-status" class="muted tiny"></p>
+          <div id="refs-grid" class="images-refs"></div>
+          <p id="refs-hint" class="muted tiny hidden">参考图需要编辑工作流；当前未配置，只能用提示词生成。</p>
+
+          <div class="card-head images-section-head">
+            <h2>尺寸与数量</h2>
+          </div>
+          <div class="images-param-grid">
+            <label class="field">
+              <span>画幅比例</span>
+              <select id="size-preset"></select>
+            </label>
+            <label class="field">
+              <span>宽度</span>
+              <input id="width" type="number" min="256" max="2048" step="16" value="864">
+            </label>
+            <label class="field">
+              <span>高度</span>
+              <input id="height" type="number" min="256" max="2048" step="16" value="1536">
+            </label>
+            <label class="field">
+              <span>一次生成</span>
+              <select id="count">
+                <option value="1">1 张</option>
+                <option value="2">2 张</option>
+                <option value="3">3 张</option>
+                <option value="4">4 张</option>
+              </select>
+            </label>
+          </div>
+
+          <p id="form-error" class="error tiny"></p>
+          <button id="submit" class="btn primary lg images-submit" type="button">开始生成</button>
+          <p id="submit-hint" class="muted tiny"></p>
+        </section>
+      </aside>
+
+      <section class="images-results">
+        <section class="card images-pod">
+          <div class="card-head">
+            <h2>生图 GPU</h2>
+            <span id="image-pod-hint" class="muted tiny"></span>
+          </div>
+          <div class="images-pod-row">
+            <span id="image-pod-status" class="pill queued">状态未知</span>
+            <span class="spacer"></span>
+            <button id="image-pod-start" class="btn ghost sm" type="button">启动</button>
+            <button id="image-pod-stop" class="btn ghost sm" type="button">停止</button>
+          </div>
+        </section>
+
+        <section class="card images-queue">
+          <div class="card-head">
+            <h2>本页队列</h2>
+            <span id="queue-count" class="muted tiny"></span>
+          </div>
+          <div id="queue-list" class="images-queue-list"></div>
+          <div id="queue-empty" class="empty">提交后，排队和生成进度会出现在这里。</div>
+        </section>
+
+        <section class="card images-history">
+          <div class="card-head">
+            <h2>历史画廊</h2>
+            <span class="spacer"></span>
+            <div class="images-filters" role="group" aria-label="筛选历史">
+              <button class="btn ghost sm active" type="button" data-filter="">全部</button>
+              <button class="btn ghost sm" type="button" data-filter="done">已完成</button>
+              <button class="btn ghost sm" type="button" data-filter="failed">失败</button>
+            </div>
+          </div>
+          <p id="gallery-status" class="muted tiny"></p>
+          <div id="gallery" class="images-gallery"></div>
+          <div id="gallery-empty" class="empty">还没有历史图片。写一段提示词，生成第一张吧。</div>
+        </section>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<div id="preview-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="预览图片">
+  <div class="modal-box view-box">
+    <div class="card-head">
+      <h3 id="preview-title">预览</h3>
+      <button id="preview-close" class="btn ghost sm" type="button">关闭</button>
+    </div>
+    <div id="preview-body" class="view-body"></div>
+    <div class="modal-actions">
+      <button id="preview-save" class="btn ghost" type="button">存入资产库</button>
+      <a id="preview-download" class="btn ghost" href="#" download>下载</a>
+    </div>
+  </div>
+</div>
+
+<div id="save-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="存入资产库">
+  <div class="modal-box">
+    <div class="card-head">
+      <h3>存入资产库</h3>
+      <button id="save-close" class="btn ghost sm" type="button">关闭</button>
+    </div>
+    <label class="field">
+      <span>文件名</span>
+      <input id="save-name" type="text" maxlength="120" placeholder="默认使用提示词前 40 个字">
+    </label>
+    <label class="field">
+      <span>文件夹</span>
+      <select id="save-folder"></select>
+    </label>
+    <label class="field">
+      <span>或新建文件夹（可留空）</span>
+      <input id="save-new-folder" type="text" maxlength="160" placeholder="例如：生图/赛博朋克">
+    </label>
+    <p id="save-status" class="error tiny"></p>
+    <div class="modal-actions">
+      <button id="save-cancel" class="btn ghost" type="button">取消</button>
+      <button id="save-confirm" class="btn primary" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="picker-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-label="从资产库选择参考图">
+  <div class="modal-box library-box">
+    <div class="card-head">
+      <h3>从资产库选择参考图</h3>
+      <button id="pick-close" class="btn ghost sm" type="button">关闭</button>
+    </div>
+    <div class="row wrap pick-toolbar">
+      <select id="pick-folder" class="pick-folder"></select>
+      <span id="pick-status" class="muted tiny"></span>
+    </div>
+    <p id="pick-hint" class="error tiny"></p>
+    <div id="pick-grid" class="library-grid pick-grid"></div>
+    <div class="modal-actions pick-actions">
+      <span id="pick-count" class="muted tiny"></span>
+      <button id="pick-cancel" class="btn ghost" type="button">取消</button>
+      <button id="pick-confirm" class="btn primary" type="button">使用所选</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+<script type="module" src="/images.js"></script>
+</body>
+</html>
