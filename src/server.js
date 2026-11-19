@@ -133,8 +133,8 @@ const config = {
     // has its own kill switch and a fallback to the legacy template.
     promptDirector: (env.DRAMA_PROMPT_DIRECTOR ?? '1') !== '0',
     directorConcurrency: Math.max(1, Number(env.DRAMA_DIRECTOR_CONCURRENCY ?? 2)),
-    directorTimeoutMs: Math.max(5_000, Number(env.DRAMA_DIRECTOR_TIMEOUT_MS ?? 30_000)),
-    directorMaxTokens: Math.max(512, Number(env.DRAMA_DIRECTOR_MAX_TOKENS ?? 3072))
+    directorTimeoutMs: Math.max(5_000, Number(env.DRAMA_DIRECTOR_TIMEOUT_MS ?? 45_000)),
+    directorMaxTokens: Math.max(512, Number(env.DRAMA_DIRECTOR_MAX_TOKENS ?? 4096))
   },
   deepseek: {
     apiKey: env.DEEPSEEK_API_KEY ?? '',

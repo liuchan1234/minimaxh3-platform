@@ -105,6 +105,9 @@ const state = {
   actualStage: null,
   expandedShots: new Set(),
   externalChecked: new Set(),
+  // `${shotId}:${newDuration}:${promptDuration}` — a declined offer is not
+  // repeated on every blur until one of the numbers changes.
+  promptDurationAsked: new Set(),
   busy: new Set(),
   editing: false,
   pendingDetail: null,
@@ -422,6 +425,7 @@ function openWorkspace(project) {
   state.actualStage = actualStage(project);
   state.expandedShots.clear();
   state.externalChecked = loadExternalChecked(project.id);
+  state.promptDurationAsked.clear();
   state.videoErrors.clear();
   state.imageTasks = [];
   state.imageSig = '';
@@ -451,6 +455,7 @@ function closeWorkspace({ skipConfirm = false } = {}) {
   state.editing = false;
   state.expandedShots.clear();
   state.externalChecked.clear();
+  state.promptDurationAsked.clear();
   state.videoErrors.clear();
   state.imageTasks = [];
   state.imageSig = '';
@@ -3022,7 +3027,8 @@ function shotBody(project, shot, stage, { stageEditable, locked, ro }) {
       <div class="shot-grid">
         <label class="field"><span>时长（2–${maxShotSeconds} 秒）</span><input type="number" min="2" max="${maxShotSeconds}" step="1" value="${shot.duration}" data-field="duration"${roHere}></label>
       </div>
-      <p class="muted tiny">改时长后，提示词里的「本镜 N 秒」和时间码不会自动同步；可以直接在下面改，或回第 3 步重新生成。</p>
+      <p class="muted tiny">改时长后，可点下面的按钮按新时长重排提示词，或直接手改提示词里的 Duration 和时间码。</p>
+      <button class="btn ghost sm" type="button" data-rebuild-prompt${roHere}>按新时长重新生成提示词</button>
       ${stale}
       ${promptBlock(project, shot, !canEditHere, { regenerate: false, lockHint: '' })}
       ${shotVideoDropzone(project, shot, !stageEditable || !editable(project))}
@@ -3170,6 +3176,44 @@ async function saveProject({ silent = false } = {}) {
       syncDetailChrome(state.current);
     }
   }
+}
+
+/** Duration declared inside the saved prompt (`Duration: 12s`), or null. */
+function promptDurationSeconds(prompt) {
+  const match = String(prompt ?? '').match(/^Duration:\s*(\d+(?:\.\d+)?)s\b/m);
+  return match ? Number(match[1]) : null;
+}
+
+/** Clamp a typed duration to the configured shot range, or null if invalid. */
+function clampShotDuration(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return null;
+  const min = state.config?.drama?.minShotSeconds ?? 2;
+  const max = state.config?.drama?.maxShotSeconds ?? 12;
+  return Math.min(max, Math.max(min, number));
+}
+
+/** Rewrite one shot's prompt even though its clip exists (duration edit flow). */
+async function regenerateShotPrompt(shotId) {
+  if (!state.current) return;
+  await withBusy('prompts', async () => {
+    if (state.dirty && !(await saveProject({ silent: true }))) return;
+    showDetailError('');
+    try {
+      const data = await api(`/api/drama/projects/${state.current.id}/prompts`, {
+        method: 'POST',
+        body: { shotId, allowLocked: true }
+      });
+      applyProject(data);
+      const warnings = data.promptWarnings ?? [];
+      toast(warnings.length
+        ? `提示词已按新时长重排，注意：${warnings.slice(0, 2).join('；')}`
+        : '提示词已按新时长重新生成；当前视频保留，标记为待更新');
+      await reloadProjectsOnly();
+    } catch (err) {
+      showDetailError(err.message);
+    }
+  });
 }
 
 async function generatePrompts(shotId = null) {
@@ -4158,6 +4202,29 @@ function bind() {
     if (card) uploadShotVideo(card.dataset.shotId, file);
   });
 
+  // Video-check page: the duration just changed, but the saved prompt still
+  // carries the old `Duration:` line, phase ends and dialogue windows. Ask
+  // once per combination instead of silently leaving the two out of sync.
+  $('detail-shots').addEventListener('change', async (event) => {
+    if (!state.current || state.current.stage !== 'videos') return;
+    const input = event.target.closest('input[data-field="duration"]');
+    if (!input || input.disabled) return;
+    const card = input.closest('[data-shot-id]');
+    const shot = state.current.shots.find((item) => item.id === card?.dataset.shotId);
+    if (!shot) return;
+    // The server clamps to the configured range on save; compare the value
+    // that will actually be used, not whatever was typed.
+    const duration = clampShotDuration(input.value);
+    if (duration === null) return;
+    const declared = promptDurationSeconds(shot.promptFinal);
+    if (declared === null || declared === duration) return;
+    const key = `${shot.id}:${duration}:${declared}`;
+    if (state.promptDurationAsked.has(key)) return;
+    state.promptDurationAsked.add(key);
+    const rewrite = confirm(`镜头时长已改为 ${duration} 秒，但提示词里还写着 ${declared} 秒。\n\n要按新时长重新生成这一镜的提示词吗？会覆盖当前提示词；现有视频保留，但会标记为待更新。`);
+    if (rewrite) await regenerateShotPrompt(shot.id);
+  });
+
   $('detail-shots').addEventListener('change', (event) => {
     const box = event.target.closest('[data-external-check]');
     if (!box || !state.current) return;
@@ -4232,6 +4299,12 @@ function bind() {
     }
     if (event.target.closest('[data-shot-video-remove]')) {
       await removeShotVideo(id);
+      return;
+    }
+    if (event.target.closest('[data-rebuild-prompt]')) {
+      const duration = clampShotDuration(shot.duration) ?? shot.duration;
+      if (!confirm(`按当前 ${duration} 秒重新生成第 ${shot.index} 镜的提示词？会覆盖当前提示词；现有视频保留，但会标记为待更新。`)) return;
+      await regenerateShotPrompt(id);
       return;
     }
     if (event.target.closest('[data-shot-prompt]')) {

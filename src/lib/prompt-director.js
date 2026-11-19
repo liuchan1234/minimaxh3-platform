@@ -4,8 +4,11 @@
 // the shot and the resolved references before anything reaches the prompt.
 
 import { extractJson, estimateSpeechSeconds, shotDialogueLines } from './drama-schema.js';
+import { H3_TEMPLATE_VERSION } from './h3-template.js';
 
-const MAX_BEATS = 2;
+// Beats are timed performance phases inside ONE generation, not cuts. A 12s
+// locked-off shot reads best with roughly one phase every 1.5s.
+const MAX_BEATS = 8;
 const MAX_ATTRIBUTES = 8;
 const MAX_ATTRIBUTE_CHARS = 80;
 const MAX_LOOK_CHARS = 260;
@@ -82,14 +85,14 @@ export function buildDirectorMessages({ project, shot, refs, neighbors = null })
       : `Picture ${subject.pictureStart}-${subject.pictureEnd}`
   }));
 
-  const beatRule = continuous
-    ? `- This shot is ONE continuous take. Do not cut and do not introduce a new camera setup, angle or location. Use 1-${MAX_BEATS} beats only as time phases of the same moving take, cover 0 to ${duration} seconds with no gaps, first beat starts at 0, and keep the camera description continuous between them.`
-    : `- Beats are cuts INSIDE this one generation. Use 1-${MAX_BEATS} beats, cover 0 to ${duration} seconds, no gaps, first beat starts at 0. A second beat is allowed only when a second camera setup is dramatically necessary; never cut just to show another angle of the same action.`;
+  const phaseTarget = Math.min(MAX_BEATS, Math.max(2, Math.round(duration / 1.5)));
+  const beatRule = `- This generation is ONE continuous take, not a sequence of cuts. Beats are timed performance phases of that take: use 2-${phaseTarget} phases (absolute max ${MAX_BEATS}), cover 0 to ${duration} seconds with no gaps, and start the first phase at 0. Keep one camera setup, angle and location for the whole generation; a real cut belongs to a separate shot.${continuous ? ' This shot continues from the previous one; do not repeat its framing.' : ''}`;
 
   const system = `You are a drama director and H3 prompt writer. You plan ONE short vertical-video generation from a storyboard shot. Return one JSON object only, no Markdown, no commentary.
 
 Rules:
-- Write all descriptive fields in English. Dialogue is data: never repeat, translate, paraphrase or invent dialogue text. Use lineIndex only.
+- Write every descriptive field in English: summary, tone, look, attributes, camera, action, performance, soundscape and music. Do not write Chinese outside the dialogue text (which you never write at all). Before returning, verify there are no Han characters in any field you produce.
+- Dialogue is data: never repeat, translate, paraphrase or invent dialogue text. Use lineIndex only.
 - This generation lasts exactly ${duration} seconds. Every beat, timestamp, line and sentence must end by ${duration}s. Never state or imply a longer duration: no "N-second" phrases and no timestamps past ${duration}s.
 ${beatRule}
 - camera: shot size, angle, lens/height, camera movement. action: only visible action. performance: facial expression, breathing, gaze, rhythm.
@@ -225,7 +228,7 @@ export function validateDirection(raw, { shot, refs }) {
     }
     beats = kept;
     warnings.push(
-      `第 ${shot?.index ?? '?'} 镜导演稿给了 ${rawBeatCount} 个节拍，已合并为 ${MAX_BEATS} 个，避免一镜内多次内切`
+      `第 ${shot?.index ?? '?'} 镜导演稿给了 ${rawBeatCount} 个时间阶段，已合并为 ${MAX_BEATS} 个，避免一镜内多次内切`
     );
   }
   if (beats[0].start > 0) beats[0].start = 0;
@@ -266,14 +269,27 @@ export function validateDirection(raw, { shot, refs }) {
   }
   dialogueBeats.sort((a, b) => a.lineIndex - b.lineIndex);
 
+  const summary = clean(raw.summary, 500);
+  const tone = clean(raw.tone, 500);
+  const soundscape = clean(raw.soundscape, 400);
+  const descriptive = [
+    summary, tone, look.lens, look.lighting, look.color, look.production_design, soundscape,
+    ...subjects.flatMap((item) => item.attributes),
+    ...beats.flatMap((beat) => [beat.camera, beat.action, beat.performance])
+  ];
+  if (descriptive.some((value) => /[㐀-鿿]/.test(String(value ?? '')))) {
+    warnings.push(`第 ${shot?.index ?? '?'} 镜导演稿的描述字段含中文，英文模板里会混入中文；建议重新生成提示词`);
+  }
+
   return {
-    summary: clean(raw.summary, 500),
-    tone: clean(raw.tone, 500),
+    formatVersion: Number(raw.formatVersion) || null,
+    summary,
+    tone,
     look,
     subjects,
     beats,
     dialogueBeats,
-    soundscape: clean(raw.soundscape, 400),
+    soundscape,
     music: clean(raw.music, 200) || 'N/A',
     warnings
   };
@@ -333,6 +349,9 @@ const neighborSignature = (shot) => (shot
  */
 export function directionSignature(project, shot, refs, neighbors = null) {
   return JSON.stringify([
+    // Bumping the template invalidates every stored direction once, so old
+    // Chinese director notes are re-written for the new structure.
+    H3_TEMPLATE_VERSION,
     project?.style ?? '',
     project?.synopsis ?? '',
     shot?.prompt ?? '',
@@ -361,8 +380,8 @@ export class PromptDirector {
   constructor({ llm = null, config = {} } = {}) {
     this.llm = llm;
     this.enabled = Boolean(llm?.enabled) && config.promptDirector !== false;
-    this.maxTokens = Number(config.directorMaxTokens) || 3072;
-    this.timeoutMs = Number(config.directorTimeoutMs) || 30_000;
+    this.maxTokens = Number(config.directorMaxTokens) || 4096;
+    this.timeoutMs = Number(config.directorTimeoutMs) || 45_000;
   }
 
   async direct({ project, shot, refs, neighbors = null }) {
@@ -403,6 +422,7 @@ export class PromptDirector {
             `第 ${shot?.index ?? '?'} 镜导演稿写到 ${(duration + overrun).toFixed(1)} 秒，已按 ${duration} 秒截断`
           );
         }
+        direction.formatVersion = H3_TEMPLATE_VERSION;
         return direction;
       } catch (err) {
         lastError = err;

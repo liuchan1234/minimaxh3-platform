@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { CharacterLibrary } from '../src/lib/characters.js';
 import { DramaManager } from '../src/lib/drama.js';
+import { H3_TEMPLATE_VERSION } from '../src/lib/h3-template.js';
 import { Store } from '../src/lib/store.js';
 
 const config = {
@@ -83,6 +84,9 @@ async function projectWithCast({ drama, characters, character, mode = 'manual', 
 }
 
 const validDirection = (duration = 6) => ({
+  // PromptDirector.direct() stamps this; the fake directors in these tests
+  // must do the same or recompose treats the direction as pre-template.
+  formatVersion: H3_TEMPLATE_VERSION,
   summary: 'A tense beat in a rain-soaked corridor.',
   tone: 'Cold, restrained.',
   subjects: [],
@@ -247,7 +251,7 @@ test('检查视频页可以改已完成镜头的时长和提示词，旧视频�
       id: target.id,
       prompt: '雨夜走廊',
       duration: 10,
-      promptFinal: '新的六段式提示词',
+      promptFinal: '新的八段式提示词',
       characterIds: [],
       dialogueLines: []
     }]
@@ -255,7 +259,7 @@ test('检查视频页可以改已完成镜头的时长和提示词，旧视频�
 
   const updated = project.shots[0];
   assert.equal(updated.duration, 10);
-  assert.equal(updated.promptFinal, '新的六段式提示词');
+  assert.equal(updated.promptFinal, '新的八段式提示词');
   assert.equal(updated.promptSource, 'edited');
   assert.equal(updated.status, 'done');
   assert.equal(updated.result.duration, 6);
@@ -800,7 +804,38 @@ test('已回传视频的镜头提示词锁定：单镜被拒、批量跳过', as
 
   await drama.generatePrompts(project);
   assert.equal(project.shots[0].promptFinal, '手改过的提示词');
-  assert.match(project.shots[1].promptFinal, /detailed_description/);
+  assert.match(project.shots[1].promptFinal, /=== HARD CONSTRAINTS ===/);
+  await cleanup();
+});
+
+test('allowLocked 只对单镜生效：按新时长重写提示词并标记视频待更新', async () => {
+  const { drama, cleanup } = await setup();
+  const project = await drama.create({
+    story: '故事',
+    storyboard: storyboard([shot(), shot()]),
+    mode: 'manual'
+  });
+  project.stage = 'videos';
+  const target = project.shots[0];
+  await drama.setShotVideo(project, target, {
+    probe: { duration: 6, width: 720, height: 1280, hasAudio: true },
+    size: 1
+  });
+  target.promptFinal = '=== SPEC ===\nDuration: 6s\n旧提示词';
+  target.promptSource = 'director';
+  target.promptUpdatedAt = 1000;
+  target.duration = 9;
+
+  await drama.generatePrompts(project, { shotId: target.id, allowLocked: true });
+  assert.match(target.promptFinal, /Duration: 9s/);
+  assert.equal(target.videoStale, true);
+  assert.ok(target.promptUpdatedAt > 1000);
+
+  // 批量生成不能借 allowLocked 绕开锁定：已完成镜头照旧跳过。
+  const before = target.promptFinal;
+  target.duration = 10;
+  await drama.generatePrompts(project, { allowLocked: true });
+  assert.equal(target.promptFinal, before);
   await cleanup();
 });
 
@@ -1212,7 +1247,7 @@ test('生成提示词保存导演稿，改镜头后清空', async () => {
   assert.equal(result.project.shots[0].promptSource, 'director');
   assert.ok(project.shots[0].direction);
   assert.ok(project.shots[0].directionSig);
-  assert.match(project.shots[0].promptFinal, /\[Shot 1\] At 00:00\.000/);
+  assert.match(project.shots[0].promptFinal, /0\.0–6\.0  medium shot, eye level\./);
   assert.equal(drama.publicView(project).shots[0].hasDirection, true);
 
   await drama.update(project, {

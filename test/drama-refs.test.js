@@ -80,36 +80,43 @@ test('没有图片的资产被跳过并记 warning', () => {
   assert.equal(refs.warnings.some((warning) => warning.includes('还没有图片')), true);
 });
 
-test('composeShotPrompt 使用 Subject / Picture 编号和六段式结构', () => {
+test('composeShotPrompt 使用 Subject / Picture 编号和八段式结构', () => {
   const refs = resolveShotReferences(project, shot());
   const prompt = composeShotPrompt(project, shot(), refs);
 
-  assert.match(prompt, /subject_definitions:/);
-  assert.match(prompt, /<Subject 1> is 苏晚 from <Picture 1> 至 <Picture 2>/);
-  assert.match(prompt, /<Subject 2> is 陆沉 from <Picture 3> 至 <Picture 4>/);
-  assert.match(prompt, /summary:/);
-  assert.match(prompt, /retention_analysis:/);
-  assert.match(prompt, /\[Shot 1\]/);
+  assert.match(prompt, /^=== SPEC ===\nDuration: 6s \| Ratio: 16:9 \| Shot: single continuous take, locked-off camera/);
+  assert.match(prompt, /=== SUBJECT DEFINITIONS ===/);
+  assert.match(prompt, /<Subject 1> — identity and appearance reference from <Picture 1> to <Picture 2>/);
+  assert.match(prompt, /<Subject 2> — identity and appearance reference from <Picture 3> to <Picture 4>/);
+  assert.match(prompt, /=== CONTENT ===/);
+  assert.match(prompt, /=== RETENTION ===/);
+  assert.match(prompt, /=== STYLE ===/);
+  assert.match(prompt, /=== SHOT 1 \(0\.0–6\.0s\) ===/);
+  assert.match(prompt, /=== SOUND ===/);
+  assert.match(prompt, /=== HARD CONSTRAINTS ===/);
   assert.match(prompt, /<d>\[Chinese\] 你走吧<\/d>/);
-  assert.match(prompt, /overall_soundscape:/);
   assert.match(prompt, /雨声/);
-  assert.match(prompt, /non_diegetic_music:/);
+  assert.match(prompt, /Non-diegetic: N\/A/);
+  assert.match(prompt, /\n除了角色台词外，不许有中文$/);
   assert.doesNotMatch(prompt, /S3/);
+  // The old keyed sections must not survive anywhere.
+  assert.doesNotMatch(prompt, /subject_definitions:|retention_analysis:|overall_soundscape:|non_diegetic_music:|detailed_description:|\[reference generation\]/);
 });
 
-test('summary 带景别/机位且不重复句号', () => {
+test('CONTENT 带项目简介且不重复句号', () => {
   const withPeriod = { ...project, synopsis: '雨夜急诊。' };
   const framed = shot({ framing: '中景', angle: '平视' });
   const prompt = composeShotPrompt(withPeriod, framed, resolveShotReferences(withPeriod, framed));
-  assert.match(prompt, /\[reference generation\] 雨夜急诊。本镜 6 秒，中景，平视/);
+  assert.match(prompt, /=== CONTENT ===\n雨夜急诊。/);
+  assert.match(prompt, /走廊对峙/);
   assert.doesNotMatch(prompt, /。。/);
 });
 
 test('单张图片只写一个 Picture', () => {
   const refs = resolveShotReferences(project, shot({ characterIds: ['c'] }), { perCharacter: 2 });
   const prompt = composeShotPrompt(project, shot({ characterIds: ['c'] }), refs);
-  assert.match(prompt, /<Subject 1> is 路人 from <Picture 1>/);
-  assert.doesNotMatch(prompt, /Picture 1> 至/);
+  assert.match(prompt, /<Subject 1> — identity and appearance reference from <Picture 1>\./);
+  assert.doesNotMatch(prompt, /Picture 1> to/);
 });
 
 test('六视图角色板是一张图，提示词说明视图用法', () => {
@@ -158,8 +165,8 @@ test('场景作为独立资产参与编号', () => {
   assert.deepEqual(subjects.map((subject) => subject.name), ['苏晚', '急诊走廊']);
   const refs = resolveShotReferences(withScene, sceneShot);
   const prompt = composeShotPrompt(withScene, sceneShot, refs);
-  assert.match(prompt, /<Subject 2> is the scene 急诊走廊 from <Picture 2>/);
-  assert.match(prompt, /wide establishing/);
+  assert.match(prompt, /<Subject 2> — location reference from <Picture 2>/);
+  assert.match(prompt, /<Subject 2>: fully preserved — layout, architecture/);
 });
 
 test('按景别为六视图角色板挑单视图', () => {
@@ -183,10 +190,11 @@ test('机位在角色背后时改用背面视图', () => {
 
 test('运镜和表演情绪写进提示词', () => {
   const prompt = composeShotPrompt(project, shot({ movement: '推近', mood: '压抑克制' }), resolveShotReferences(project, shot()));
-  assert.match(prompt, /本镜 6 秒/);
-  assert.match(prompt, /推近/);
-  assert.match(prompt, /镜头运动：推近（dolly in）/);
-  assert.match(prompt, /表演情绪：压抑克制/);
+  assert.match(prompt, /Duration: 6s \| Ratio: 16:9 \| Shot: single continuous take, dolly in/);
+  assert.match(prompt, /Camera: dolly in\. One continuous take, no cuts\./);
+  assert.match(prompt, /Performance tone: 压抑克制/);
+  assert.match(prompt, /0\.0–6\.0  .*走廊对峙\./);
+  assert.match(prompt, /0\.0–6\.0  .*压抑克制\./);
 
   // Unknown movement text still reaches the prompt, just without an English term.
   const custom = composeShotPrompt(
@@ -194,7 +202,7 @@ test('运镜和表演情绪写进提示词', () => {
     shot({ movement: '缓慢横移' }),
     resolveShotReferences(project, shot())
   );
-  assert.match(custom, /镜头运动：缓慢横移。/);
+  assert.match(custom, /Shot: single continuous take, 缓慢横移/);
 });
 
 test('裁切开启时角色板只引用对应单元格，并在提示词里说明', () => {
@@ -210,13 +218,12 @@ test('裁切开启时角色板只引用对应单元格，并在提示词里说�
   assert.equal(cropped.subjects[0].cropCell, 1);
   assert.equal(cropped.images[0].cropCell, 1);
   const prompt = composeShotPrompt(sheetProject, framed, cropped);
-  assert.match(prompt, /cropped from a 2x3 six-view character sheet/);
-  assert.match(prompt, /head three-quarter view/);
+  assert.match(prompt, /a 2x3 six-view character sheet; use ONLY the head three-quarter view, ignore the other five views/);
 
   // Crop off (or no framing) keeps the whole sheet.
   const whole = resolveShotReferences(sheetProject, framed);
   assert.equal(whole.subjects[0].cropView, null);
-  assert.match(composeShotPrompt(sheetProject, framed, whole), /one 2x3 six-view character sheet/);
+  assert.match(composeShotPrompt(sheetProject, framed, whole), /a 2x3 six-view character sheet: head front \/ head three-quarter \/ head back \/ body front \/ body three-quarter \/ body back; use ONLY the view that matches/);
 
   const noFraming = resolveShotReferences(sheetProject, shot({ characterIds: ['d'] }), { cropSheet: true });
   assert.equal(noFraming.subjects[0].cropView, null);
@@ -232,17 +239,17 @@ test('非角色板图片不会被裁切', () => {
   assert.equal(refs.images[0].cropCell, null);
 });
 
-test('continuity 打开时在画面描述后追加承接参考视频的说明', () => {
+test('continuity 打开时在 SHOT 段追加承接参考视频的说明', () => {
   const refs = resolveShotReferences(project, shot());
   const plain = composeShotPrompt(project, shot(), refs);
   const chained = composeShotPrompt(project, shot(), refs, { continuity: true });
   assert.doesNotMatch(plain, /ref_video_0/);
   assert.match(chained, /ref_video_0/);
-  // Still a valid six-section prompt, and the note sits inside detailed_description.
-  const detail = chained.slice(chained.indexOf('detailed_description:'), chained.indexOf('overall_soundscape:'));
-  assert.match(detail, /走廊对峙/);
-  assert.match(detail, /ref_video_0/);
-  assert.match(chained, /overall_soundscape:/);
+  // Still a valid eight-section prompt, and the note sits inside SHOT 1.
+  const shotSection = chained.slice(chained.indexOf('=== SHOT 1'), chained.indexOf('=== SOUND ==='));
+  assert.match(shotSection, /走廊对峙/);
+  assert.match(shotSection, /ref_video_0/);
+  assert.match(chained, /=== SOUND ===/);
 });
 
 test('场景和道具指定的主图排在参考图最前面', () => {
@@ -316,7 +323,8 @@ test('sceneKeys 只收集场景资产', () => {
 test('说话人按 speakerId 标注，不再永远用第一个角色', () => {
   const refs = resolveShotReferences(project, shot({ speakerId: 'b' }));
   const prompt = composeShotPrompt(project, shot({ speakerId: 'b' }), refs);
-  assert.match(prompt, /<Subject 2> \(S2\) says: <d>\[Chinese\] 你走吧<\/d>/);
+  assert.match(prompt, /At 00:00\.300–00:01\.600, <Subject 2> says: <d>\[Chinese\] 你走吧<\/d>/);
+  assert.doesNotMatch(prompt, /<Subject 1>[^\n]*你走吧/);
 });
 
 test('buildShotPrompt 返回图片到资产的映射', () => {
@@ -328,15 +336,19 @@ test('buildShotPrompt 返回图片到资产的映射', () => {
   );
 });
 
-test('超长提示词只压缩画面描述，不切断六段结构', () => {
+test('超长提示词只压缩画面描述，不切断八段结构', () => {
   const longShot = shot({ prompt: '走廊'.repeat(4000) });
   const refs = resolveShotReferences(project, longShot);
   const prompt = composeShotPrompt(project, longShot, refs);
-  assert.ok(prompt.length <= 6000);
-  assert.match(prompt, /^subject_definitions:/);
-  assert.match(prompt, /detailed_description:/);
-  assert.match(prompt, /overall_soundscape:/);
-  assert.match(prompt, /non_diegetic_music:\nN\/A$/);
+  assert.ok(prompt.length <= 8000);
+  assert.match(prompt, /^=== SPEC ===/);
+  assert.match(prompt, /=== SUBJECT DEFINITIONS ===/);
+  assert.match(prompt, /=== SHOT 1 \(0\.0–6\.0s\) ===/);
+  assert.match(prompt, /=== SOUND ===\nDiegetic: 雨声/);
+  assert.match(prompt, /=== HARD CONSTRAINTS ===/);
+  assert.match(prompt, /\n除了角色台词外，不许有中文$/);
+  // Only one HARD CONSTRAINTS block survives — no concatenated rerender.
+  assert.equal(prompt.split('=== HARD CONSTRAINTS ===').length - 1, 1);
 });
 
 test('上传文件名带项目/资产/图片短 id', () => {
@@ -433,22 +445,21 @@ test('语音参考关闭（maxAudios=0）时不挂音频', () => {
 test('音频提示词按官方格式注明归属，情绪语速仍由描述控制', () => {
   const refs = resolveShotReferences(voicedProject, shot());
   const prompt = composeShotPrompt(voicedProject, shot(), refs);
-  assert.match(prompt, /<Audio 1> is the voice-timbre reference for <Subject 1> \(S1\)\./);
-  assert.match(prompt, /\[reference generation \+ audio reference\]/);
-  assert.match(prompt, /All spoken lines follow their own subject's voice-timbre reference: <Subject 1> \(S1\) follows <Audio 1>\./);
-  assert.match(prompt, /<Audio 1>: reference - retain <Subject 1> \(S1\)'s vocal identity and timbre; adapt emotion, speed and tone through delivery without changing the speaker's voice; source dialogue and background sounds are not copied\./);
-  assert.match(prompt, /<Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>, says: <d>\[Chinese\] 你走吧<\/d>/);
+  assert.match(prompt, /<Audio 1> is the voice-timbre reference for <Subject 1>\./);
+  assert.match(prompt, /<Audio 1>: retain the vocal identity and timbre of <Subject 1>; adapt emotion, speed and tone through delivery; do not copy the source dialogue or background audio\./);
+  assert.match(prompt, /At 00:00\.300–00:01\.600, <Subject 1> says, using the vocal identity and timbre of <Audio 1>: <d>\[Chinese\] 你走吧<\/d>/);
   assert.match(prompt, /Generate physical sounds independently of the voice-reference recordings; do not copy their dialogue or background audio\./);
+  assert.match(prompt, /the speaker's timbre follows <Audio 1>/);
   // No other subject may be described as owning this voice.
   assert.doesNotMatch(prompt, /<Audio 1>[^\n]*<Subject 2>/);
 });
 
-test('无音频时提示词保持原样，不出现 Audio 段', () => {
+test('无音频时不出现 Audio 段，台词仍带时间窗', () => {
   const refs = resolveShotReferences(project, shot());
   const prompt = composeShotPrompt(project, shot(), refs);
   assert.doesNotMatch(prompt, /<Audio/);
-  assert.match(prompt, /\[reference generation\]/);
-  assert.match(prompt, /<Subject 1> \(S1\) says: <d>\[Chinese\] 你走吧<\/d>/);
+  assert.match(prompt, /<Subject 1> says: <d>\[Chinese\] 你走吧<\/d>/);
+  assert.match(prompt, /=== HARD CONSTRAINTS ===[\s\S]*exactly one human utterance/);
 });
 
 test('buildShotPrompt 把音频编号和 id 带进 assets', () => {
@@ -480,8 +491,8 @@ test('采用定妆图后角色只引用这一张，未采用的角色不出图',
   assert.equal(refs.warnings.some((warning) => warning.includes('陆沉')), true);
 
   const prompt = composeShotPrompt(approved, shot(), refs);
-  assert.match(prompt, /<Subject 1> is 苏晚 from <Picture 1>/);
-  assert.doesNotMatch(prompt, /Picture 1> 至/);
+  assert.match(prompt, /<Subject 1> — identity and appearance reference from <Picture 1>\./);
+  assert.doesNotMatch(prompt, /Picture 1> to/);
   assert.doesNotMatch(prompt, /陆沉/);
 
   const built = buildShotPrompt(approved, shot());
@@ -519,10 +530,10 @@ test('一镜多句台词：每个说话人各挂自己的音频，编号按顺�
   assert.deepEqual(refs.audios.map((audio) => [audio.audioNumber, audio.characterId]), [[1, 'a'], [2, 'b']]);
   assert.deepEqual(refs.dialogueLines.map((line) => [line.speakerName, line.audioNumber]), [['苏晚', 1], ['陆沉', 2]]);
   const prompt = composeShotPrompt(multi, shot({ dialogueLines: lines }), refs);
-  assert.match(prompt, /<Audio 1> is the voice-timbre reference for <Subject 1> \(S1\)/);
-  assert.match(prompt, /<Audio 2> is the voice-timbre reference for <Subject 2> \(S2\)/);
-  assert.match(prompt, /<Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>[^\n]*第一句。/);
-  assert.match(prompt, /<Subject 2> \(S2\), using the vocal identity and timbre of <Audio 2>[^\n]*第二句。/);
+  assert.match(prompt, /<Audio 1> is the voice-timbre reference for <Subject 1>/);
+  assert.match(prompt, /<Audio 2> is the voice-timbre reference for <Subject 2>/);
+  assert.match(prompt, /At 00:00\.300–00:01\.600, <Subject 1> says, 低声, using the vocal identity and timbre of <Audio 1>: <d>\[Chinese\] 第一句。<\/d>/);
+  assert.match(prompt, /At 00:01\.800–00:03\.100, <Subject 2> says, using the vocal identity and timbre of <Audio 2>: <d>\[Chinese\] 第二句。<\/d>/);
   assert.equal(prompt.split('第一句。').length - 1, 1);
   assert.equal(prompt.split('第二句。').length - 1, 1);
 });
@@ -535,7 +546,7 @@ test('多句台词里说话人没音频时只省略自己的音色', () => {
   const refs = resolveShotReferences(voicedProject, shot({ dialogueLines: lines }));
   assert.deepEqual(refs.audios.map((audio) => audio.characterId), ['a']);
   const prompt = composeShotPrompt(voicedProject, shot({ dialogueLines: lines }), refs);
-  assert.match(prompt, /<Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>[^\n]*第一句。/);
-  assert.match(prompt, /<Subject 2> \(S2\) says: <d>\[Chinese\] 第二句。<\/d>/);
+  assert.match(prompt, /<Subject 1> says, using the vocal identity and timbre of <Audio 1>[^\n]*第一句。/);
+  assert.match(prompt, /<Subject 2> says: <d>\[Chinese\] 第二句。<\/d>/);
   assert.doesNotMatch(prompt, /<Audio 1>[^\n]*<Subject 2>/);
 });

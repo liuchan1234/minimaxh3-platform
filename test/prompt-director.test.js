@@ -116,10 +116,10 @@ test('没有有效 beat 的导演稿返回 null', () => {
   assert.equal(validateDirection('nope', { shot: s, refs }), null);
 });
 
-test('导演稿输出六段、真实切镜时间轴和逐句音色归属', () => {
+test('导演稿输出八段、连续时间阶段和逐句音色归属', () => {
   const { shot: s, refs } = pair();
   const direction = validateDirection({
-    summary: 'In a rain-soaked corridor, 苏晚 confronts 陆沉 about deleted footage.',
+    summary: 'In a rain-soaked corridor, a woman confronts a man about deleted footage.',
     tone: 'Cold, restrained, realistic.',
     subjects: [
       { key: 'character:苏晚', attributes: ['low black bun', 'white coat'] },
@@ -139,19 +139,22 @@ test('导演稿输出六段、真实切镜时间轴和逐句音色归属', () =>
   assert.ok(direction);
 
   const prompt = composeShotPrompt(project, s, refs, { direction });
-  for (const heading of ['subject_definitions:', 'summary:', 'retention_analysis:', 'detailed_description:', 'overall_soundscape:', 'non_diegetic_music:']) {
-    assert.match(prompt, new RegExp(heading));
+  for (const heading of ['=== SPEC ===', '=== SUBJECT DEFINITIONS ===', '=== CONTENT ===', '=== RETENTION ===', '=== STYLE ===', '=== SHOT 1 (0.0–6.0s) ===', '=== SOUND ===', '=== HARD CONSTRAINTS ===']) {
+    assert.ok(prompt.includes(heading), `missing ${heading}`);
   }
-  assert.match(prompt, /\[reference generation \+ audio reference\]/);
-  assert.match(prompt, /preserving low black bun and white coat/);
-  assert.match(prompt, /<Subject 1> \(appears in \[Shot 1\], \[Shot 2\]\)/);
-  assert.match(prompt, /\[Shot 1\] At 00:00\.000/);
-  assert.match(prompt, /\[Shot 2\] At 00:02\.400/);
-  assert.match(prompt, /At 00:00\.400, <Subject 1> \(S1\), using the vocal identity and timbre of <Audio 1>, says, lowered voice: <d>\[Chinese\] 你为什么要删掉那段监控？<\/d>/);
-  assert.match(prompt, /At 00:02\.800, <Subject 2> \(S2\), using the vocal identity and timbre of <Audio 2>, says, barely above a whisper: <d>\[Chinese\] 那段监控留着，会死更多人。<\/d>/);
+  assert.doesNotMatch(prompt, /subject_definitions:|retention_analysis:|detailed_description:|overall_soundscape:|non_diegetic_music:/);
+  assert.match(prompt, /low black bun and white coat\. Face, hair, body shape and costume must stay identical/);
+  assert.match(prompt, /0\.0–2\.4  medium close-up, eye level\. she holds his wrist\. jaw tightens\./);
+  assert.match(prompt, /2\.4–6\.0  over-the-shoulder medium\. he twists free\. uneven breathing\./);
+  assert.match(prompt, /At 00:00\.400–00:03\.700, <Subject 1> says, lowered voice, using the vocal identity and timbre of <Audio 1>: <d>\[Chinese\] 你为什么要删掉那段监控？<\/d>/);
+  assert.match(prompt, /At 00:03\.900–00:06\.000, <Subject 2> says, barely above a whisper, using the vocal identity and timbre of <Audio 2>: <d>\[Chinese\] 那段监控留着，会死更多人。<\/d>/);
   assert.equal(prompt.split('你为什么要删掉那段监控？').length - 1, 1);
   assert.equal(prompt.split('那段监控留着，会死更多人。').length - 1, 1);
   assert.doesNotMatch(prompt, /导演改写的台词/);
+  // One continuous take: phases, not internal cuts.
+  assert.doesNotMatch(prompt, /\[Shot 2\]|=== SHOT 2/);
+  // The director-supplied subject names must not leak into the English prompt.
+  assert.doesNotMatch(prompt, /苏晚|陆沉/);
 });
 
 test('无效导演稿回退到与无导演稿逐字一致的老模板', () => {
@@ -275,10 +278,11 @@ test('导演稿摄影字段进入最终提示词', () => {
   assert.equal(direction.look.lens, '50mm, shallow depth of field');
   assert.equal(direction.look.production_design, 'scuffed linoleum, wet umbrellas, peeling paint');
   const prompt = composeShotPrompt(project, s, refs, { direction });
-  assert.match(prompt, /Lens: 50mm, shallow depth of field\./);
-  assert.match(prompt, /Lighting: low-key tungsten from the corridor fixtures\./);
-  assert.match(prompt, /Color and grade: desaturated teal shadows, warm skin highlights\./);
-  assert.match(prompt, /Production design: scuffed linoleum, wet umbrellas, peeling paint\./);
+  assert.match(prompt, /\| Lens: 50mm/);
+  assert.match(prompt, /Lens: 50mm, shallow depth of field\n/);
+  assert.match(prompt, /Lighting: low-key tungsten from the corridor fixtures\n/);
+  assert.match(prompt, /Color grade: desaturated teal shadows, warm skin highlights\n/);
+  assert.match(prompt, /Production design: scuffed linoleum, wet umbrellas, peeling paint\n/);
 });
 
 test('连续镜头禁止换机位，并把前后镜交给导演', () => {
@@ -287,7 +291,8 @@ test('连续镜头禁止换机位，并把前后镜交给导演', () => {
   const { shot: s, refs } = pair({ transition: 'continuous' });
   const [system, user] = buildDirectorMessages({ project, shot: s, refs, neighbors: { previous, next } });
   assert.match(system.content, /ONE continuous take/);
-  assert.match(system.content, /Do not cut/);
+  assert.match(system.content, /not a sequence of cuts/);
+  assert.match(system.content, /a real cut belongs to a separate shot/);
   const neighbors = section(user.content, 'NEIGHBORING_SHOTS');
   assert.equal(neighbors.previous.index, 1);
   assert.equal(neighbors.previous.framing, '远景');
@@ -326,21 +331,20 @@ test('导演稿时间轴超长时重问，第二次仍超长则带 warning 截�
   assert.equal(direction.beats.at(-1).end, 6);
 });
 
-test('最多保留两个 beat，避免一镜之内多次无意义内切', () => {
+test('最多保留八个时间阶段，避免一镜之内多次无意义内切', () => {
   const { shot: s, refs } = pair();
-  const direction = validateDirection({
-    beats: [
-      { start: 0, end: 1.5, camera: 'wide', action: 'she enters', subjects: ['character:苏晚'] },
-      { start: 1.5, end: 3, camera: 'medium', action: 'he turns', subjects: ['character:陆沉'] },
-      { start: 3, end: 4.5, camera: 'close', action: 'she looks', subjects: ['character:苏晚'] },
-      { start: 4.5, end: 6, camera: 'insert', action: 'phone buzzes' }
-    ]
-  }, { shot: s, refs });
-  assert.equal(direction.beats.length, 2);
+  const beats = Array.from({ length: 10 }, (_, index) => ({
+    start: index * 0.6,
+    end: (index + 1) * 0.6,
+    camera: `c${index}`,
+    action: `a${index}`
+  }));
+  const direction = validateDirection({ beats }, { shot: s, refs });
+  assert.equal(direction.beats.length, 8);
   // The tail is merged into the last beat so the plot still covers 0-6s.
   assert.equal(direction.beats.at(-1).end, 6);
-  assert.match(direction.beats.at(-1).action, /he turns she looks phone buzzes/);
-  assert.ok(direction.warnings.some((warning) => warning.includes('已合并')));
+  assert.match(direction.beats.at(-1).action, /a7 a8 a9/);
+  assert.ok(direction.warnings.some((warning) => warning.includes('已合并为 8 个')));
 });
 
 test('提示词不再把参考图的影棚观感带进画面，并重复真实质感约束', () => {

@@ -4,31 +4,46 @@ import { api, closeModal, escapeHtml, fmtTime, openModal, toast, topModal, trapF
 
 const $ = (id) => document.getElementById(id);
 
-const SKELETON = `subject_definitions:
-- S1 = 主角，写清外形、服装、年龄段、声音特征
-- S2 = 对手角色，写清外形与声音特征
+const SKELETON = `=== SPEC ===
+Duration: 5s | Ratio: 9:16 | Shot: single continuous take, locked-off camera
 
-summary:
-用两三句话说明这条片子讲什么、发生在哪里、情绪怎么走。
+=== SUBJECT DEFINITIONS ===
+<Subject 1> — identity and appearance reference from <Picture 1>.
+Appearance to preserve (visual constraint only — never spoken, never narrated, never read aloud):
+Write the English look here. Face, hair, body shape and costume must stay identical to the reference.
+<Audio 1> is the voice-timbre reference for <Subject 1>.
 
-retention_analysis:
-- 必须保留：角色身份、服装、场景地标、关键道具
-- 可以变化：镜头角度、光线强度、背景人群
-- 绝对不能出现：画面中的文字、多余肢体、换脸
+=== CONTENT ===
+One or two English sentences: what happens, where, and how the emotion turns.
 
-detailed_description:
-[Shot 1]
-At 00:00.000 交代场景与人物出场。
-(S1) <d>[Chinese]（第一句台词）</d>
-[Shot 2]
-At 00:03.500 推进冲突，交代动作与反应。
+=== RETENTION ===
+<Subject 1>: fully preserved — face, hairstyle, body proportions and costume remain identical throughout the shot; identity comes from the reference, while light and color come from this shot's design.
 
-overall_soundscape:
-按镜头顺序写环境声、脚步声、道具声。
+=== STYLE ===
+Genre: cinematic live-action short drama
+Lens: 35mm
+Lighting: directional motivated light with natural contrast
+Color grade: natural color with restrained contrast
+Production design: sets, props and surfaces consistent with the references
+Skin keeps real texture and visible pores, subtle film grain; no beauty retouching, no waxy or plastic skin.
 
-non_diegetic_music:
-写配乐风格、乐器、节奏，以及从哪里进入、哪里收住。
-`;
+=== SHOT 1 (0.0–5.0s) ===
+Camera locked off, no movement. Handheld-free, tripod-steady.
+0.0–1.5  first timed phase: action and performance
+1.5–3.0  second timed phase: action and performance
+3.0–5.0  third timed phase: action and performance
+At 00:01.000–00:02.500, <Subject 1> says, using the vocal identity and timbre of <Audio 1>: <d>[Chinese] 台词</d>
+Lip movement occurs only within this window and matches Mandarin pronunciation. Outside it the lips stay closed or move only with natural breathing.
+
+=== SOUND ===
+Diegetic: rain, footsteps, props
+Non-diegetic: N/A
+
+=== HARD CONSTRAINTS ===
+This shot contains exactly one human utterance: the Chinese sentence inside the single <d> tag at 00:01.000–00:02.500. Every other word in this prompt is a visual constraint only and must never be spoken.
+No narration, no voice-over, no subtitles, no readable text anywhere in frame.
+No beauty filter, no plastic or waxy skin, no duplicated figures, no warped fingers.
+除了角色台词外，不许有中文`;
 
 const STATUS_LABEL = {
   queued: '排队中',

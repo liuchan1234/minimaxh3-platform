@@ -4,6 +4,7 @@ import path from 'node:path';
 import { canonicalAspect, normalizeParams } from './workflow.js';
 import { DEFAULT_PACING, normalizePacing, normalizeShotEdit, shotDialogueLines } from './drama-schema.js';
 import { assetSig, buildShotPrompt, resolveShotReferences } from './drama-refs.js';
+import { H3_TEMPLATE_VERSION } from './h3-template.js';
 import { directionSignature, neighborShots } from './prompt-director.js';
 import {
   DEFAULT_VARIANT_ID,
@@ -529,6 +530,10 @@ export class DramaManager {
       });
       const neighbors = neighborShots(project, shot);
       const sig = directionSignature(project, shot, refs, neighbors);
+      // A direction written for the old prompt template still describes this
+      // shot; keep the existing prompt until the director runs again instead
+      // of downgrading it to the Chinese legacy fallback.
+      if (shot.direction && shot.direction.formatVersion !== H3_TEMPLATE_VERSION) continue;
       const direction = shot.direction && shot.directionSig === sig ? shot.direction : null;
       const built = buildShotPrompt(project, shot, {
         perCharacter: this.drama.characterImagesPerShot ?? 2,
@@ -1497,8 +1502,13 @@ export class DramaManager {
     return project;
   }
 
-  /** Compose and store final prompts for one shot or the whole project. */
-  async generatePrompts(project, { shotId = null, force = false } = {}) {
+  /**
+   * Compose and store final prompts for one shot or the whole project.
+   * `allowLocked` is only honored for a single shot: the video-check page uses
+   * it after a duration edit, where the user explicitly asked to rewrite the
+   * prompt (the existing clip stays, but is marked stale).
+   */
+  async generatePrompts(project, { shotId = null, force = false, allowLocked = false } = {}) {
     this.assertEditable(project);
     await this.refreshAssets(project);
     if (!force) {
@@ -1513,9 +1523,11 @@ export class DramaManager {
     if (shotId) {
       const requested = candidates.find((shot) => shot.id === shotId);
       if (!requested) throw bad(404, '镜头不存在');
-      // A shot with a returned clip is locked: README promises the prompt only
-      // unlocks after the video is deleted, so the API must refuse as well.
-      if (requested.status === 'done') {
+      // A shot with a returned clip is locked by default: the prompt normally
+      // only unlocks after the video is deleted. The explicit `allowLocked`
+      // path exists for "时长改了，按新时长重写提示词" — the caller has already
+      // accepted that the current clip becomes stale.
+      if (requested.status === 'done' && !allowLocked) {
         throw bad(409, '这一镜已经回传视频，提示词已锁定；先删除视频再重新生成');
       }
     }

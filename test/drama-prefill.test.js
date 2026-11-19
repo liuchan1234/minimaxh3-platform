@@ -70,8 +70,8 @@ test('没有保存提示词时用已存导演稿即时合成并告警', () => {
   });
   const prefill = buildShotPrefill(project, s);
   assert.equal(prefill.promptSource, 'direction');
-  assert.match(prefill.prompt, /subject_definitions:/);
-  assert.match(prefill.prompt, /\[Shot 1\] At 00:00\.000/);
+  assert.match(prefill.prompt, /^=== SPEC ===/);
+  assert.match(prefill.prompt, /0\.0–6\.0  medium\. she speaks\./);
   assert.match(prefill.prompt, /<d>\[Chinese\] 你为什么要删掉那段监控？<\/d>/);
   assert.equal(prefill.warnings.some((warning) => warning.includes('即时生成')), true);
 });
@@ -80,7 +80,8 @@ test('没有导演稿时回退模板，同样即时合成', () => {
   const project = makeProject();
   const prefill = buildShotPrefill(project, shot());
   assert.equal(prefill.promptSource, 'composed');
-  assert.match(prefill.prompt, /subject_definitions:/);
+  assert.match(prefill.prompt, /^=== SPEC ===/);
+  assert.match(prefill.prompt, /=== SUBJECT DEFINITIONS ===/);
   const legacy = buildShotPrompt(project, shot()).promptFinal;
   assert.equal(prefill.prompt, legacy);
 });

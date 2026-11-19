@@ -209,7 +209,7 @@ test('说话角色的参考音频每项目只上传一次并传给生成', async
   assert.equal(calls.generates.length, 2);
   assert.deepEqual(calls.generates[0].audios, [audioUploads[0].name]);
   assert.deepEqual(calls.generates[1].audios, [audioUploads[0].name]);
-  assert.match(calls.generates[0].prompt, /<Audio 1> is the voice-timbre reference for <Subject 1> \(S1\)\./);
+  assert.match(calls.generates[0].prompt, /<Audio 1> is the voice-timbre reference for <Subject 1>\./);
   assert.match(calls.generates[0].prompt, /using the vocal identity and timbre of <Audio 1>/);
   assert.equal(project.status, 'done');
   await cleanup();
@@ -304,7 +304,7 @@ test('六视图角色板按景别裁成单视图再上传', async () => {
   assert.equal(calls.uploads.length, 1);
   assert.match(calls.uploads[0].name, /-head_front\.png$/);
   assert.match(calls.uploads[0].entry.filePath, /[\\/]crops[\\/].+-head_front\.png$/);
-  assert.match(calls.generates[0].prompt, /cropped from a 2x3 six-view character sheet/);
+  assert.match(calls.generates[0].prompt, /a 2x3 six-view character sheet; use ONLY the head front view, ignore the other five views/);
   assert.equal(project.status, 'done');
   await cleanup();
 });
@@ -350,7 +350,7 @@ test('同场景同景别：auto 模式用上一镜末帧作参考图开画', asy
   assert.match(calls.uploads[0].name, /_last\.png$/);
   assert.equal(calls.uploads[0].entry.filePath, drama.store.path('drama', 'frames', `${project.shots[0].id}-last.png`));
   assert.match(calls.generates[1].prompt, /<Picture 1> is the last frame of the previous shot/);
-  assert.match(calls.generates[1].prompt, /第一个画面必须与 <Picture 1>/);
+  assert.match(calls.generates[1].prompt, /The first frame of this shot must match <Picture 1> in framing/);
   assert.doesNotMatch(calls.generates[1].prompt, /ref_video_0/);
   assert.equal(project.shots[1].result.anchor.mode, 'frame');
   assert.equal(project.shots[1].result.anchor.similarity, 0.912345);
@@ -610,7 +610,7 @@ test('导演签名一致的已存导演稿直接复用，不再调用导演', as
   await runner.run(makeJob(project), jobManager);
 
   assert.equal(director.calls, 0);
-  assert.match(calls.generates[0].prompt, /\[Shot 1\] At 00:00\.000/);
+  assert.match(calls.generates[0].prompt, /0\.0–4\.0  medium shot, eye level\. she waits without moving\. still and controlled\./);
   assert.equal(project.status, 'done');
   await cleanup();
 });
@@ -627,7 +627,7 @@ test('分镜变了以后重新请导演写 beat', async () => {
 
   assert.equal(director.calls, 1);
   assert.equal(project.shots[0].directionSig === 'old-signature', false);
-  assert.match(calls.generates[0].prompt, /\[Shot 1\] At 00:00\.000/);
+  assert.match(calls.generates[0].prompt, /0\.0–4\.0  medium shot, eye level\. she waits without moving\. still and controlled\./);
   await cleanup();
 });
 
@@ -641,8 +641,8 @@ test('导演失败只回退模板，镜头照常生成', async () => {
   assert.equal(project.status, 'done');
   assert.equal(project.shots[0].direction, null);
   assert.doesNotMatch(calls.generates[0].prompt, /At 00:00\.000/);
-  assert.match(calls.generates[0].prompt, /^summary:/);
-  assert.match(calls.generates[0].prompt, /\[Shot 1\]\n第1镜/);
+  assert.match(calls.generates[0].prompt, /^=== SPEC ===/);
+  assert.match(calls.generates[0].prompt, /=== SHOT 1 \(0\.0–4\.0s\) ===/);
   assert.ok(project.warnings.some((warning) => warning.includes('导演稿生成失败')));
   await cleanup();
 });

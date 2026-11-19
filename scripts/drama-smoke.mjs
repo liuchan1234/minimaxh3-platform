@@ -522,7 +522,9 @@ const prompted = await json(`/api/drama/projects/${manual.id}/prompts`, {
 const promptedShots = prompted.data.shots ?? [];
 check('生成每镜最终提示词',
   prompted.status === 200 && promptedShots.length > 0
-  && promptedShots.every((shot) => /subject_definitions:/.test(shot.promptFinal)
+  && promptedShots.every((shot) => /^=== SPEC ===/.test(shot.promptFinal)
+    && /=== HARD CONSTRAINTS ===/.test(shot.promptFinal)
+    && /除了角色台词外，不许有中文$/.test(shot.promptFinal)
     && /<Subject 1>/.test(shot.promptFinal) && /<Picture 1>/.test(shot.promptFinal)),
   `status=${prompted.status} shots=${promptedShots.length}`);
 check('参考图编号与资产对应',
