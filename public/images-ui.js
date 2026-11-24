@@ -1,27 +1,12 @@
 // Pure helpers for the standalone image workbench. Kept DOM-free so node:test
 // can exercise the form rules without a browser.
 
-export const IMAGE_SIZE_PRESETS = [
-  { key: '1:1', label: '1:1 方形', width: 1024, height: 1024 },
-  { key: '4:3', label: '4:3 横图', width: 1152, height: 864 },
-  { key: '3:4', label: '3:4 竖图', width: 864, height: 1152 },
-  { key: '16:9', label: '16:9 宽屏', width: 1536, height: 864 },
-  { key: '9:16', label: '9:16 竖屏', width: 864, height: 1536 },
-  { key: '3:2', label: '3:2 照片', width: 1536, height: 1024 },
-  { key: '2:3', label: '2:3 竖照片', width: 1024, height: 1536 }
-];
+// Presets moved to image-sizes.js so the drama surfaces share them; re-exported
+// here because the workbench and its tests import them from this module.
+export { DEFAULT_PRESET, IMAGE_SIZE_PRESETS, presetFor, presetKeyFor } from './image-sizes.js';
 
-export const DEFAULT_PRESET = '9:16';
 export const MAX_SEED = 2 ** 48;
 const ACTIVE = new Set(['queued', 'running']);
-
-export function presetFor(key) {
-  return IMAGE_SIZE_PRESETS.find((item) => item.key === key) ?? null;
-}
-
-export function presetKeyFor(width, height) {
-  return IMAGE_SIZE_PRESETS.find((item) => item.width === Number(width) && item.height === Number(height))?.key ?? '';
-}
 
 export function randomSeed() {
   const webCrypto = globalThis.crypto;

@@ -1463,3 +1463,87 @@ test('手改过的镜头提示词不会被素材同步覆盖', async () => {
   assert.equal(project.shots[0].promptFinal, '我手写的画面提示词');
   await cleanup();
 });
+
+test('项目按素材类型保存生图尺寸，PATCH 按类型合并', async () => {
+  const { drama, cleanup } = await setup();
+  try {
+    const project = await drama.create({
+      story: '一个雨夜',
+      storyboard: storyboard([shot()]),
+      imageSizes: { character: { width: 1000, height: 1000 } }
+    });
+    assert.deepEqual(project.imageSizes, {
+      character: { width: 1008, height: 1008 },
+      scene: null,
+      prop: null
+    });
+    assert.deepEqual(drama.publicView(project).imageSizes, project.imageSizes);
+
+    await drama.update(project, { imageSizes: { scene: { width: 1536, height: 864 } } });
+    assert.deepEqual(project.imageSizes.character, { width: 1008, height: 1008 });
+    assert.deepEqual(project.imageSizes.scene, { width: 1536, height: 864 });
+    assert.equal(project.imageSizes.prop, null);
+
+    await drama.update(project, { imageSizes: { character: null } });
+    assert.equal(project.imageSizes.character, null);
+    assert.deepEqual(project.imageSizes.scene, { width: 1536, height: 864 });
+
+    await drama.update(project, { imageSizes: { scene: { width: 2050, height: 250 } } });
+    assert.deepEqual(project.imageSizes.scene, { width: 2048, height: 256 });
+
+    await drama.update(project, { imageSizes: null });
+    assert.deepEqual(project.imageSizes, { character: null, scene: null, prop: null });
+  } finally {
+    await cleanup();
+  }
+});
+
+test('创建项目不带尺寸时全部跟随默认', async () => {
+  const { drama, cleanup } = await setup();
+  try {
+    const project = await drama.create({ story: '一个雨夜', storyboard: storyboard([shot()]) });
+    assert.deepEqual(project.imageSizes, { character: null, scene: null, prop: null });
+  } finally {
+    await cleanup();
+  }
+});
+
+test('非法生图尺寸返回 400', async () => {
+  const { drama, cleanup } = await setup();
+  try {
+    const project = await drama.create({ story: '一个雨夜', storyboard: storyboard([shot()]) });
+    for (const sizes of [
+      { character: { width: 1024 } },
+      { character: { width: 'wide', height: 1024 } },
+      { unknown: { width: 1024, height: 1024 } },
+      []
+    ]) {
+      await assert.rejects(
+        () => drama.update(project, { imageSizes: sizes }),
+        (err) => err.status === 400,
+        JSON.stringify(sizes)
+      );
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test('老项目启动时补上生图尺寸字段', async () => {
+  const { store, characters, drama, cleanup } = await setup();
+  try {
+    const project = await drama.create({ story: '一个雨夜', storyboard: storyboard([shot()]) });
+    delete project.imageSizes;
+    await drama.persist();
+
+    const restored = new DramaManager({ store, characters, config });
+    await restored.init();
+    assert.deepEqual(restored.get(project.id).imageSizes, {
+      character: null,
+      scene: null,
+      prop: null
+    });
+  } finally {
+    await cleanup();
+  }
+});

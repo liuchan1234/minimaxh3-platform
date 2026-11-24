@@ -19,6 +19,7 @@
 | 设置 | 顶栏「设置」用文件夹树选择成片归档到 R2 的哪个文件夹，可新建文件夹，默认 `results/` 根目录 |
 | 参数 | 画幅、分辨率倍率、时长、步数、种子、LoRA 强度、稀疏注意力 tau |
 | 任务 | 串行队列，最多排队 5 个；轮询状态，完成后可在页面预览/下载 |
+| 多条分镜 | 快速生成页可切换「多条分镜」：每条分镜自己的提示词、时长、种子和参考图，一次提交后按顺序逐镜生成，整批只占一个队列位；提示词、参考图和成片都写入批次目录，重启不丢，可取消 / 重试未完成镜头 / 换种子重试 / 复制回编辑器 |
 | 恢复 | pod 不在或原机器没空卡时，删除旧 pod 按 payload 新租一台（后台自动重建每小时最多 2 次，手动启动不受限） |
 | 短剧 | 故事原文 → DeepSeek 拆镜 + 资产清单 → 补图 / 选图 → 每镜最终提示词（可手改、可复制）→ 外部生成 → 逐镜回传 mp4 → ffmpeg 拼接成片；另有自动逐镜生成 + 拼接的兼容模式 |
 | 小说 | 一句话创意 → 总纲 → 人物表 → 卷纲 → 章纲 → 逐章正文；每个节点都能手改，每次生成都会把前文按聊天顺序重放，写偏了可以只重写一章，最后导出 Markdown |
@@ -26,11 +27,13 @@
 
 分辨率倍率在服务端强制不超过 1.0（模板里是 1.5，1.5 会解码 OOM）。时长夹在 2–12 秒（12 秒是 H3 节点的硬上限），步数夹在 4–40。
 
+多条分镜的数据自包含在 `DATA_DIR/shot-batches/<批次 id>/`：成片在 `clips/<镜头 id>.mp4`，参考图在 `refs/<镜头 id>/<n>.<ext>`；索引是 `DATA_DIR/shot-batches.json`。参考图在**提交时**就复制进批次目录，所以本地上传 24 小时清扫、R2 素材被删都不影响已保存的历史记录；删除批次或到期清理会连带删掉整个目录。
+
 ## 界面
 
 顶栏固定五块：**快速生成 · 短剧 · 生图 · 小说 · 资产库**，右侧是 GPU 状态胶囊（点开看显存 / 运行时长 / 估算费用，并启停 pod）、设置与退出；窄屏收进「菜单」。登录后进入上次停留的页签。
 
-- **快速生成**：提示词编辑器 + 参考素材 + 折叠的参数面板；「开始生成」在底部粘性操作栏，滚到哪都看得到，`Ctrl / ⌘ + Enter` 也能提交。任务队列显示提示词摘要、阶段进度和取消按钮。
+- **快速生成**：提示词编辑器 + 参考素材 + 折叠的参数面板；「开始生成」在底部粘性操作栏，滚到哪都看得到，`Ctrl / ⌘ + Enter` 也能提交。任务队列显示提示词摘要、阶段进度和取消按钮。顶部可切到「多条分镜」：分镜卡片列表（提示词 / 时长 / 种子 / 每条独立参考图）共用一个画幅与画质面板，一次提交后台顺序逐镜生成；右侧「分镜记录」保存每一批的提示词、参考图和成片，可取消、重试未完成镜头、换种子重试、复制回编辑器或删除。服务重启后批次显示「已中断」，不会自动唤醒 GPU。
 - **短剧**：项目列表与项目工作区分离。列表页管资产库、新建项目和历史项目；点开项目进入独立工作区，只显示当前阶段。顶部阶段条可回看已完成阶段（只读），未来的阶段锁定；底部粘性操作栏给出下一步按钮，以及不能点的原因（缺图、缺提示词、还有镜头没回传…）。
 - **生图**：独立页面 `/images`，左侧写提示词和参数，右侧显示生图 GPU、当前队列和历史画廊（详见下面的[生图工作台](#生图工作台)）。
 - **资产库**：独立页面 `/assets`，顶栏可返回工作台。
@@ -46,6 +49,8 @@
    **画面风格**是全片锁定的：选「真人电影感 / 3D 国漫仙侠 / 厚涂国漫 / 日系动画」之一，风格描述会同时写进拆镜提示词、每张资产图提示词和每个镜头提示词，并配一组负向提示词（选真人就压动漫/CG，选 3D 就压真实皮肤）。负向提示词只在 `IMAGE_CFG > 1` 时参与采样（cfg=1 时 ComfyUI 会整条跳过无条件分支），所以默认配置是不挂 Lightning LoRA、30 步 / cfg 3.5，负向词真正生效，代价是单张图比 4 步快速稿慢一个数量级；想换回快速稿就把 `IMAGE_LORA` 设成 Lightning 文件名并配 `IMAGE_STEPS=4` / `IMAGE_CFG=1`，此时负向词会重新变成摆设。「智能」表示让拆镜模型自己决定。风格可以在工作区头部随时改，但**已生成的资产图不会自动重画**，需要重新生图；直接改风格文本等于自定义风格，预设会被清掉。资产卡片里展开「最终生图提示词（含画面风格）」，可以看到实际提交给 Qwen 的完整提示词和对应的负向提示词。场景名统一用「地点-时段」（如「客厅-夜」），全片同名即复用同一张场景图。
 
    拆镜模型返回的 `style` **只允许写画风 / 媒介 / 质感 / 色调 / 镜头语言**，不会把服装、场景、时代、时段或景别写进去——「青灰官服、木构街署、晨光斜洒」这类内容属于造型或镜头描述，写进 `style` 会被拼到每一张资产图上（现代办公室也会被画成古装）。衣装变化请用角色的[造型](#角色造型同一角色多套服装)，场景和时间请写进镜头自己的画面描述。
+
+   **AI 素材图比例**：新建弹窗的「高级设置」里可以分别给**角色定妆照 / 场景图 / 道具图**选比例，默认 2:3（1056×1584）、3:2（1536×1024）、1:1（1024×1024），每个下拉都带 16:9（1536×864）。自动模式读同一组设置；手动项目在「② 资产」阶段还能改，选完立即保存。比例只影响 AI 生成的**素材参考图**，不改变成片画幅；已生成的图不会被重画，队列里还没开始的任务按执行时的设置生成。
 3. **① 分镜**：逐镜改画面描述 / 时长 / 景别 / 机位 / 运镜 / 接上一镜 / 表演情绪 / 台词 / 说话人 / 环境声 / 种子，可增删排序；总时长超上限标红。镜头默认收起，点「展开」编辑，避免一屏堆满输入框。景别、机位、运镜、接法是**受控词表**（下拉选择）；模型返回的同义词会归一（`medium close-up`→中近景、`dolly in`→推近），认不出的原文保留并标「非标准」，不会静默丢失。运镜会写进最终提示词的 `=== SPEC ===`（`Shot:`），情绪写进 `=== CONTENT ===` 的 `Performance tone:` 和 `=== SHOT 1 ===` 的阶段行；接法决定下一镜是末帧开画还是用参考视频承接。生成分镜时模型会先按场景节拍重组剧情，并要求每镜写清起幅/落幅、保持人物轴线和视线方向、对话优先正反打。解析阶段还会检查衔接：换场景却标成「连续」会自动改为「切」，相邻硬切景别和机位完全相同会在项目顶部提示剪辑点可能生硬。
 4. **② 资产**：给每个资产补图，或点「从我的资产选择」把 R2 素材库里的图复制进项目资产库；缺图时主按钮禁用并列出缺哪几个，也可「跳过缺失」。上传会自动在资产库建记录并建立映射。角色有多套造型时卡片上会多出造型页签，图片、采用和提示词都按造型分开（见下面的[角色造型](#角色造型同一角色多套服装)）。配了生图 GPU 的话，每项还有「AI 生图 / AI 重生」，一次「AI 补齐缺图」会把清单里缺的部分排进队列（详见[生图 GPU](#生图-gpuqwen-image-资产图片)）。
 5. **③ 提示词**：点「生成全部提示词」或单镜「重新生成」。平台按 `<Subject N>` / `<Picture N>` 组装八段式 H3 提示词：`=== SPEC ===`、`=== SUBJECT DEFINITIONS ===`、`=== CONTENT ===`、`=== RETENTION ===`、`=== STYLE ===`、`=== SHOT 1 (0.0–Ns) ===`、`=== SOUND ===`、`=== HARD CONSTRAINTS ===`，编号与本镜参考图来自同一次解析，不会错位。描述全用英文，只有 `<d>[Chinese] …</d>` 里是中文台词，最后一行固定「除了角色台词外，不许有中文」。配置了导演模型（`DEEPSEEK_API_KEY`）时，导演稿负责 summary / look / 主体英文属性 / 2–8 个连续时间阶段和每句台词的时间窗（一镜一次连续生成，不是镜内切镜）；没有导演稿或导演失败时回退模板，结构仍是新的八段，但源文本可能保留中文。提示词最长 8000 字符，超长时先压缩描述，`=== SOUND ===` 和 `=== HARD CONSTRAINTS ===` 不会被截掉。提示词作为记录保存，可直接手改；可在提示词框上方点「插入八段式结构」拿到一份可编辑骨架。改分镜文字或时长会标「可能过期」，但不拦下一步；改资产侧——造型描述、采用的定妆图/场景主图、本镜造型或换绑资产——已保存的自动/导演提示词会立刻就地重建，不用再点一次生成（旧版导演稿会先保留现有提示词，等下次重新生成提示词再换新稿；手改过的提示词和已回传视频的镜头不动，仍显示「可能过期」）。镜头提示词里的服装/场景文字只来自资产卡片里可编辑的「造型描述」，与「最终生图提示词」是两回事：换图或改生图提示词都不会动镜头提示词。发现少图可以点「← 返回补图」退回资产阶段，补完再确认回来。
@@ -86,7 +91,7 @@
 - 内置分类：仙子、古风、现代都市、民国、校园、职场、武侠、赛博朋克、礼服、奇幻；也可以「＋ 新建分类」添加自己的分类（名称 + 关键词提示，最多 50 个，可删除）。自定义分类只影响之后的新任务。
 - 点「随机创作提示词」会用 `DEEPSEEK_API_KEY` 让模型结合角色名 / 描述 / 已有造型和分类关键词写一套新的服装、发型、妆容、配饰，回填可编辑的「造型标签 / 造型描述 / 生成提示词」；每次结果都不同，可以反复重掷。没有配 LLM 时按钮禁用，但仍可手写提示词生成。
 - 参考图默认取默认造型里最新的六视图角色板，其次默认造型最新图，也可以从该角色现有图片里另选一张。角色还没有图片时不能生成，先上传定妆图。
-- 生成走 **Qwen-Image-Edit 2509**（同一张脸、只换装），输出 **1056×1584 的 2×3 六视图角色板**；和项目资产生图共用同一个 GPU 串行门，不会同时跑两张图。生图空闲检查也把换装任务算作忙碌，不会中途停 pod。
+- 生成走 **Qwen-Image-Edit 2509**（同一张脸、只换装），默认输出 **1056×1584 的 2×3 六视图角色板**；面板里的「输出尺寸」可以换成 16:9 等其它比例（非 2:3 时六视图排版可能被裁切）。和项目资产生图共用同一个 GPU 串行门，不会同时跑两张图。生图空闲检查也把换装任务算作忙碌，不会中途停 pod。
 - 结果先落在 `characters/.tmp/` **只做预览**：满意后点「保存到角色文件夹」，才会创建/复用造型并把图片写进该角色的可读目录；「重新生成」或「丢弃」不会留下记录。预览默认保留 24 小时，重启后清空。
 - 保存时造型标签不能为空或「默认」，否则回退到分类名——换装图永远不会写进默认造型；每个造型最多 `CHARACTER_IMAGES_MAX`（默认 6）张图，保存前就会检查，超限提示换标签或删旧图。任务状态为 `queued / running / done / failed / cancelled / saved`，失败信息显示在面板里。
 
@@ -148,7 +153,7 @@ BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/smoke.mjs
 BASE_URL=http://127.0.0.1:3100 PASSWORD=test1234 node scripts/drama-smoke.mjs
 ```
 
-打开 <http://127.0.0.1:3100>，输入 `test1234`。单镜冒烟走完登录 → 上传 → 提交 → 等完成 → 下载；如果配置了生图（`IMAGE_COMFY_URL` 或 RunPod，且生图工作流可读），还会提交一张 512×512、1 步的图，校验 PNG 头后删除，配置了编辑工作流时再跑一张参考图任务。短剧冒烟先走手动工作台：建资产 → 上传 → 拆镜 → 确认分镜 → 生成提示词 → 手改提示词 → 确认到生成视频 → 验证手动模式拒绝自动开始；有 ffmpeg 时会先验证「一次生成全部镜头」不自动合成、单镜重新生成只改目标镜头且换种子、清理生成结果，然后生成小型测试 mp4，继续验证逐镜上传（错误画幅 / 时长被拒、替换、删除）、合成成片是否可播放、重新编辑，以及自动模式的逐镜生成与拼接。
+打开 <http://127.0.0.1:3100>，输入 `test1234`。单镜冒烟走完登录 → 上传 → 提交 → 等完成 → 下载；如果配置了生图（`IMAGE_COMFY_URL` 或 RunPod，且生图工作流可读），还会提交一张 512×512、1 步的图，校验 PNG 头后删除，配置了编辑工作流时再跑一张参考图任务。分镜批次冒烟提交 2 镜（第一镜带 1 张暂存参考图），校验逐镜成片、暂存参考图、记录列表和删除后 404，再提交一批「取消 → 换种子重试」，确认重试的批次能完整跑完（旧队列槽位不会覆盖重试结果）。短剧冒烟先走手动工作台：建资产 → 上传 → 拆镜 → 确认分镜 → 生成提示词 → 手改提示词 → 确认到生成视频 → 验证手动模式拒绝自动开始；有 ffmpeg 时会先验证「一次生成全部镜头」不自动合成、单镜重新生成只改目标镜头且换种子、清理生成结果，然后生成小型测试 mp4，继续验证逐镜上传（错误画幅 / 时长被拒、替换、删除）、合成成片是否可播放、重新编辑，以及自动模式的逐镜生成与拼接。
 
 本地跑视频上传校验、平台生成与合成需要 `ffmpeg` 和 `ffprobe` 在 PATH 里（或设置 `FFMPEG_BIN`/`FFPROBE_BIN`）。没有 ffmpeg 时短剧冒烟会跳过平台批量生成、单镜重做、视频上传与合成部分，手动工作台和编辑接口仍会检查。
 
@@ -315,6 +320,15 @@ IMAGE_POD_ID=<pod-id>
 | `MAX_TOTAL_UPLOAD_MB` | 否 | `150` | 单条任务素材合计上限 |
 | `MAX_QUEUE` | 否 | `5` | 排队上限 |
 | `JOB_MAX_RUNTIME_MS` | 否 | `1200000` | 单条任务生成超时（20 分钟） |
+| `SHOT_BATCH_MAX_SHOTS` | 否 | `12` | 一个分镜批次最多几条分镜 |
+| `SHOT_BATCH_MAX_TOTAL_REFS` | 否 | `60` | 整批参考图张数上限 |
+| `SHOT_BATCH_MAX_REF_MB` | 否 | `300` | 整批参考图字节上限（提交时全部复制到批次目录） |
+| `SHOT_BATCH_MAX_PROMPT_CHARS` | 否 | `8000` | 单条分镜提示词长度上限 |
+| `SHOT_BATCH_SHOT_MAX_RUNTIME_MS` | 否 | `1200000` | 单镜生成超时（20 分钟） |
+| `SHOT_BATCH_MAX_RUNTIME_MS` | 否 | `14400000` | 整批生成超时（4 小时），超时后剩余镜头标记失败 |
+| `SHOT_BATCH_MAX_CONSECUTIVE_FAILURES` | 否 | `3` | 连续失败多少镜后提前停止，避免 pod 异常时空烧 GPU |
+| `SHOT_BATCH_MAX_BATCHES` | 否 | `30` | 保留多少个终态批次（进行中的永远保留） |
+| `SHOT_BATCH_TTL_DAYS` | 否 | `30` | 终态批次保留天数，过期随每小时清扫删除 |
 | `POD_WAKE_TIMEOUT_MS` | 否 | `1200000` | 等 GPU 就绪的超时 |
 | `COMFY_POLL_MS` | 否 | `3000` | 轮询 `/history` 的间隔 |
 | `POD_HOURLY_USD` | 否 | `0.89` | 只用于页面估算，不影响计费 |
@@ -505,6 +519,14 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | DELETE | `/api/jobs/:id` | 删除已完成 / 失败 / 已取消的任务记录及本机成片（R2 素材库副本保留）；运行中返回 409 |
 | GET | `/api/jobs/:id/stream` | 成片（浏览器内播放） |
 | GET | `/api/jobs/:id/result` | 成片（附件下载） |
+| GET | `/api/shot-batches?limit=30` | 分镜批次摘要列表（新→旧）：`{enabled, active, total, batches}`；摘要不含提示词全文 |
+| POST | `/api/shot-batches` | `{title?, params, shots:[{prompt, duration, seed, images[]}]}` → 202 `{batch}`；整批占一个队列位，队列满 429 |
+| GET | `/api/shot-batches/:id` | 批次详情：完整提示词、参考图地址、逐镜状态与成片地址 |
+| GET | `/api/shot-batches/:id/shots/:sid/file` | 分镜成片；`?download=1` 为附件 |
+| GET | `/api/shot-batches/:id/shots/:sid/refs/:rid` | 提交时暂存的参考图（批次删除前一直可读） |
+| POST | `/api/shot-batches/:id/cancel` | 取消批次，已完成镜头保留 |
+| POST | `/api/shot-batches/:id/retry` | `{shotIds?, reseed?}` → 202；只重置可重试镜头，参考图缺失 409 |
+| DELETE | `/api/shot-batches/:id` | 删除批次记录、参考图与成片；运行中 409 |
 | GET | `/api/look-categories` | 换装分类：内置 10 个 + 自定义（自定义项带 `custom: true`） |
 | POST | `/api/look-categories` | `{label, hint?}` → 201 `{category}`；与内置/自定义同名 409，自定义最多 50 个 |
 | DELETE | `/api/look-categories/:id` | 删除自定义分类；内置分类返回 400 |
@@ -520,18 +542,18 @@ pod 停着的时候前端不发 `/api/pod/stats`（`/api/pod` 的状态不是 `r
 | GET | `/api/characters/:id/audios/:file` | 参考音频试听（需登录，按扩展名设 `Content-Type`） |
 | GET | `/api/characters/:id/look-jobs` | `{enabled, jobs}`：该角色的换装任务（内存态，含 `status` / `previewUrl` / 保存结果） |
 | POST | `/api/characters/:id/look-prompt` | `{categoryId, extra?}` → LLM 生成的 `{variantLabel, description, prompt}`；未配置 LLM 503，每 IP 20 次/小时 |
-| POST | `/api/characters/:id/look-jobs` | `{categoryId, prompt, variantLabel?, description?, referenceImageId?}` → 202 `{job}`；参考图缺省自动选角色板，编辑工作流未配置 503 |
+| POST | `/api/characters/:id/look-jobs` | `{categoryId, prompt, variantLabel?, description?, referenceImageId?, width?, height?}` → 202 `{job}`；参考图缺省自动选角色板，编辑工作流未配置 503；`width`/`height` 要成对给（256–2048，对齐 16 的倍数），缺省 1056×1584 |
 | GET | `/api/characters/:id/look-jobs/:jobId/preview` | 预览 PNG（`Cache-Control: no-store`），只对 `done` 任务有效 |
 | POST | `/api/characters/:id/look-jobs/:jobId/save` | 保存到角色造型 → `{job, character}`；空/默认标签回退分类名，每造型满 6 张 409 |
 | DELETE | `/api/characters/:id/look-jobs/:jobId` | 取消或丢弃任务并删预览；已保存任务 409 |
 | GET | `/api/drama/projects` | 项目摘要列表（含 `mode` / `stage` / `pacing` / `estimatedSeconds`）；摘要不含镜头数组，镜头数看 `progress.total` |
-| POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, pacing?, storyboard?}`；`pacing` 为 `舒缓` / `标准` / `紧凑`（默认标准）。`targetSeconds` 仅为旧版兼容硬上限，不再作为提示词目标 |
+| POST | `/api/drama/projects` | `{story, characterIds, params?, mode?, pacing?, storyboard?, imageSizes?}`；`pacing` 为 `舒缓` / `标准` / `紧凑`（默认标准）。`imageSizes` 按素材类型给 AI 素材图尺寸：`{character?, scene?, prop?: {width, height}}`，缺省 `null` 表示用内置默认（角色 1056×1584、场景 1536×1024、道具 1024×1024）。`targetSeconds` 仅为旧版兼容硬上限，不再作为提示词目标 |
 | GET | `/api/drama/projects/:id` | 完整项目、镜头（含 `characterVariants`）、资产清单（角色含 `variants`）、提示词记录、进度 |
-| PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled） |
+| PATCH | `/api/drama/projects/:id` | 改标题/参数/镜头/最终提示词（仅 draft/paused/failed/canceled）；`imageSizes` 按类型合并（只传一个类型不影响另外两个），单个类型传 `null` 恢复该类型默认，整块 `null` 全部恢复默认 |
 | PATCH | `/api/drama/projects/:id/asset-plan` | `{subjectKey, libraryId, variantId?}` 映射资产库记录；`{subjectKey, approvedImageId, variantId?}` 采用定妆图 / 场景主图；`{subjectKey, description, variantId?}` 修改写进镜头提示词的造型/场景描述（命名造型同步到素材库，其余只改本项目）；`{subjectKey, promptOverride, variantId?}` 保存该资产（或该造型）的自定义生图提示词（空串恢复自动）；`{subjectKey, variantId?, referenceImageId}` 设置造型参考图（空串 = 自动、`none` = 关闭、图片 id = 固定）；`variantId` 缺省为默认造型。改描述、采用图或换绑后，已生成的自动/导演提示词会就地重建（手改过的和已回传视频的镜头不动） |
 | POST | `/api/drama/projects/:id/prompts` | `{shotId?, force?, allowLocked?}` 按 `<Subject N>` / `<Picture N>` 生成并保存每镜八段式最终提示词（≤8000 字符；导演稿按新模板重写，旧版导演稿自动失效）；已有视频的镜头锁定（单镜请求返回 409，批量请求跳过）。单镜请求带 `allowLocked: true` 可绕过锁定（检查视频页改时长后重写提示词用）：提示词被覆盖，现有视频保留并标 `videoStale`；批量请求忽略该参数 |
 | GET | `/api/drama/projects/:id/asset-images` | `{enabled, tasks}`：本项目的生图队列（内存态） |
-| POST | `/api/drama/projects/:id/asset-images` | `{subjectKeys?, force?}` 排队生成资产图；`subjectKeys` 支持 `character:名字::造型标签`（普通 key = 默认造型）；不给 `subjectKeys` 就是补齐缺图，返回 202 |
+| POST | `/api/drama/projects/:id/asset-images` | `{subjectKeys?, force?}` 排队生成资产图；`subjectKeys` 支持 `character:名字::造型标签`（普通 key = 默认造型）；不给 `subjectKeys` 就是补齐缺图，返回 202。尺寸在任务真正执行时读项目的 `imageSizes`（按角色 / 场景 / 道具），没有设置就用内置默认 |
 | POST | `/api/image/tasks/:id/cancel` | 取消排队中 / 生成中的单张图 |
 | GET | `/api/image/pod` | 生图 GPU 状态、运行时长、估算费用 |
 | POST | `/api/image/pod/start` · `/stop` | 启动 / 释放生图 pod（外部模式返回 400）；有生图任务时停止返回 409，带 `{force:true}` 强制 |
@@ -588,6 +610,9 @@ src/server.js        启动、路由、上传、鉴权中间件
 src/auth.js          共享密码、HMAC cookie、Origin 校验、限流
 src/lib/workflow.js  按任务重建 API 图（核心）+ 不变量校验
 src/lib/jobs.js      单并发队列、状态机、持久化、恢复
+src/lib/media-refs.js 素材 id 解析（R2 资产优先，其次本地上传），单条与批次共用
+src/lib/shot-batches.js 分镜批次记录：校验、参考图暂存、持久化、取消/重试/删除/清理
+src/lib/shot-batch-runner.js 批次执行器：唤醒一次 GPU，逐镜上传参考图、生成、落片
 src/lib/comfy.js     ComfyUI HTTP 客户端（上传/提交/历史/取片）
 src/lib/r2.js        R2 客户端（签名 URL、HEAD、GET/PUT/COPY/DELETE）
 src/lib/assets.js    素材库元数据 + 文件夹/移动 + 提交后校验 + 成片归档
@@ -609,14 +634,17 @@ src/lib/ffmpeg.js      ffprobe 探测、concat-copy、归一化重编（spawn、
 src/lib/image-workflow.js  按 class_type 改写 Qwen 生图 API 图（纯函数）
 src/lib/image-gen.js   生图 pod 的 Comfy 客户端：唤醒、提交、轮询、取图
 src/lib/image-gate.js  单 GPU 串行门（项目资产图与换装生成共用一个 ComfyUI）
+src/lib/image-sizes.js 生图尺寸：256–2048 夹取/对齐 16、素材与换装尺寸校验
 src/lib/asset-images.js 资产图队列 + 提示词模板（六视图 / 场景 / 道具）
 src/lib/look-categories.js 换装分类：内置 10 类 + 自定义分类持久化
 src/lib/look-studio.js 换装生成：LLM 提示词、参考图编辑任务、预览/保存/丢弃
 src/lib/image-studio.js 生图工作台：批量种子、任务队列、参考图 staging、画廊持久化/清理
-public/              单页前端（lib.js 共用工具，drama.js 短剧页签，
+public/              单页前端（lib.js 共用工具，upload.js 上传/Fallback，
+                     shot-batch.js + shot-batch-ui.js + shot-batch.css 多条分镜，drama.js 短剧页签，
                      variant-ui.js 造型分组/镜头下拉纯函数，
                      look-studio-ui.js 角色文件夹/换装面板纯函数，
                      novel.html / novel.js / novel.css 小说工作台，
+                     image-sizes.js 比例预设/素材尺寸下拉纯函数，
                      images.html / images.js / images-ui.js / images.css 生图工作台）
 workflows/           api-base.json（已验证的 26 节点 API 图）、三个 pod 创建 payload、
                      qwen-image-2512-api.json（文生图 API 图）、

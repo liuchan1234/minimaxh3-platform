@@ -204,6 +204,116 @@ check('成片可预览（inline）', stream.status === 200 && !String(stream.hea
 const bad = await json('/api/jobs/00000000-0000-0000-0000-000000000000');
 check('未知任务返回 404', bad.status === 404);
 
+// ---------------------------------------------------------------- shot batch
+
+async function waitBatch(id, timeout = 180_000) {
+  const until = Date.now() + timeout;
+  let last = null;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const res = await json(`/api/shot-batches/${id}`);
+    last = res.data.batch ?? last;
+    if (last && !['queued', 'running'].includes(last.status)) return last;
+  }
+  return last;
+}
+
+if (!platform.data.shotBatch?.enabled) {
+  console.log('SKIP  分镜批次未启用，跳过多条分镜冒烟');
+} else {
+  const batchSubmit = await json('/api/shot-batches', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: '冒烟批次',
+      params: { steps: 4 },
+      shots: [
+        { prompt: '第 1 镜：雨夜街头', duration: 2, seed: 'random', images: [upload.data.uploadId] },
+        { prompt: '第 2 镜：推门进屋', duration: 3, seed: 7, images: [] }
+      ]
+    })
+  });
+  const batchId = batchSubmit.data.batch?.id;
+  check('提交分镜批次', batchSubmit.status === 202 && Boolean(batchId), `status=${batchSubmit.status}`);
+  check('批次按镜头数计进度', batchSubmit.data.batch?.progress?.total === 2);
+
+  if (batchId) {
+    const batch = await waitBatch(batchId);
+    check('分镜批次到达终态', batch && !['queued', 'running'].includes(batch.status), `status=${batch?.status} ${batch?.error ?? ''}`);
+    check('分镜批次全部成功', batch?.status === 'done');
+    check('逐镜完成', batch?.shots?.every((shot) => shot.status === 'done'));
+
+    const list = await json('/api/shot-batches?limit=10');
+    check('分镜记录列表可读', list.status === 200 && list.data.batches?.some((item) => item.id === batchId));
+
+    const first = batch?.shots?.[0];
+    if (first) {
+      const file = await call(`/api/shot-batches/${batchId}/shots/${first.id}/file`);
+      const bytes = Buffer.from(await file.arrayBuffer());
+      check('分镜成片可下载', file.status === 200 && bytes.length > 0, `${bytes.length} bytes`);
+      check('分镜成片是 mp4', bytes.subarray(4, 8).toString('latin1') === 'ftyp');
+
+      const refId = first.refs?.[0]?.id;
+      if (refId) {
+        const ref = await call(`/api/shot-batches/${batchId}/shots/${first.id}/refs/${refId}`);
+        const refBytes = Buffer.from(await ref.arrayBuffer());
+        check('暂存参考图可读', ref.status === 200 && refBytes.subarray(0, 8).equals(PNG_MAGIC));
+      } else {
+        check('批次详情包含参考图', false, '缺少 refs');
+      }
+    }
+
+    const invalid = await json('/api/shot-batches', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shots: [{ prompt: '   ' }] })
+    });
+    check('空提示词被拒绝', invalid.status === 400, `status=${invalid.status}`);
+
+    const removed = await json(`/api/shot-batches/${batchId}`, { method: 'DELETE' });
+    check('删除分镜批次', removed.status === 200 && removed.data.ok === true);
+    const gone = await json(`/api/shot-batches/${batchId}`);
+    check('删除后批次返回 404', gone.status === 404);
+  }
+
+  // Cancel -> retry: the reset batch must run again even while the old queue
+  // slot is still unwinding (a stale runner must never clobber the retry).
+  const raceSubmit = await json('/api/shot-batches', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: '取消重试',
+      shots: [
+        { prompt: '取消后重试 1', duration: 2, seed: 'random' },
+        { prompt: '取消后重试 2', duration: 2, seed: 'random' }
+      ]
+    })
+  });
+  const raceId = raceSubmit.data.batch?.id;
+  check('提交取消重试批次', raceSubmit.status === 202 && Boolean(raceId), `status=${raceSubmit.status}`);
+  if (raceId) {
+    await json(`/api/shot-batches/${raceId}/cancel`, { method: 'POST' });
+    const retry = await json(`/api/shot-batches/${raceId}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reseed: true })
+    });
+    if (retry.status === 202) {
+      const retried = await waitBatch(raceId);
+      check(
+        '取消后重试全部成功',
+        retried?.status === 'done' && retried.shots.every((shot) => shot.status === 'done'),
+        `status=${retried?.status} ${retried?.error ?? ''}`
+      );
+    } else {
+      // Lost the race: the batch finished before the cancel landed.
+      check('取消后重试返回 202 或 409', retry.status === 409, `status=${retry.status}`);
+    }
+    const raceGone = await json(`/api/shot-batches/${raceId}`, { method: 'DELETE' });
+    check('删除取消重试批次', raceGone.status === 200, `status=${raceGone.status}`);
+  }
+}
+
 await call('/api/logout', { method: 'POST' });
 
 console.log(failures ? `\n${failures} 项失败` : '\n全部通过');

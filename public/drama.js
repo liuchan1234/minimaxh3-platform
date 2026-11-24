@@ -40,6 +40,14 @@ import {
   jobRows,
   referenceChoices
 } from './look-studio-ui.js';
+import {
+  ASSET_SIZE_KINDS,
+  IMAGE_KIND_DEFAULT,
+  SIZE_DEFAULT_VALUE,
+  imageSizeOptions,
+  imageSizeValue,
+  parseImageSizeValue
+} from './image-sizes.js';
 
 const $ = (id) => document.getElementById(id);
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
@@ -137,6 +145,7 @@ const state = {
     variantLabel: '',
     description: '',
     referenceImageId: '',
+    size: SIZE_DEFAULT_VALUE,
     error: '',
     busy: ''
   }
@@ -480,6 +489,7 @@ function applyConfig() {
 
   $('char-file-hint').textContent = imageHint();
   populateStyles();
+  populateAssetSizeSelects();
   populatePacings();
   syncCreateMode();
 }
@@ -542,6 +552,33 @@ function populateStyles() {
   fillStyleSelect($('drama-style'));
   fillStyleSelect($('detail-style'));
   renderStyleHint();
+}
+
+// ------------------------------------------------------------------ asset image sizes
+
+const SIZE_SELECT_IDS = {
+  character: 'drama-size-character',
+  scene: 'drama-size-scene',
+  prop: 'drama-size-prop'
+};
+
+function sizeOptionsHtml(kind, value) {
+  return imageSizeOptions({ kind, value, defaultText: '默认' })
+    .map((option) => `<option value="${escapeHtml(option.value)}"${option.selected ? ' selected' : ''}>${escapeHtml(option.label)}</option>`)
+    .join('');
+}
+
+/** Fill the create dialog's per-kind selects without dropping the user's pick. */
+function populateAssetSizeSelects() {
+  for (const kind of ASSET_SIZE_KINDS) {
+    const select = $(SIZE_SELECT_IDS[kind]);
+    if (!select) continue;
+    select.innerHTML = sizeOptionsHtml(kind, select.value || SIZE_DEFAULT_VALUE);
+  }
+}
+
+function readSizeSelect(kind) {
+  return parseImageSizeValue($(SIZE_SELECT_IDS[kind])?.value);
 }
 
 function renderStyleHint() {
@@ -610,6 +647,45 @@ async function saveStyle() {
     await reloadProjectsOnly();
   } catch (err) {
     showDetailError(err.message);
+  }
+}
+
+// Per-kind AI image size. Generation reads the project at run time, so a change
+// affects queued-but-not-started images; finished images are never redrawn.
+function assetSizeControls(project, readOnly = false) {
+  const disabled = readOnly || !editable(project) ? ' disabled' : '';
+  const rows = ASSET_SIZE_KINDS.map((kind) => {
+    const def = IMAGE_KIND_DEFAULT[kind];
+    const value = imageSizeValue(project.imageSizes?.[kind] ?? null, kind);
+    return `
+      <label class="field">
+        <span>${escapeHtml(def.label)}比例</span>
+        <select data-asset-size="${kind}"${disabled}>${sizeOptionsHtml(kind, value)}</select>
+      </label>
+    `;
+  }).join('');
+  return `<div class="param-grid">${rows}</div>
+    <p class="muted tiny">只影响之后生成的素材图；已生成的图不会重画。</p>`;
+}
+
+async function saveAssetSize(kind, value) {
+  const project = state.current;
+  if (!project || !editable(project)) return;
+  const imageSizes = {
+    ...(project.imageSizes ?? {}),
+    [kind]: parseImageSizeValue(value)
+  };
+  try {
+    const updated = await api(`/api/drama/projects/${project.id}`, {
+      method: 'PATCH',
+      body: { imageSizes }
+    });
+    applyProject(updated);
+    toast('素材图比例已更新；只影响之后生成的图');
+    await reloadProjectsOnly();
+  } catch (err) {
+    showDetailError(err.message);
+    renderStage(state.current, { force: true });
   }
 }
 
@@ -813,6 +889,10 @@ function lookStudioHtml(character) {
         <option value="${escapeHtml(option.value)}"${option.value === selectedId ? ' selected' : ''}>${escapeHtml(option.label)}</option>
       `).join('')
     : '<option value="">（分类加载中）</option>';
+  const lookSize = parseImageSizeValue(look.size) ?? IMAGE_KIND_DEFAULT.character;
+  const sizeOptions = imageSizeOptions({ kind: 'character', value: look.size })
+    .map((option) => `<option value="${escapeHtml(option.value)}"${option.selected ? ' selected' : ''}>${escapeHtml(option.label)}</option>`)
+    .join('');
 
   return `
     <div class="look-studio" data-look-for="${escapeHtml(id)}">
@@ -837,6 +917,10 @@ function lookStudioHtml(character) {
       <label class="look-field">生成提示词
         <textarea rows="3" maxlength="1000" data-look-prompt placeholder="服装、发型、妆容、配饰、颜色……">${escapeHtml(look.prompt)}</textarea>
       </label>
+      <label class="look-field">输出尺寸
+        <select data-look-size>${sizeOptions}</select>
+      </label>
+      <p class="muted tiny">非 2:3 尺寸可能裁切六视图排版。</p>
       <div class="look-refs">
         <span class="muted tiny">参考图（优先角色板）</span>
         ${choices.length
@@ -851,7 +935,7 @@ function lookStudioHtml(character) {
       </div>
       <div class="look-actions">
         <button class="btn sm" type="button" data-look-generate${canGenerate ? '' : ' disabled'}>${look.busy === 'generate' ? '提交中…' : '生成预览'}</button>
-        <span class="muted tiny">六视图角色板 · 1056×1584 · 确认后再保存</span>
+        <span class="muted tiny">六视图角色板 · ${lookSize.width}×${lookSize.height} · 确认后再保存</span>
       </div>
       <p class="error" data-look-error>${escapeHtml(look.error)}</p>
       <div class="look-job-list" data-look-jobs>${lookJobsHtml()}</div>
@@ -972,6 +1056,7 @@ async function openLookStudio(id) {
       variantLabel: '',
       description: '',
       referenceImageId: '',
+      size: SIZE_DEFAULT_VALUE,
       error: '',
       busy: ''
     });
@@ -1083,6 +1168,7 @@ async function generateLook() {
   look.busy = 'generate';
   look.error = '';
   renderCharacters();
+  const lookSize = parseImageSizeValue(look.size) ?? IMAGE_KIND_DEFAULT.character;
   try {
     const data = await api(`/api/characters/${id}/look-jobs`, {
       method: 'POST',
@@ -1091,7 +1177,9 @@ async function generateLook() {
         prompt: look.prompt,
         variantLabel: look.variantLabel,
         description: look.description,
-        referenceImageId: look.referenceImageId
+        referenceImageId: look.referenceImageId,
+        width: lookSize.width,
+        height: lookSize.height
       }
     });
     if (state.look.characterId === id) {
@@ -1137,6 +1225,8 @@ async function regenerateLook(jobId) {
     if (job.prompt) look.prompt = job.prompt;
     if (job.variantLabel) look.variantLabel = job.variantLabel;
     look.description = job.description ?? look.description;
+    // Re-run with that job's own size, not whatever the select says now.
+    if (job.width && job.height) look.size = imageSizeValue(job, 'character');
   }
   await generateLook();
 }
@@ -1914,7 +2004,7 @@ function renderAssetsStage(project, readOnly) {
     instruction,
     chips,
     extra
-  }) + noGenHint + assetPlanBlock(project, { readOnly }));
+  }) + noGenHint + assetSizeControls(project, readOnly) + assetPlanBlock(project, { readOnly }));
 }
 
 function renderPromptsStage(project, readOnly) {
@@ -2063,7 +2153,7 @@ function renderAutoStage(project) {
         tone: imaged.length < characters.length ? 'warn' : 'ok'
       }],
       auto: true
-    }) + assetPlanBlock(project, { approval: false }));
+    }) + assetSizeControls(project) + assetPlanBlock(project, { approval: false }));
     return;
   }
 
@@ -3525,6 +3615,7 @@ async function deleteProjectFromCard(id) {
 function openCreateDialog() {
   showError('');
   openModal('drama-create-dialog');
+  populateAssetSizeSelects();
   syncCreateMode();
   setTimeout(() => $('drama-story').focus(), 0);
 }
@@ -3559,6 +3650,11 @@ async function createProject() {
         pacing: selectedPacing(),
         stylePreset: $('drama-style').value,
         styleExtra: $('drama-style-extra').value.trim(),
+        imageSizes: {
+          character: readSizeSelect('character'),
+          scene: readSizeSelect('scene'),
+          prop: readSizeSelect('prop')
+        },
         params: {
           aspect_ratio: $('drama-aspect').value,
           megapixels: Number($('drama-megapixels').value),
@@ -3986,6 +4082,13 @@ function bind() {
       renderCharacters();
       return;
     }
+    const size = event.target.closest('[data-look-size]');
+    if (size) {
+      state.look.size = size.value;
+      state.look.error = '';
+      renderCharacters();
+      return;
+    }
     const imageInput = event.target.closest('[data-char-add]');
     const audioInput = event.target.closest('[data-char-audio-add]');
     if (!imageInput && !audioInput) return;
@@ -4409,6 +4512,8 @@ function bind() {
   });
 
   $('detail-assets').addEventListener('change', (event) => {
+    const size = event.target.closest('[data-asset-size]');
+    if (size) return saveAssetSize(size.dataset.assetSize, size.value);
     const reference = event.target.closest('[data-asset-reference]');
     if (reference) {
       return savePlanReference(

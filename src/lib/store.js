@@ -18,6 +18,9 @@ export class Store {
     // Standalone image workbench gallery: kept images plus per-batch staging.
     await fsp.mkdir(path.join(this.dir, 'gallery'), { recursive: true });
     await fsp.mkdir(path.join(this.dir, 'gallery', '.tmp'), { recursive: true });
+    // Multi-shot batches keep their own clips and staged reference images.
+    await fsp.mkdir(path.join(this.dir, 'shot-batches'), { recursive: true });
+    await fsp.mkdir(path.join(this.dir, 'shot-batches', '.tmp'), { recursive: true });
     await this.assertWritable();
   }
 

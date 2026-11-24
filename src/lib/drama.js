@@ -24,6 +24,7 @@ import {
 import { projectStyle, resolveStyle } from './styles.js';
 import { buildEditPromptText, buildSubjectPrompt } from './asset-images.js';
 import { archiveFolderFor } from './drama-archive.js';
+import { normalizeImageSizes } from './image-sizes.js';
 
 const ACTIVE = new Set(['queued', 'running', 'assembling']);
 const EDITABLE = new Set(['draft', 'paused', 'failed', 'canceled']);
@@ -185,6 +186,8 @@ export class DramaManager {
    */
   migrateProject(project) {
     const before = JSON.stringify(project);
+    // Older projects have no per-kind image sizes; null keeps the old defaults.
+    project.imageSizes = normalizeImageSizes(project.imageSizes, { strict: false });
     const assets = Array.isArray(project.characters) ? project.characters : [];
     const assetByName = new Map(
       assets.map((asset) => [`${asset.kind ?? 'character'}:${String(asset.name).toLowerCase()}`, asset])
@@ -869,6 +872,7 @@ export class DramaManager {
       error: project.error ?? null,
       warnings: project.warnings ?? [],
       params: project.params,
+      imageSizes: normalizeImageSizes(project.imageSizes, { strict: false }),
       pacing: project.pacing ?? DEFAULT_PACING,
       estimatedSeconds: project.estimatedSeconds ?? null,
       targetSeconds: project.targetSeconds ?? null,
@@ -910,6 +914,7 @@ export class DramaManager {
     title = '',
     characterIds = [],
     params = {},
+    imageSizes = null,
     storyboard,
     mode = 'auto',
     pacing = DEFAULT_PACING,
@@ -998,6 +1003,7 @@ export class DramaManager {
       jobId: null,
       runNumber: 0,
       params: normalizeProjectParams(params),
+      imageSizes: normalizeImageSizes(imageSizes),
       characterIds: ids,
       characters: snapshot,
       // New projects must accept one still per used character before prompts.
@@ -1061,6 +1067,23 @@ export class DramaManager {
       project.styleExtra = '';
     }
     if (patch.params !== undefined) project.params = normalizeProjectParams({ ...project.params, ...patch.params });
+    if (patch.imageSizes !== undefined) {
+      // PATCH merges per kind: sending one kind leaves the other two alone,
+      // and an explicit null clears just that kind (whole null resets all).
+      // Normalize into a local first so a 400 leaves the project untouched.
+      let next;
+      if (patch.imageSizes === null) {
+        next = normalizeImageSizes(null);
+      } else if (typeof patch.imageSizes !== 'object' || Array.isArray(patch.imageSizes)) {
+        throw bad(400, '素材图尺寸格式不正确');
+      } else {
+        next = normalizeImageSizes({
+          ...(project.imageSizes ?? {}),
+          ...patch.imageSizes
+        });
+      }
+      project.imageSizes = next;
+    }
 
     if (patch.characterIds !== undefined) {
       if ((project.shots ?? []).some((shot) => shot.status === 'done')) {

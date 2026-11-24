@@ -11,16 +11,12 @@ import {
   qualifySubjectKey
 } from './character-variants.js';
 import { projectStyle } from './styles.js';
+import { DEFAULT_SIZES, normalizeImageSize } from './image-sizes.js';
+
+// Re-exported so existing imports (and tests) keep working.
+export { DEFAULT_SIZES, SHEET_SIZE } from './image-sizes.js';
 
 const KIND_LABEL = { character: '角色', scene: '场景', prop: '道具' };
-
-/** 2x3 sheet: two columns, three rows — heads on top, full bodies below. */
-export const SHEET_SIZE = { width: 1056, height: 1584 };
-export const DEFAULT_SIZES = {
-  sheet: SHEET_SIZE,
-  scene: { width: 1536, height: 1024 },
-  prop: { width: 1024, height: 1024 }
-};
 
 const VIEW_TEXT = {
   head_front: '头部正面',
@@ -249,6 +245,21 @@ const toInt = (value, fallback) => {
   const n = Number(value);
   return Number.isFinite(n) ? Math.round(n) : fallback;
 };
+
+/**
+ * Output size for one asset image. A plan subject's own width/height still win
+ * (the old dead hook), then the project's per-kind choice, then the built-in
+ * default. Read at run time, so prompts/styles/sizes all follow the live project.
+ */
+export function resolveAssetSize(project, subject, isCharacter) {
+  const kind = isCharacter ? 'character' : (subject?.kind === 'prop' ? 'prop' : 'scene');
+  const fallback = DEFAULT_SIZES[isCharacter ? 'sheet' : kind] ?? DEFAULT_SIZES.scene;
+  const chosen = normalizeImageSize(project?.imageSizes?.[kind], { strict: false }) ?? fallback;
+  return {
+    width: toInt(subject?.width, chosen.width),
+    height: toInt(subject?.height, chosen.height)
+  };
+}
 
 /**
  * Queues asset image generation for a project. One task runs at a time: the
@@ -553,7 +564,7 @@ export class AssetImageRunner {
         : basePrompt;
       task.prompt = prompt;
       task.negative = style.negative;
-      const size = DEFAULT_SIZES[isCharacter ? 'sheet' : subject.kind] ?? DEFAULT_SIZES.scene;
+      const size = resolveAssetSize(project, subject, isCharacter);
       task.progress = 25;
 
       const references = reference.image
@@ -567,8 +578,8 @@ export class AssetImageRunner {
       const generate = () => this.imageGen.generate({
         prompt,
         negative: style.negative,
-        width: toInt(subject.width, size.width),
-        height: toInt(subject.height, size.height),
+        width: size.width,
+        height: size.height,
         seed: subject.seed ?? undefined,
         // ImageGen picks the text-to-image or edit step/cfg defaults itself,
         // so reference-based jobs do not inherit the text graph's values.

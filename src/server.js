@@ -42,6 +42,7 @@ import { PromptDirector } from './lib/prompt-director.js';
 import { Ffmpeg, clipProbeError } from './lib/ffmpeg.js';
 import { ImageGate } from './lib/image-gate.js';
 import { ImageGen } from './lib/image-gen.js';
+import { normalizeImageSizes } from './lib/image-sizes.js';
 import { ImageStudio } from './lib/image-studio.js';
 import { JobManager } from './lib/jobs.js';
 import { DeepSeekClient, buildStoryboardMessages } from './lib/llm.js';
@@ -49,8 +50,11 @@ import { LookCategories } from './lib/look-categories.js';
 import { LookStudio } from './lib/look-studio.js';
 import { NovelManager } from './lib/novel.js';
 import { EXTENSIONS, MIME, decodeUploadName, looksLike, safeName } from './lib/media.js';
+import { loadUploadNames, resolveMediaReference } from './lib/media-refs.js';
 import { R2 } from './lib/r2.js';
 import { RunPod } from './lib/runpod.js';
+import { ShotBatchRunner } from './lib/shot-batch-runner.js';
+import { ShotBatchStudio } from './lib/shot-batches.js';
 import { Store } from './lib/store.js';
 import { resolveStyle, styleOptions } from './lib/styles.js';
 import { ASPECT_FALLBACK, LIMITS } from './lib/workflow.js';
@@ -228,6 +232,18 @@ const config = {
     galleryTtlMs: Math.max(1, Number(env.IMAGE_GALLERY_TTL_DAYS ?? 30) || 30) * 86400000,
     maxReferenceBytes: 20 * 1024 * 1024
   },
+  // Quick-page multi-shot batches: one aggregate queue slot, sequential shots.
+  shotBatch: {
+    maxShots: Math.min(12, Math.max(1, Number(env.SHOT_BATCH_MAX_SHOTS ?? 12) || 12)),
+    maxTotalRefs: Math.max(1, Number(env.SHOT_BATCH_MAX_TOTAL_REFS ?? 60) || 60),
+    maxTotalRefBytes: Math.max(1, Number(env.SHOT_BATCH_MAX_REF_MB ?? 300) || 300) * 1024 * 1024,
+    maxPromptChars: Math.max(1000, Number(env.SHOT_BATCH_MAX_PROMPT_CHARS ?? 8000) || 8000),
+    shotMaxRuntimeMs: Math.max(60_000, Number(env.SHOT_BATCH_SHOT_MAX_RUNTIME_MS ?? 20 * 60 * 1000) || 20 * 60 * 1000),
+    maxRuntimeMs: Math.max(60_000, Number(env.SHOT_BATCH_MAX_RUNTIME_MS ?? 4 * 60 * 60 * 1000) || 4 * 60 * 60 * 1000),
+    maxConsecutiveFailures: Math.max(1, Number(env.SHOT_BATCH_MAX_CONSECUTIVE_FAILURES ?? 3) || 3),
+    maxBatches: Math.max(1, Number(env.SHOT_BATCH_MAX_BATCHES ?? 30) || 30),
+    ttlMs: Math.max(1, Number(env.SHOT_BATCH_TTL_DAYS ?? 30) || 30) * 86400000
+  },
   ffmpeg: {
     bin: env.FFMPEG_BIN ?? 'ffmpeg',
     probeBin: env.FFPROBE_BIN ?? 'ffprobe',
@@ -384,12 +400,25 @@ const dramaRunner = new DramaRunner({
   promptDirector
 });
 
+// Multi-shot batches reuse the single video queue: one batch = one job slot.
+const shotBatches = new ShotBatchStudio({
+  store,
+  assets,
+  config: config.shotBatch
+});
+const shotBatchRunner = new ShotBatchRunner({
+  studio: shotBatches,
+  ffmpeg,
+  config: config.shotBatch
+});
+
 const jobs = new JobManager({
   store,
   runpod,
   template,
   assets,
   dramaRunner,
+  shotBatchRunner,
   comfyFactory: (url) => new Comfy(url),
   config: {
     ...config,
@@ -398,6 +427,7 @@ const jobs = new JobManager({
     getPodId: currentPodId
   }
 });
+shotBatches.bindJobs(jobs);
 
 await store.init();
 await characters.init();
@@ -405,6 +435,7 @@ await lookCategories.init();
 await drama.init(); // reconcile projects before jobs.init marks old jobs interrupted
 await assets.init(); // resume may archive a recovered clip, so R2 must be ready first
 await imageStudio.init(); // restore the gallery; never resumes interrupted GPU work
+await shotBatches.init(); // settle batch records before jobs.init starts pumping
 await jobs.init();
 
 const ffmpegAvailable = await ffmpeg.isAvailable();
@@ -669,6 +700,13 @@ app.get('/api/config', requireAuth, (req, res) => {
       maxBatch: config.image.maxBatch,
       maxReferences: config.image.maxReferences,
       maxQueue: config.image.maxQueued
+    },
+    shotBatch: {
+      enabled: true,
+      maxShots: config.shotBatch.maxShots,
+      maxImagesPerShot: LIMITS.images,
+      maxPromptChars: config.shotBatch.maxPromptChars,
+      maxBatches: config.shotBatch.maxBatches
     }
   });
 });
@@ -1124,26 +1162,9 @@ app.post('/api/jobs', requireAuth, async (req, res) => {
     const body = req.body ?? {};
     const { prompt, params = {} } = body;
 
-    const lookupUpload = async (uploadId, kind) => {
-      const files = await fsp.readdir(path.join(config.dataDir, 'uploads'));
-      const match = files.find((f) => f.startsWith(`${uploadId}.`) || f.startsWith(`${path.parse(uploadId).name}.`));
-      if (!match) throw Object.assign(new Error('上传文件不存在或已过期'), { status: 400 });
-      const stat = await fsp.stat(path.join(config.dataDir, 'uploads', match));
-      return { uploadId, storedName: match, originalName: match, kind, size: stat.size };
-    };
-
-    // An id is either a library asset (R2) or a legacy local upload. Assets win,
-    // because a job may mix both when an R2 direct upload fell back to the relay.
-    const resolve = async (id, kind) => {
-      const asset = assets.get(id);
-      if (asset) {
-        if (asset.kind !== kind) {
-          throw Object.assign(new Error('素材类型不符，请刷新素材库'), { status: 400 });
-        }
-        return { assetId: asset.id, key: asset.key, name: asset.name, kind, size: asset.size };
-      }
-      return lookupUpload(id, kind);
-    };
+    // One directory read per request instead of one per id.
+    const uploads = await loadUploadNames(store);
+    const resolve = (id, kind) => resolveMediaReference(id, kind, { assets, store, uploads });
 
     const list = body.assets ?? { images: body.images, audios: body.audios, video: body.video };
     const media = {
@@ -1230,6 +1251,87 @@ app.get('/api/jobs/:id/stream', requireAuth, async (req, res, next) => {
   res.sendFile(file, (err) => {
     if (err) res.status(404).end();
   });
+});
+
+// ---------------------------------------------------------------- shot batches
+
+app.get('/api/shot-batches', requireAuth, (req, res) => {
+  res.json(shotBatches.list({ limit: Number(req.query.limit ?? 30) }));
+});
+
+app.post('/api/shot-batches', requireAuth, async (req, res) => {
+  const limit = jobLimiter(req.ip);
+  if (!limit.ok) return res.status(429).json({ error: '提交过于频繁' });
+  try {
+    const batch = await shotBatches.submit(req.body ?? {});
+    res.status(202).json({ batch });
+  } catch (err) {
+    res.status(err.status ?? 500).json({ error: err.message });
+  }
+});
+
+app.get('/api/shot-batches/:id', requireAuth, (req, res) => {
+  const batch = shotBatches.get(req.params.id);
+  if (!batch) return res.status(404).json({ error: '分镜批次不存在' });
+  res.json({ batch: shotBatches.view(batch, { detail: true }) });
+});
+
+app.get('/api/shot-batches/:id/shots/:sid/file', requireAuth, (req, res) => {
+  const batch = shotBatches.get(req.params.id);
+  const shot = batch?.shots.find((item) => item.id === req.params.sid);
+  if (!batch || !shot?.result) return res.status(404).json({ error: '这一镜还没有成片' });
+  const file = shotBatches.clipPath(batch.id, shot.id);
+  if (!file) return res.status(400).json({ error: '任务参数不正确' });
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  if (req.query.download !== undefined) {
+    res.setHeader('Content-Disposition', `attachment; filename="sb-${batch.id.slice(0, 8)}-${shot.index}.mp4"`);
+  }
+  res.sendFile(file, (err) => {
+    if (err) res.status(404).end();
+  });
+});
+
+app.get('/api/shot-batches/:id/shots/:sid/refs/:rid', requireAuth, (req, res) => {
+  const batch = shotBatches.get(req.params.id);
+  const shot = batch?.shots.find((item) => item.id === req.params.sid);
+  const ref = shot?.refs.find((item) => item.id === req.params.rid);
+  if (!ref) return res.status(404).json({ error: '参考图不存在' });
+  const file = shotBatches.refPath(batch.id, shot.id, ref.storedName);
+  if (!file) return res.status(400).json({ error: '参考图路径不合法' });
+  res.setHeader('Content-Type', MIME[ref.ext] ?? 'application/octet-stream');
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  res.sendFile(file, (err) => {
+    if (err) res.status(404).end();
+  });
+});
+
+app.post('/api/shot-batches/:id/cancel', requireAuth, async (req, res, next) => {
+  try {
+    res.json({ ok: true, batch: await shotBatches.cancel(req.params.id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/shot-batches/:id/retry', requireAuth, async (req, res, next) => {
+  const limit = jobLimiter(req.ip);
+  if (!limit.ok) return res.status(429).json({ error: '提交过于频繁' });
+  try {
+    const batch = await shotBatches.retry(req.params.id, req.body ?? {});
+    res.status(202).json({ ok: true, batch });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/shot-batches/:id', requireAuth, async (req, res, next) => {
+  try {
+    await shotBatches.remove(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ---------------------------------------------------------------- characters
@@ -1490,7 +1592,9 @@ app.post('/api/characters/:id/look-jobs', requireAuth, (req, res, next) => {
       prompt: req.body?.prompt,
       variantLabel: req.body?.variantLabel,
       description: req.body?.description,
-      referenceImageId: req.body?.referenceImageId
+      referenceImageId: req.body?.referenceImageId,
+      width: req.body?.width,
+      height: req.body?.height
     });
     res.status(202).json({ job });
   } catch (err) {
@@ -1635,6 +1739,8 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
   try {
     const body = req.body ?? {};
     const story = String(body.story ?? '');
+    // Validate before the (slow, paid) storyboard call.
+    const imageSizes = normalizeImageSizes(body.imageSizes);
     const targetSeconds = Number(body.targetSeconds) > 0 ? Number(body.targetSeconds) : 0;
     const pacing = normalizePacing(body.pacing);
     const mode = body.mode === 'auto' ? 'auto' : 'manual';
@@ -1690,6 +1796,7 @@ app.post('/api/drama/projects', requireAuth, async (req, res, next) => {
       title: String(body.title ?? '').trim(),
       characterIds: allCharacterIds,
       params: body.params ?? {},
+      imageSizes,
       storyboard,
       mode,
       pacing,
@@ -2498,6 +2605,11 @@ async function sweep() {
     await imageStudio.prune();
   } catch (err) {
     console.error(`[sweep] 生图画廊清理失败：${err.message}`);
+  }
+  try {
+    await shotBatches.prune();
+  } catch (err) {
+    console.error(`[sweep] 分镜记录清理失败：${err.message}`);
   }
 }
 setInterval(sweep, 3600 * 1000).unref();

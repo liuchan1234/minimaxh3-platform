@@ -394,3 +394,58 @@ test('LLM 随机提示词：未配置 503，正常返回解析结果', async () 
   );
   await off.cleanup();
 });
+
+test('换装可以指定输出尺寸，非 16 倍数会归一化', async () => {
+  const { library, store, imageGen, studio, cleanup } = await setup();
+  const character = await library.create({ name: '苏念薇' });
+  await addImage(library, store, character.id, 'ref.png');
+
+  const wide = studio.start(character.id, {
+    categoryId: 'xianxia',
+    prompt: '月白纱裙',
+    width: 1536,
+    height: 864
+  });
+  assert.equal(wide.status, 'queued');
+  assert.equal(wide.width, 1536);
+  assert.equal(wide.height, 864);
+
+  const waitFor = async (id) => {
+    const until = Date.now() + 5000;
+    while (Date.now() < until) {
+      const job = studio.list(character.id).find((item) => item.id === id);
+      if (job && !['queued', 'running'].includes(job.status)) return job;
+      await wait(5);
+    }
+    throw new Error('等待换装任务超时');
+  };
+
+  const done = await waitFor(wide.id);
+  assert.equal(done.status, 'done');
+  assert.equal(done.width, 1536);
+  assert.equal(done.height, 864);
+  assert.equal(imageGen.calls[0].width, 1536);
+  assert.equal(imageGen.calls[0].height, 864);
+
+  const rounded = studio.start(character.id, {
+    categoryId: 'xianxia',
+    prompt: '测试',
+    width: 1000,
+    height: 1000
+  });
+  assert.equal(rounded.width, 1008);
+  assert.equal(rounded.height, 1008);
+  await waitFor(rounded.id);
+  assert.equal(imageGen.calls[1].width, 1008);
+  assert.equal(imageGen.calls[1].height, 1008);
+
+  assert.throws(
+    () => studio.start(character.id, { categoryId: 'xianxia', prompt: '测试', width: 1536 }),
+    (err) => err.status === 400
+  );
+  assert.throws(
+    () => studio.start(character.id, { categoryId: 'xianxia', prompt: '测试', width: 'wide', height: 864 }),
+    (err) => err.status === 400
+  );
+  await cleanup();
+});

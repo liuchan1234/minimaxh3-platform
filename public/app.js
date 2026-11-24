@@ -1,6 +1,8 @@
 import { closeDramaCreateDialog, closeDramaModal, initDrama, refreshDrama, setDramaVisible } from './drama.js';
 import { activeJob, jobRowsForDisplay } from './job-list.js';
 import { api, closeModal, escapeHtml, fmtTime, openModal, toast, topModal, trapFocus } from './lib.js';
+import { closeShotBatchPicker, initShotBatch, setShotBatchPageVisible } from './shot-batch.js';
+import { storeFile, toEntry } from './upload.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -69,8 +71,7 @@ const state = {
   showAllJobs: false,
   podSig: '',
   timer: null,
-  config: { r2: false, resultFolder: '', maxUploadMb: 100 },
-  direct: true,
+  config: { r2: false, resultFolder: '', maxUploadMb: 100, shotBatch: null },
   library: [],
   folders: [],
   pickOpen: false,
@@ -162,6 +163,7 @@ function showView(view) {
     else tab.removeAttribute('aria-current');
   }
   setDramaVisible(drama);
+  setShotBatchPageVisible(!drama);
   closeMenu();
   setGpuOpen(false);
   try { localStorage.setItem('h3-view', state.view); } catch { /* private mode */ }
@@ -218,6 +220,7 @@ async function showApp() {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
   await Promise.all([loadConfig(), loadOptions()]);
+  initShotBatch(state.config);
   renderImagePod();
   await refresh();
   if (state.config.r2) await loadLibrary();
@@ -605,10 +608,11 @@ async function loadConfig() {
       resultFolder: typeof cfg.resultFolder === 'string' ? cfg.resultFolder : '',
       maxUploadMb: cfg.maxUploadMb ?? 100,
       // The GPU popover shows the image pod only when image generation exists.
-      drama: cfg.drama ?? null
+      drama: cfg.drama ?? null,
+      shotBatch: cfg.shotBatch ?? null
     };
   } catch {
-    state.config = { r2: false, resultFolder: '', maxUploadMb: 100, drama: null };
+    state.config = { r2: false, resultFolder: '', maxUploadMb: 100, drama: null, shotBatch: null };
   }
   $('open-library').classList.toggle('hidden', !state.config.r2);
   $('settings').classList.toggle('hidden', !state.config.r2);
@@ -618,16 +622,6 @@ async function loadConfig() {
 }
 
 // ------------------------------------------------------------------ media
-
-const toEntry = (data, kind) => ({
-  kind,
-  name: data.originalName ?? data.name ?? 'file',
-  size: data.size ?? 0,
-  previewUrl: data.previewUrl ?? data.url ?? null,
-  url: data.url ?? null,
-  assetId: data.id ?? null,
-  uploadId: data.uploadId ?? null
-});
 
 function renderMedia() {
   const grid = $('image-grid');
@@ -720,6 +714,7 @@ document.addEventListener('keydown', (event) => {
     else if (modal.id === 'library-dialog') closeLibraryPicker();
     else if (modal.id === 'drama-asset-dialog') closeDramaModal();
     else if (modal.id === 'drama-create-dialog') closeDramaCreateDialog();
+    else if (modal.id === 'sb-pick-dialog') closeShotBatchPicker();
     else if (modal.id === 'settings-dialog') closeSettings();
     else modal.classList.add('hidden');
     return;
@@ -738,46 +733,6 @@ $('image-grid').addEventListener('click', (event) => {
   const item = state.images[Number(thumb.dataset.imageIndex)];
   if (item) openViewer({ ...item, kind: 'image' });
 });
-
-async function uploadToR2(file, kind) {
-  // Uploads land at the library root; /assets is where folders are managed.
-  const folder = '';
-  const presign = await api('/api/assets/presign', {
-    method: 'POST',
-    body: { name: file.name, kind, size: file.size, folder }
-  });
-  const put = await fetch(presign.uploadUrl, {
-    method: presign.method || 'PUT',
-    headers: presign.headers || {},
-    body: file
-  });
-  if (!put.ok) throw new Error(`直传 R2 失败 (${put.status})`);
-  const ext = presign.key.slice(presign.key.lastIndexOf('.'));
-  return api('/api/assets/commit', {
-    method: 'POST',
-    body: { assetId: presign.assetId, kind, ext, name: file.name, folder: presign.folder ?? folder }
-  });
-}
-
-/**
- * Direct-to-bucket when CORS allows it; otherwise the server relays the same
- * bytes into R2. Without R2 at all, the file stays on the Railway volume.
- */
-async function storeFile(file, kind) {
-  if (state.config.r2 && state.direct) {
-    try {
-      return await uploadToR2(file, kind);
-    } catch (err) {
-      console.warn('[upload] R2 直传失败，改用服务器中转', err);
-      state.direct = false;
-    }
-  }
-  const form = new FormData();
-  form.append('kind', kind);
-  form.append('folder', '');
-  form.append('file', file);
-  return api(state.config.r2 ? '/api/assets/upload' : '/api/uploads', { method: 'POST', body: form });
-}
 
 function addEntry(entry) {
   if (entry.kind === 'image') state.images.push(entry);
@@ -806,7 +761,7 @@ async function uploadFiles(files, kind) {
     state.uploading += 1;
     setUploadStatus(`上传中…（${state.uploading} 个）`);
     try {
-      const data = await storeFile(file, kind);
+      const data = await storeFile(file, kind, { r2: state.config.r2 });
       addEntry(toEntry(data, kind));
       if (data.id) state.library.unshift(data);
       renderMedia();
@@ -1278,8 +1233,9 @@ async function refresh() {
     // Only while the popover is open; it costs a RunPod API call each time.
     if (!$('gpu-card').classList.contains('hidden')) refreshImagePod();
     const list = jobsData.jobs ?? [];
-    // Drama jobs get their own progress UI; keep them out of the single-shot list.
-    state.jobList = list.filter((job) => job.kind !== 'drama');
+    // Drama and shot-batch jobs have their own progress UIs; keep them out of
+    // the single-shot list.
+    state.jobList = list.filter((job) => job.kind !== 'drama' && job.kind !== 'shot-batch');
     renderJobs(state.jobList);
     $('queue').textContent = jobsData.depth ? `队列 ${jobsData.depth}` : '';
 

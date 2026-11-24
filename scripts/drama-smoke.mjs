@@ -180,6 +180,7 @@ const lookProjectRes = await json('/api/drama/projects', {
     characterIds: [lookCharacter.id],
     mode: 'manual',
     pacing: '标准',
+    imageSizes: { character: { width: 1536, height: 864 } },
     params: { aspect_ratio: '9:16 (Portrait)', megapixels: 0.3, steps: 8 }
   })
 });
@@ -198,6 +199,45 @@ check('镜头各自声明造型（古装 / 默认）',
   && firstShotLook === lookLabel
   && secondShotLook === undefined,
   `shot1=${firstShotLook ?? '默认'} shot2=${secondShotLook ?? '默认'}`);
+
+// Per-kind asset sizes travel with the project and are normalized on the way in.
+const sizeCreated = lookProject.imageSizes ?? {};
+check('创建项目时保存素材图比例',
+  lookProjectRes.status === 201
+  && sizeCreated.character?.width === 1536 && sizeCreated.character?.height === 864
+  && sizeCreated.scene === null && sizeCreated.prop === null,
+  JSON.stringify(sizeCreated));
+
+const sizePatched = await json(`/api/drama/projects/${lookProject.id}`, {
+  method: 'PATCH',
+  headers: jsonHeaders,
+  body: JSON.stringify({ imageSizes: { scene: { width: 2040, height: 250 } } })
+});
+const sizePatchedNow = sizePatched.data.imageSizes ?? {};
+check('素材图比例按类型合并并夹取对齐',
+  sizePatched.status === 200
+  && sizePatchedNow.scene?.width === 2048 && sizePatchedNow.scene?.height === 256
+  && sizePatchedNow.character?.width === 1536 && sizePatchedNow.character?.height === 864
+  && sizePatchedNow.prop === null,
+  JSON.stringify(sizePatchedNow));
+
+const sizeReset = await json(`/api/drama/projects/${lookProject.id}`, {
+  method: 'PATCH',
+  headers: jsonHeaders,
+  body: JSON.stringify({ imageSizes: { scene: null } })
+});
+check('单个类型可以恢复默认',
+  sizeReset.status === 200 && sizeReset.data.imageSizes?.scene === null
+  && sizeReset.data.imageSizes?.character?.width === 1536,
+  JSON.stringify(sizeReset.data.imageSizes ?? {}));
+
+const sizeInvalid = await json(`/api/drama/projects/${lookProject.id}`, {
+  method: 'PATCH',
+  headers: jsonHeaders,
+  body: JSON.stringify({ imageSizes: { character: { width: 'wide', height: 864 } } })
+});
+check('非法素材图比例被拒绝', sizeInvalid.status === 400,
+  `status=${sizeInvalid.status} error=${sizeInvalid.data.error ?? ''}`);
 
 const planLook = lookSubject?.variants?.find((look) => look.variantLabel === lookLabel);
 const lookImage = planLook?.images?.[0];

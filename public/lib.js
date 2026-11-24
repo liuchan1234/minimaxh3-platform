@@ -41,6 +41,7 @@ const STATUS_LABEL = {
   generating: '生成中',
   downloading: '取回成片',
   done: '完成',
+  partial: '部分完成',
   failed: '失败',
   canceled: '已取消',
   interrupted: '已中断',

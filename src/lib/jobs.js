@@ -9,7 +9,7 @@ const RECOVER_WINDOW_MS = 24 * 60 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class JobManager {
-  constructor({ store, runpod, comfyFactory, template, config, assets = null, dramaRunner = null }) {
+  constructor({ store, runpod, comfyFactory, template, config, assets = null, dramaRunner = null, shotBatchRunner = null }) {
     this.store = store;
     this.runpod = runpod;
     this.comfyFactory = comfyFactory;
@@ -17,6 +17,7 @@ export class JobManager {
     this.config = config;
     this.assets = assets;
     this.dramaRunner = dramaRunner;
+    this.shotBatchRunner = shotBatchRunner;
     this.jobs = [];
     this.active = null;
     this.persistChain = Promise.resolve();
@@ -35,6 +36,7 @@ export class JobManager {
         if (
           job.status === 'interrupted' &&
           job.kind !== 'drama' &&
+          job.kind !== 'shot-batch' &&
           job.comfyPromptId &&
           !job.recoverAttempted &&
           recent
@@ -47,6 +49,17 @@ export class JobManager {
           job.updatedAt = Date.now();
           changed = true;
         }
+        continue;
+      }
+
+      // Multi-shot batches never auto-run after a restart: the user decides in
+      // the record list, so a Railway restart cannot wake a GPU on its own.
+      if (job.kind === 'shot-batch') {
+        job.status = 'interrupted';
+        job.error = '服务重启，分镜批次已中断（可在记录里重试）';
+        job.finishedAt = Date.now();
+        job.updatedAt = Date.now();
+        changed = true;
         continue;
       }
 
@@ -107,6 +120,7 @@ export class JobManager {
       id: job.id,
       kind: job.kind ?? 'single',
       projectId: job.projectId ?? null,
+      batchId: job.batchId ?? null,
       title: job.title ?? null,
       progress: job.progress ?? null,
       status: job.status,
@@ -225,6 +239,44 @@ export class JobManager {
     return job;
   }
 
+  /**
+   * One queue slot for a whole multi-shot batch. The runner walks the batch's
+   * shots sequentially; `shotIds` narrows a retry job to the reset shots.
+   * `deferPump` lets the caller persist the job id first (see ShotBatchStudio).
+   */
+  async createShotBatch({ batchId, title, total, shotIds = null, deferPump = false }) {
+    if (this.queueDepth() >= this.config.maxQueue + 1) {
+      throw Object.assign(new Error('队列已满，等前面的任务跑完再提交'), { status: 429 });
+    }
+    const now = Date.now();
+    const job = {
+      id: crypto.randomUUID(),
+      kind: 'shot-batch',
+      batchId,
+      title: String(title ?? '分镜批次').slice(0, 80),
+      createdAt: now,
+      updatedAt: now,
+      status: 'queued',
+      prompt: String(title ?? '分镜批次'),
+      params: {},
+      media: { images: [], audios: [], video: null },
+      progress: { completed: 0, total: Number(total) || 0 },
+      comfyPromptId: null,
+      result: null,
+      error: null
+    };
+    if (Array.isArray(shotIds) && shotIds.length) job.shotIds = shotIds.map(String);
+    this.jobs.unshift(job);
+    await this.persist();
+    if (!deferPump) this.pump();
+    return job;
+  }
+
+  /** The queue record for a batch, used when `batch.jobId` was not persisted. */
+  findByBatchId(batchId) {
+    return this.jobs.find((job) => job.kind === 'shot-batch' && job.batchId === batchId) ?? null;
+  }
+
   /** Drop a finished task record and its local result file. R2 copies stay. */
   async remove(id) {
     const index = this.jobs.findIndex((job) => job.id === id);
@@ -335,6 +387,10 @@ export class JobManager {
     if (job.kind === 'drama') {
       if (!this.dramaRunner) throw new Error('短剧执行器未配置');
       return this.dramaRunner.run(job, this);
+    }
+    if (job.kind === 'shot-batch') {
+      if (!this.shotBatchRunner) throw new Error('分镜执行器未配置');
+      return this.shotBatchRunner.run(job, this);
     }
     return this.runClipJob(job);
   }

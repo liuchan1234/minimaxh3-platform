@@ -14,6 +14,7 @@ import {
   normalizeVariantLabel
 } from './character-variants.js';
 import { extractJson } from './drama-schema.js';
+import { SHEET_SIZE, normalizeSizePair } from './image-sizes.js';
 
 const bad = (status, message) => Object.assign(new Error(message), { status });
 
@@ -22,7 +23,6 @@ const DESCRIPTION_MAX = 600;
 const PROMPT_TEXT_MAX = 1000;
 const MAX_JOBS_PER_CHARACTER = 50;
 const PREVIEW_TTL_MS = 24 * 60 * 60 * 1000;
-const SHEET_SIZE = { width: 1056, height: 1584 };
 
 /**
  * Library look jobs have no project style to inherit, so they only rule out
@@ -166,6 +166,8 @@ export class LookStudio {
       referenceUrl: job.referenceStoredName
         ? `/api/characters/${job.characterId}/images/${encodeURIComponent(job.referenceStoredName)}`
         : '',
+      width: job.width ?? SHEET_SIZE.width,
+      height: job.height ?? SHEET_SIZE.height,
       status: job.status,
       progress: job.progress ?? 0,
       previewUrl: preview,
@@ -234,7 +236,9 @@ export class LookStudio {
     prompt,
     variantLabel,
     description,
-    referenceImageId
+    referenceImageId,
+    width,
+    height
   } = {}) {
     if (!this.enabled) throw bad(503, '参考图生图未配置：需要 IMAGE_EDIT_WORKFLOW_PATH 和生图服务');
     const character = this.characterFor(characterId);
@@ -243,6 +247,7 @@ export class LookStudio {
     if (!cleanPrompt) throw bad(400, '生成提示词不能为空');
     const reference = this.resolveReference(character, referenceImageId);
     if (!reference) throw bad(400, '该角色还没有图片，请先上传定妆图');
+    const size = normalizeSizePair(width, height, { fallback: SHEET_SIZE });
 
     this.prune(character.id);
     const at = this.now();
@@ -257,6 +262,8 @@ export class LookStudio {
       description: clampText(description, DESCRIPTION_MAX),
       referenceImageId: reference.id,
       referenceStoredName: reference.storedName,
+      width: size.width,
+      height: size.height,
       status: 'queued',
       progress: 0,
       cancelRequested: false,
@@ -325,8 +332,8 @@ export class LookStudio {
     const generate = () => this.imageGen.generate({
       prompt: job.promptFinal,
       negative: LOOK_NEGATIVE,
-      width: SHEET_SIZE.width,
-      height: SHEET_SIZE.height,
+      width: job.width ?? SHEET_SIZE.width,
+      height: job.height ?? SHEET_SIZE.height,
       seed: undefined,
       prefix: `qwen/look_${job.characterId.slice(0, 8)}`,
       references: [{

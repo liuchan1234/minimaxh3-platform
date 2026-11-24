@@ -381,3 +381,29 @@ test('编辑工作流未配置时自动参考退回文生图，手动固定参�
   assert.equal(seen.length, 1);
   assert.equal(error.mock.callCount() > 0, true);
 });
+
+test('素材图尺寸按项目类型设置，subject 宽高仍最优先', async () => {
+  const seen = [];
+  const project = lookProject();
+  project.imageSizes = {
+    character: { width: 1536, height: 864 },
+    scene: null,
+    prop: null
+  };
+  const runner = lookHarness({ project, editEnabled: false, seen });
+
+  const first = lookTask();
+  await runner.runTask(first);
+  assert.equal(first.status, 'done');
+  assert.equal(seen[0].width, 1536);
+  assert.equal(seen[0].height, 864);
+
+  const item = project.assetPlan.subjects[0];
+  item.width = 1024;
+  item.height = 1024;
+  const second = lookTask();
+  second.id = 't2';
+  await runner.runTask(second);
+  assert.equal(seen[1].width, 1024);
+  assert.equal(seen[1].height, 1024);
+});
