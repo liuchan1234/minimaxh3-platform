@@ -52,6 +52,7 @@ import { NovelManager } from './lib/novel.js';
 import { EXTENSIONS, MIME, decodeUploadName, looksLike, safeName } from './lib/media.js';
 import { loadUploadNames, resolveMediaReference } from './lib/media-refs.js';
 import { R2 } from './lib/r2.js';
+import { Thumbs } from './lib/thumbs.js';
 import { RunPod } from './lib/runpod.js';
 import { ShotBatchRunner } from './lib/shot-batch-runner.js';
 import { ShotBatchStudio } from './lib/shot-batches.js';
@@ -327,6 +328,10 @@ const promptDirector = new PromptDirector({ llm, config: config.drama });
 
 const drama = new DramaManager({ store, characters, config, promptDirector });
 const ffmpeg = new Ffmpeg(config.ffmpeg);
+const thumbs = new Thumbs({
+  dir: path.join(config.dataDir, 'thumbs'),
+  ffmpegBin: config.ffmpeg.bin
+});
 
 // Novel chapters are plain prose, so they get their own client: no JSON mode,
 // a reasoning-capable model, and a deadline measured in minutes.
@@ -803,6 +808,29 @@ app.get('/api/assets', requireAuth, async (req, res, next) => {
   }
 });
 
+app.get('/api/assets/:id/thumb', requireAuth, async (req, res, next) => {
+  try {
+    if (!assets.enabled) return res.status(404).end();
+    const item = assets.get(req.params.id);
+    if (!item) return res.status(404).json({ error: '素材不存在' });
+    if (item.kind !== 'image' && item.kind !== 'video') return res.status(404).end();
+    const file = await thumbs.get(item, () => r2.presignGet(item.key, { expires: 900 }));
+    if (file) {
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.type('image/jpeg');
+      return res.sendFile(file);
+    }
+    // ffmpeg is unavailable or could not decode this object: still let a
+    // plain image show up rather than leaving the card blank.
+    if (item.kind === 'image') {
+      return res.redirect(302, await r2.presignGet(item.key, { expires: 3600 }));
+    }
+    return res.status(404).end();
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get('/api/assets/:id/download', requireAuth, async (req, res, next) => {
   try {
     if (!assets.enabled) return res.status(404).json({ error: '没有配置 R2' });
@@ -868,6 +896,7 @@ app.patch('/api/assets/:id', requireAuth, async (req, res, next) => {
 app.delete('/api/assets/:id', requireAuth, async (req, res, next) => {
   try {
     await assets.remove(req.params.id);
+    await thumbs.remove(req.params.id);
     res.json({ ok: true });
   } catch (err) {
     next(err);

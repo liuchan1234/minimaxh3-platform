@@ -151,7 +151,7 @@ function showLogin() {
 
 window.addEventListener('app:unauthorized', () => showLogin());
 
-function showView(view) {
+function paintView(view) {
   const drama = view === 'drama';
   state.view = drama ? 'drama' : 'single';
   $('view-single').classList.toggle('hidden', drama);
@@ -162,6 +162,11 @@ function showView(view) {
     if (active) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
   }
+}
+
+function showView(view) {
+  const drama = view === 'drama';
+  paintView(view);
   setDramaVisible(drama);
   setShotBatchPageVisible(!drama);
   closeMenu();
@@ -219,12 +224,9 @@ document.addEventListener('click', (event) => {
 async function showApp() {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
-  await Promise.all([loadConfig(), loadOptions()]);
-  initShotBatch(state.config);
-  renderImagePod();
-  await refresh();
-  if (state.config.r2) await loadLibrary();
-  await initDrama();
+  // Pick the target view before anything is fetched so a cross-page link
+  // (?view=drama) paints the right screen immediately instead of flashing
+  // the single-shot page while config / projects load.
   let requested = '';
   try { requested = new URLSearchParams(location.search).get('view') ?? ''; } catch { /* odd URL */ }
   let saved = 'single';
@@ -233,6 +235,13 @@ async function showApp() {
   } else {
     try { saved = localStorage.getItem('h3-view') === 'drama' ? 'drama' : 'single'; } catch { /* private mode */ }
   }
+  paintView(saved);
+  await Promise.all([loadConfig(), loadOptions()]);
+  initShotBatch(state.config);
+  renderImagePod();
+  await refresh();
+  if (state.config.r2) await loadLibrary();
+  await initDrama();
   showView(saved);
   if (requested === 'single' || requested === 'drama') {
     try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }

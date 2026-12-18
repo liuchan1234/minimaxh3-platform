@@ -266,10 +266,16 @@ $('folder-delete').addEventListener('click', async () => {
 
 function assetCard(item) {
   const checked = state.selected.has(item.id);
+  // Grid covers use the cached JPEG thumbnail endpoint instead of the full R2
+  // original: a page of 60 cards used to pull dozens of multi-MB PNGs plus
+  // video metadata headers straight from R2.
+  const thumb = `/api/assets/${encodeURIComponent(item.id)}/thumb`;
+  const thumbImg = `<img src="${thumb}" alt="" loading="lazy" decoding="async"
+    onload="this.classList.add('loaded')" onerror="this.remove()">`;
   const cover = item.kind === 'image'
-    ? `<img src="${escapeHtml(item.url)}" alt="" loading="lazy">`
+    ? `<span class="glyph">${KIND_ICON.image}</span>${thumbImg}`
     : item.kind === 'video'
-      ? `<video src="${escapeHtml(item.url)}" preload="metadata" muted playsinline></video><span class="play-badge">▶</span>`
+      ? `<span class="glyph">${KIND_ICON.video}</span>${thumbImg}<span class="play-badge">▶</span>`
       : `<span class="glyph">${KIND_ICON[item.kind]}</span>`;
   return `
     <div class="manager-card${checked ? ' selected' : ''}" data-id="${item.id}">

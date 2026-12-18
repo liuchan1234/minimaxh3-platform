@@ -61,13 +61,33 @@ html, body {
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
 }
+html { scrollbar-gutter: stable; }
 
 body {
   min-height: 100vh;
   background:
     radial-gradient(900px 420px at 78% -12%, rgba(255, 138, 76, .05), transparent 65%),
     var(--bg);
-  background-attachment: fixed;
+}
+
+/* Cross-document view transitions: keep the sidebar still and cross-fade
+   the page body when moving between /, /images, /novel and /assets. */
+@view-transition { navigation: auto; }
+.topbar { view-transition-name: sidebar; }
+::view-transition-group(sidebar) { animation-duration: .01s; }
+::view-transition-old(sidebar),
+::view-transition-new(sidebar) { animation: none; mix-blend-mode: normal; }
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: .18s;
+  animation-timing-function: cubic-bezier(.2, .7, .2, 1);
+}
+#view-single:not(.hidden), #view-drama:not(.hidden), .images-page, .novel-page {
+  animation: view-in .2s cubic-bezier(.2, .7, .2, 1);
+}
+@keyframes view-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
 }
 
 ::selection { background: rgba(255, 138, 76, .28); color: #fff; }
@@ -976,7 +996,25 @@ select option { background: #16161a; color: var(--text); }
 }
 .manager-card:hover { border-color: var(--line-strong); transform: translateY(-2px); box-shadow: var(--shadow-2); }
 .manager-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(255, 138, 76, .22); }
-.manager-card .cover { background: var(--panel-2); }
+.manager-card .cover { background: var(--panel-2); position: relative; }
+.manager-card .cover .glyph {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 28px;
+  opacity: .28;
+  z-index: 0;
+}
+.manager-card .cover img {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  opacity: 0;
+  transition: opacity .2s ease;
+}
+.manager-card .cover img.loaded { opacity: 1; }
+.manager-card .cover .play-badge { z-index: 2; }
 .manager-card .info { padding: 9px 10px 4px; }
 .manager-card .name { font-size: 12px; font-weight: 500; }
 .manager-card .meta { color: var(--dim); font-size: 10.5px; }
@@ -1185,6 +1223,11 @@ select option { background: #16161a; color: var(--text); }
   .workspace-header { padding: 0 2px; }
   .toast-root { top: calc(var(--topbar-h) + 8px); right: 12px; left: 12px; width: auto; }
   .sb-modebar { width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #view-single:not(.hidden), #view-drama:not(.hidden), .images-page, .novel-page { animation: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
 }
 
 @media (max-width: 480px) {
