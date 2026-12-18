@@ -478,7 +478,8 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
+  // Same-origin only: the shell embeds its own workspace pages in iframes.
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Content-Security-Policy', csp);
   next();
@@ -2591,9 +2592,17 @@ app.get('/api/novels/:id/export', requireAuth, (req, res, next) => {
 
 // ---------------------------------------------------------------- static
 
-app.get('/assets', (req, res) => res.sendFile(path.join(config.publicDir, 'assets.html')));
-app.get('/novel', (req, res) => res.sendFile(path.join(config.publicDir, 'novel.html')));
-app.get('/images', (req, res) => res.sendFile(path.join(config.publicDir, 'images.html')));
+// The top-level routes all serve the single shell (index.html), which keeps
+// the sidebar alive and opens the other workspaces in an embedded iframe
+// (?embed=1) so switching modules never reloads the whole page. The embedded
+// URLs still return the standalone page for that workspace.
+const embeddedPages = { '/assets': 'assets.html', '/novel': 'novel.html', '/images': 'images.html' };
+for (const [route, file] of Object.entries(embeddedPages)) {
+  app.get(route, (req, res) => {
+    const target = req.query.embed === '1' ? file : 'index.html';
+    res.sendFile(path.join(config.publicDir, target));
+  });
+}
 // The UI files have no content hashes, so a one-hour max-age kept operators on
 // the previous build after a deploy. Revalidate instead (ETag → 304 is cheap).
 app.use(express.static(config.publicDir, { index: 'index.html', maxAge: 0, etag: true }));

@@ -140,16 +140,105 @@ function rememberJob(jobId, prompt) {
 
 // ------------------------------------------------------------------ auth
 
+// Workspaces that live in embedded iframes inside the shell. Keeping them
+// alive in the same document means switching modules never reloads the page.
+const EMBED_PAGES = { images: '/images', novel: '/novel', assets: '/assets' };
+const EMBED_TITLES = { images: '生图工作台', novel: '小说工坊', assets: '资产库' };
+const embedState = { current: null, frames: new Map() };
+
+function embedRouteFromLocation() {
+  const path = location.pathname;
+  for (const [name, url] of Object.entries(EMBED_PAGES)) {
+    if (path === url) return name;
+  }
+  return null;
+}
+
+function frameFor(name) {
+  const existing = embedState.frames.get(name);
+  if (existing) return existing;
+  const frame = document.createElement('iframe');
+  frame.className = 'embed-frame';
+  frame.dataset.page = name;
+  frame.title = `${EMBED_TITLES[name]} · MiniMax H3`;
+  frame.src = `${EMBED_PAGES[name]}?embed=1`;
+  $('embed-views').appendChild(frame);
+  embedState.frames.set(name, frame);
+  return frame;
+}
+
+function setEmbedNav(name) {
+  document.querySelectorAll('#main-nav a.nav-link').forEach((link) => {
+    const active = Boolean(name) && link.getAttribute('href') === EMBED_PAGES[name];
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
+  if (name) {
+    for (const id of ['tab-single', 'tab-drama']) {
+      const tab = $(id);
+      tab.classList.remove('active');
+      tab.removeAttribute('aria-current');
+    }
+  }
+}
+
+function hideEmbeds() {
+  embedState.current = null;
+  $('embed-views')?.classList.add('hidden');
+  document.body.classList.remove('embed-route');
+  for (const frame of embedState.frames.values()) frame.classList.remove('active');
+  setEmbedNav(null);
+}
+
+function teardownEmbeds() {
+  hideEmbeds();
+  for (const frame of embedState.frames.values()) frame.remove();
+  embedState.frames.clear();
+}
+
+function showEmbed(name, { push = false } = {}) {
+  if (!EMBED_PAGES[name]) return;
+  embedState.current = name;
+  $('view-single').classList.add('hidden');
+  $('view-drama').classList.add('hidden');
+  $('embed-views').classList.remove('hidden');
+  document.body.classList.add('embed-route');
+  setEmbedNav(name);
+  for (const [key, frame] of embedState.frames) frame.classList.toggle('active', key === name);
+  frameFor(name).classList.add('active');
+  closeMenu();
+  setGpuOpen(false);
+  document.title = `${EMBED_TITLES[name]} · MiniMax H3`;
+  window.scrollTo(0, 0);
+  if (push) {
+    try { history.pushState({ page: name }, '', EMBED_PAGES[name]); } catch { /* ignore */ }
+  }
+}
+
+function preloadEmbeds() {
+  if ($('app').classList.contains('hidden')) return;
+  for (const name of Object.keys(EMBED_PAGES)) frameFor(name);
+}
+
 function showLogin() {
   clearInterval(state.timer);
   state.timer = null;
   setDramaVisible(false);
+  teardownEmbeds();
   $('app').classList.add('hidden');
   $('login').classList.remove('hidden');
   $('password').focus();
 }
 
 window.addEventListener('app:unauthorized', () => showLogin());
+
+// An embedded workspace that hits a 401 shows its own login overlay; hand
+// control back to the shell login immediately.
+window.addEventListener('message', (event) => {
+  if (event.origin !== location.origin) return;
+  if (event.data?.type === 'h3-embed-auth' && event.data.authed === false) showLogin();
+});
 
 function paintView(view) {
   const drama = view === 'drama';
@@ -164,19 +253,24 @@ function paintView(view) {
   }
 }
 
-function showView(view) {
+function showView(view, { push = false } = {}) {
   const drama = view === 'drama';
+  hideEmbeds();
   paintView(view);
   setDramaVisible(drama);
   setShotBatchPageVisible(!drama);
   closeMenu();
   setGpuOpen(false);
   try { localStorage.setItem('h3-view', state.view); } catch { /* private mode */ }
+  document.title = drama ? '短剧工坊 · MiniMax H3' : 'MiniMax H3 生成台';
   window.scrollTo(0, 0);
+  if (push) {
+    try { history.pushState({ view: state.view }, '', drama ? '/?view=drama' : '/'); } catch { /* ignore */ }
+  }
 }
 
-$('tab-single').addEventListener('click', () => showView('single'));
-$('tab-drama').addEventListener('click', () => showView('drama'));
+$('tab-single').addEventListener('click', () => showView('single', { push: true }));
+$('tab-drama').addEventListener('click', () => showView('drama', { push: true }));
 
 // The brand means "生成台", not "wherever I was last": reset to quick generate
 // without a reload (a plain href="/" would restore h3-view and land on 短剧).
@@ -199,7 +293,27 @@ $('menu-toggle').addEventListener('click', (event) => {
   $('menu-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
 });
 
-$('main-nav').addEventListener('click', () => closeMenu());
+$('main-nav').addEventListener('click', (event) => {
+  closeMenu();
+  const link = event.target.closest('a.nav-link');
+  if (!link) return;
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const href = link.getAttribute('href');
+  const name = Object.keys(EMBED_PAGES).find((key) => EMBED_PAGES[key] === href);
+  if (!name) return;
+  event.preventDefault();
+  showEmbed(name, { push: true });
+});
+
+window.addEventListener('popstate', () => {
+  const route = embedRouteFromLocation();
+  if (route) {
+    showEmbed(route);
+    return;
+  }
+  const view = new URLSearchParams(location.search).get('view') === 'drama' ? 'drama' : 'single';
+  showView(view);
+});
 
 function setGpuOpen(open) {
   $('gpu-card').classList.toggle('hidden', !open);
@@ -223,10 +337,9 @@ document.addEventListener('click', (event) => {
 
 async function showApp() {
   $('login').classList.add('hidden');
-  $('app').classList.remove('hidden');
-  // Pick the target view before anything is fetched so a cross-page link
-  // (?view=drama) paints the right screen immediately instead of flashing
-  // the single-shot page while config / projects load.
+  // Pick the target view/route before anything is fetched and paint it before
+  // revealing #app, so a deep link never flashes the single-shot page first.
+  const initialRoute = embedRouteFromLocation();
   let requested = '';
   try { requested = new URLSearchParams(location.search).get('view') ?? ''; } catch { /* odd URL */ }
   let saved = 'single';
@@ -235,19 +348,37 @@ async function showApp() {
   } else {
     try { saved = localStorage.getItem('h3-view') === 'drama' ? 'drama' : 'single'; } catch { /* private mode */ }
   }
-  paintView(saved);
+  if (initialRoute) {
+    embedState.current = initialRoute;
+    $('view-single').classList.add('hidden');
+    $('view-drama').classList.add('hidden');
+    $('embed-views').classList.remove('hidden');
+    document.body.classList.add('embed-route');
+    setEmbedNav(initialRoute);
+    frameFor(initialRoute).classList.add('active');
+    document.title = `${EMBED_TITLES[initialRoute]} · MiniMax H3`;
+  } else {
+    paintView(saved);
+  }
+  $('app').classList.remove('hidden');
   await Promise.all([loadConfig(), loadOptions()]);
   initShotBatch(state.config);
   renderImagePod();
   await refresh();
   if (state.config.r2) await loadLibrary();
   await initDrama();
-  showView(saved);
-  if (requested === 'single' || requested === 'drama') {
-    try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }
+  if (initialRoute) {
+    showEmbed(initialRoute);
+  } else {
+    showView(saved);
+    if (requested === 'single' || requested === 'drama') {
+      try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }
+    }
   }
   clearInterval(state.timer);
   state.timer = setInterval(refresh, 5000);
+  // Warm the other workspaces shortly after the current one settles.
+  setTimeout(preloadEmbeds, 600);
 }
 
 $('login-form').addEventListener('submit', async (event) => {
@@ -274,6 +405,7 @@ $('login-form').addEventListener('submit', async (event) => {
 
 $('logout').addEventListener('click', async () => {
   await fetch('/api/logout', { method: 'POST' }).catch(() => {});
+  try { history.replaceState(null, '', '/'); } catch { /* ignore */ }
   showLogin();
 });
 

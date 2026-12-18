@@ -36,6 +36,13 @@
     const next = VALID.has(id) ? id : 'classic';
     document.documentElement.dataset.theme = next;
     if (persist) save(next);
+    // The other workspaces live in same-origin iframes; keep their skins in step.
+    document.querySelectorAll('iframe.embed-frame').forEach((frame) => {
+      try {
+        const doc = frame.contentDocument;
+        if (doc?.documentElement) doc.documentElement.dataset.theme = next;
+      } catch { /* iframe not ready yet — its own theme.js will pick it up */ }
+    });
     sync();
   }
 
