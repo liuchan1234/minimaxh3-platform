@@ -57,7 +57,7 @@ export class Thumbs {
     dir,
     ffmpegBin = 'ffmpeg',
     timeoutMs = 20_000,
-    concurrency = 3,
+    concurrency = 4,
     spawnImpl = spawn
   } = {}) {
     this.dir = dir;

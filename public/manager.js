@@ -270,8 +270,7 @@ function assetCard(item) {
   // original: a page of 60 cards used to pull dozens of multi-MB PNGs plus
   // video metadata headers straight from R2.
   const thumb = `/api/assets/${encodeURIComponent(item.id)}/thumb`;
-  const thumbImg = `<img src="${thumb}" alt="" loading="lazy" decoding="async"
-    onload="this.classList.add('loaded')" onerror="this.remove()">`;
+  const thumbImg = `<img src="${thumb}" alt="" loading="lazy" decoding="async">`;
   const cover = item.kind === 'image'
     ? `<span class="glyph">${KIND_ICON.image}</span>${thumbImg}`
     : item.kind === 'video'
@@ -295,6 +294,23 @@ function assetCard(item) {
     </div>`;
 }
 
+// CSP (`script-src 'self'`) blocks inline onload/onerror attributes, so cover
+// fade-in and failure fallback are wired from JS after the grid is painted.
+function wireCoverImages() {
+  $('grid').querySelectorAll('.manager-card .cover img').forEach((img) => {
+    const show = () => img.classList.add('loaded');
+    const drop = () => img.remove();
+    // A deferred lazy image can report complete=true with naturalWidth 0, so
+    // only shortcut when it has actually decoded; otherwise wait for events.
+    if (img.complete && img.naturalWidth > 0) {
+      show();
+      return;
+    }
+    img.addEventListener('load', show, { once: true });
+    img.addEventListener('error', drop, { once: true });
+  });
+}
+
 function renderGrid() {
   if (!state.items.length) {
     $('grid').innerHTML = '<p class="empty-hint">这里还没有素材</p>';
@@ -302,6 +318,7 @@ function renderGrid() {
     return;
   }
   $('grid').innerHTML = state.items.map(assetCard).join('');
+  wireCoverImages();
   updateSelectionBar();
 }
 
